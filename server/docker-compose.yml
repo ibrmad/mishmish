@@ -1,0 +1,121 @@
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  tuwunel:
+    image: ${TUWUNEL_IMAGE:-ghcr.io/matrix-construct/tuwunel:v2.1.1}
+    restart: unless-stopped
+    environment:
+      TUWUNEL_CONFIG: /etc/tuwunel/tuwunel.toml
+    volumes:
+      - ./generated/tuwunel.toml:/etc/tuwunel/tuwunel.toml:ro
+      - ./data/tuwunel:/var/lib/tuwunel
+      - ./data/tuwunel_backups:/var/lib/tuwunel-backups
+    ulimits:
+      nofile:
+        soft: 1048567
+        hard: 1048567
+    mem_limit: 1536m
+    healthcheck:
+      test: ["CMD", "tuwunel", "--health-check"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    logging: *default-logging
+    networks:
+      - internal
+    security_opt:
+      - no-new-privileges:true
+
+  livekit:
+    image: ${LIVEKIT_IMAGE:-livekit/livekit-server:v1.14.1}
+    restart: unless-stopped
+    command: ["--config", "/etc/livekit.yaml"]
+    volumes:
+      - ./generated/livekit.yaml:/etc/livekit.yaml:ro
+    ports:
+      - "7881:7881/tcp"
+      - "50000-50200:50000-50200/udp"
+      - "3478:3478/udp"
+      # Optional TURN/TLS once TLS certs are configured in livekit.yaml:
+      # - "5349:5349/tcp"
+    mem_limit: 1024m
+    logging: *default-logging
+    networks:
+      - internal
+    security_opt:
+      - no-new-privileges:true
+
+  lk-jwt-service:
+    image: ${LK_JWT_IMAGE:-ghcr.io/element-hq/lk-jwt-service:0.11.0}
+    restart: unless-stopped
+    depends_on:
+      tuwunel:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    environment:
+      LIVEKIT_JWT_BIND: ":8080"
+      LIVEKIT_URL: "wss://${RTC_HOST}/livekit/sfu"
+      LIVEKIT_KEY: ${LIVEKIT_API_KEY:?Run ./scripts/bootstrap.sh first}
+      LIVEKIT_SECRET: ${LIVEKIT_API_SECRET:?Run ./scripts/bootstrap.sh first}
+      LIVEKIT_AS_TOKEN: ${LIVEKIT_AS_TOKEN:?Run ./scripts/bootstrap.sh first}
+      LIVEKIT_HS_TOKEN: ${LIVEKIT_HS_TOKEN:?Run ./scripts/bootstrap.sh first}
+      LIVEKIT_HS_SERVER_NAME: ${MATRIX_DOMAIN}
+      LIVEKIT_CS_API_URL_OVERRIDES: "${MATRIX_DOMAIN}=http://tuwunel:8008"
+    mem_limit: 256m
+    logging: *default-logging
+    networks:
+      - internal
+    security_opt:
+      - no-new-privileges:true
+
+  caddy:
+    image: ${CADDY_IMAGE:-caddy:2.11.9-alpine}
+    restart: unless-stopped
+    depends_on:
+      tuwunel:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+      lk-jwt-service:
+        condition: service_started
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "443:443/udp"
+      - "8448:8448/tcp"
+    volumes:
+      - ./generated/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data/caddy_data:/data
+      - ./data/caddy_config:/config
+    mem_limit: 256m
+    logging: *default-logging
+    networks:
+      - internal
+    security_opt:
+      - no-new-privileges:true
+
+  sygnal:
+    image: ${SYGNAL_IMAGE:-matrixdotorg/sygnal:v0.17.0}
+    profiles: ["push"]
+    restart: unless-stopped
+    volumes:
+      - ./generated/sygnal.yaml:/config/sygnal.yaml:ro
+      - ./data/sygnal:/secrets:ro
+    environment:
+      SYGNAL_CONF: /config/sygnal.yaml
+    mem_limit: 256m
+    logging: *default-logging
+    networks:
+      - internal
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  internal:
+    driver: bridge

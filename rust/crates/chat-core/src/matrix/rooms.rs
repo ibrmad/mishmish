@@ -1,0 +1,587 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use matrix_sdk::ruma::api::client::room::create_room::v3::{
+    Request as CreateRoomRequest, RoomPreset,
+};
+use matrix_sdk::ruma::events::InitialStateEvent;
+use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+use matrix_sdk::ruma::events::room::member::MembershipState;
+use matrix_sdk::ruma::events::room::message::MessageType;
+use matrix_sdk::ruma::events::room::power_levels::UserPowerLevel;
+use matrix_sdk::ruma::events::typing::SyncTypingEvent;
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
+use matrix_sdk::{Client, Room, RoomMemberships, RoomState};
+use matrix_sdk_ui::timeline::{
+    LatestEventValue as UiLatestEventValue, MsgLikeKind, RoomExt, TimelineDetails,
+    TimelineItemContent,
+};
+use tokio::task::JoinHandle;
+
+use crate::error::{ChatError, ChatResult};
+use crate::models::{DirectoryUser, RoomDetails, RoomMemberInfo, RoomSummary};
+
+use super::LiveMatrixSession;
+
+impl LiveMatrixSession {
+    /// Creates a new encrypted or unencrypted Matrix room on the homeserver and returns its room ID.
+    pub async fn create_room(&self, name: &str, encrypted: bool) -> ChatResult<String> {
+        self.create_group_room(name, None, &[], encrypted).await
+    }
+
+    /// Creates a new Matrix group room with optional topic, initial invited members, and optional E2EE.
+    pub async fn create_group_room(
+        &self,
+        name: &str,
+        topic: Option<&str>,
+        invite_user_ids: &[String],
+        encrypted: bool,
+    ) -> ChatResult<String> {
+        let mut req = CreateRoomRequest::new();
+        req.name = Some(name.to_string());
+        if let Some(t) = topic.map(str::trim).filter(|s| !s.is_empty()) {
+            req.topic = Some(t.to_string());
+        }
+        let mut parsed_invites = Vec::with_capacity(invite_user_ids.len());
+        for raw_uid in invite_user_ids {
+            let trimmed = raw_uid.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let uid: OwnedUserId = trimmed
+                .parse()
+                .map_err(|_| ChatError::InvalidAddress(format!("invalid user_id: {trimmed}")))?;
+            parsed_invites.push(uid);
+        }
+        req.invite = parsed_invites;
+        req.preset = Some(RoomPreset::PrivateChat);
+        if encrypted {
+            req.initial_state
+                .push(InitialStateEvent::with_empty_state_key(
+                    RoomEncryptionEventContent::with_recommended_defaults(),
+                )
+                .to_raw_any());
+        }
+
+        let room = self
+            .client
+            .create_room(req)
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))?;
+        Ok(room.room_id().to_string())
+    }
+
+    /// Searches the homeserver user directory (`/_matrix/client/v3/user_directory/search`).
+    pub async fn search_user_directory(
+        &self,
+        search_term: &str,
+        limit: u32,
+    ) -> ChatResult<Vec<DirectoryUser>> {
+        let term = search_term.trim();
+        if term.is_empty() {
+            return Ok(Vec::new());
+        }
+        let own_user_id = self.client.user_id().map(ToString::to_string);
+        let resp = self
+            .client
+            .search_users(term, u64::from(limit.clamp(1, 30)))
+            .await
+            .map_err(|e| ChatError::Network(e.to_string()))?;
+
+        let users = resp
+            .results
+            .into_iter()
+            .filter(|u| own_user_id.as_deref() != Some(u.user_id.as_str()))
+            .map(|u| DirectoryUser {
+                user_id: u.user_id.to_string(),
+                display_name: u.display_name,
+                avatar_mxc: u.avatar_url.map(|url| url.to_string()),
+            })
+            .collect();
+        Ok(users)
+    }
+
+    /// Creates an encrypted 1:1 Direct Message room with another Matrix user (e.g. `@bob:localhost`).
+    /// Encryption state is embedded in `initial_state` at creation time so there is zero plaintext window.
+    pub async fn create_dm(&self, user_id_str: &str) -> ChatResult<String> {
+        let user_id: OwnedUserId = user_id_str
+            .parse()
+            .map_err(|_| ChatError::InvalidAddress(format!("invalid user_id: {user_id_str}")))?;
+        let mut req = CreateRoomRequest::new();
+        req.is_direct = true;
+        req.preset = Some(RoomPreset::TrustedPrivateChat);
+        req.invite = vec![user_id];
+        req.initial_state
+            .push(InitialStateEvent::with_empty_state_key(
+                RoomEncryptionEventContent::with_recommended_defaults(),
+            )
+            .to_raw_any());
+        let room = self
+            .client
+            .create_room(req)
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))?;
+        Ok(room.room_id().to_string())
+    }
+
+    /// Invites a user (`@bob:localhost`) to a joined room.
+    pub async fn invite_user(&self, room_id_str: &str, user_id_str: &str) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        let user_id: OwnedUserId = user_id_str
+            .parse()
+            .map_err(|_| ChatError::InvalidAddress(format!("invalid user_id: {user_id_str}")))?;
+        room.invite_user_by_id(&user_id)
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))
+    }
+
+    /// Joins a room by room ID (e.g., accepting an invite). No-op if already joined.
+    pub async fn join_room(&self, room_id_str: &str) -> ChatResult<()> {
+        let room_id: OwnedRoomId = room_id_str
+            .parse()
+            .map_err(|_| ChatError::RoomNotFound(room_id_str.to_string()))?;
+        if let Some(existing) = self.client.get_room(&room_id)
+            && existing.state() == RoomState::Joined
+        {
+            return Ok(());
+        }
+        self.client
+            .join_room_by_id(&room_id)
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Loads detailed metadata and active/invited members for a room's Chat Info screen.
+    pub async fn get_room_details(&self, room_id_str: &str) -> ChatResult<RoomDetails> {
+        let room = self.get_joined_room(room_id_str)?;
+        let display_name = room
+            .display_name()
+            .await
+            .map_or_else(|_| room.room_id().to_string(), |n| n.to_string());
+        let topic = room.topic().filter(|t| !t.trim().is_empty());
+        let is_direct = room.is_direct().await.unwrap_or(false);
+        let is_encrypted = room.encryption_state().is_encrypted();
+        let is_pinned = room.is_favourite();
+        let own_uid = self.client.user_id().map(ToString::to_string);
+
+        let raw_members = room
+            .members(RoomMemberships::ACTIVE)
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))?;
+
+        let mut members: Vec<RoomMemberInfo> = raw_members
+            .into_iter()
+            .map(|m| {
+                let uid = m.user_id().to_string();
+                let name = m
+                    .display_name()
+                    .filter(|s| !s.trim().is_empty())
+                    .map_or_else(
+                        || {
+                            uid.strip_prefix('@')
+                                .and_then(|s| s.split(':').next())
+                                .unwrap_or(&uid)
+                                .to_string()
+                        },
+                        ToString::to_string,
+                    );
+                RoomMemberInfo {
+                    is_self: own_uid.as_deref() == Some(uid.as_str()),
+                    user_id: uid,
+                    display_name: name,
+                    avatar_mxc: m.avatar_url().map(ToString::to_string),
+                    is_invited: *m.membership() == MembershipState::Invite,
+                    power_level: match m.power_level() {
+                        UserPowerLevel::Infinite => 1000,
+                        UserPowerLevel::Int(v) => i64::from(v),
+                        _ => 0,
+                    },
+                }
+            })
+            .collect();
+
+        // Sort: Admins/Mods first, then self, then alphabetical
+        members.sort_by(|a, b| {
+            b.power_level
+                .cmp(&a.power_level)
+                .then_with(|| a.is_invited.cmp(&b.is_invited))
+                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+        });
+
+        Ok(RoomDetails {
+            room_id: room.room_id().to_string(),
+            display_name,
+            topic,
+            is_direct,
+            is_encrypted,
+            is_pinned,
+            members,
+        })
+    }
+
+    pub async fn rename_room(&self, room_id_str: &str, new_name: &str) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        room.set_name(new_name.trim().to_string())
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn set_room_topic(&self, room_id_str: &str, new_topic: &str) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        room.set_room_topic(new_topic.trim())
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn set_room_pinned(&self, room_id_str: &str, pinned: bool) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        room.set_is_favourite(pinned, None)
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn kick_member(
+        &self,
+        room_id_str: &str,
+        user_id_str: &str,
+        reason: Option<&str>,
+    ) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        let uid: OwnedUserId = user_id_str
+            .parse()
+            .map_err(|_| ChatError::InvalidAddress(format!("invalid user_id: {user_id_str}")))?;
+        room.kick_user(&uid, reason)
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn leave_room(&self, room_id_str: &str) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        room.leave()
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Subscribes to live Matrix `m.typing` ephemeral notifications across all rooms.
+    pub fn subscribe_typing<F>(&self, on_typing: F) -> JoinHandle<()>
+    where
+        F: Fn(String, Vec<String>) + Send + Sync + 'static,
+    {
+        let client = self.client.clone();
+        let own_uid = self.client.user_id().map(ToString::to_string);
+        let cb = Arc::new(on_typing);
+
+        let handler = client.add_event_handler(move |ev: SyncTypingEvent, room: Room| {
+            let own = own_uid.clone();
+            let callback = Arc::clone(&cb);
+            async move {
+                let mut names = Vec::new();
+                for uid in ev.content.user_ids {
+                    let uid_str = uid.as_str();
+                    if own.as_deref() == Some(uid_str) {
+                        continue;
+                    }
+                    let label = match room.get_member_no_sync(&uid).await {
+                        Ok(Some(member)) => member
+                            .display_name()
+                            .filter(|s| !s.trim().is_empty())
+                            .map_or_else(
+                                || {
+                                    uid_str
+                                        .strip_prefix('@')
+                                        .and_then(|s| s.split(':').next())
+                                        .unwrap_or(uid_str)
+                                        .to_string()
+                                },
+                                ToString::to_string,
+                            ),
+                        _ => uid_str
+                            .strip_prefix('@')
+                            .and_then(|s| s.split(':').next())
+                            .unwrap_or(uid_str)
+                            .to_string(),
+                    };
+                    names.push(label);
+                }
+                callback(room.room_id().to_string(), names);
+            }
+        });
+
+        let client_cleanup = self.client.clone();
+        self.rt_handle.spawn(async move {
+            struct Guard {
+                client: Client,
+                handle: Option<matrix_sdk::event_handler::EventHandlerHandle>,
+            }
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    if let Some(h) = self.handle.take() {
+                        self.client.remove_event_handler(h);
+                    }
+                }
+            }
+            let _guard = Guard {
+                client: client_cleanup,
+                handle: Some(handler),
+            };
+            std::future::pending::<()>().await;
+        })
+    }
+
+    /// Subscribes to live room list updates with zero polling.
+    /// Fires immediately with cached rooms, then pushes debounced updates whenever any room state,
+    /// unread badge, latest event, or invite changes.
+    pub fn subscribe_room_list<F>(&self, on_update: F) -> JoinHandle<()>
+    where
+        F: Fn(Vec<RoomSummary>) + Send + Sync + 'static,
+    {
+        let client = self.client.clone();
+        let sync_service = Arc::clone(&self.sync_service);
+        let active_room_id = Arc::clone(&self.active_room_id);
+        let live_unread_counts = Arc::clone(&self.live_unread_counts);
+        let mut unread_rx = self.unread_tx.subscribe();
+
+        self.rt_handle.spawn(async move {
+            let mut listened_rooms: HashSet<OwnedRoomId> = HashSet::new();
+
+            // Immediate first paint from local SQLite store
+            if let Ok(initial) = build_room_summaries(
+                &client,
+                &active_room_id,
+                &live_unread_counts,
+                &mut listened_rooms,
+            )
+            .await
+            {
+                on_update(initial);
+            }
+
+            let mut notable_rx = client.room_info_notable_update_receiver();
+            let room_list = sync_service.room_list_service().all_rooms().await.ok();
+
+            if let Some(ref rl) = room_list {
+                let (entries_stream, controller) = rl.entries_with_dynamic_adapters(100);
+                controller.set_filter(Box::new(|_| true));
+                let mut entries = Box::pin(entries_stream);
+
+                loop {
+                    let changed = tokio::select! {
+                        biased;
+                        res = unread_rx.changed() => res.is_ok(),
+                        res = notable_rx.recv() => res.is_ok(),
+                        item = entries.next() => item.is_some(),
+                    };
+                    if !changed {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    while notable_rx.try_recv().is_ok() {}
+                    let _ = unread_rx.borrow_and_update();
+                    if let Ok(updated) = build_room_summaries(
+                        &client,
+                        &active_room_id,
+                        &live_unread_counts,
+                        &mut listened_rooms,
+                    )
+                    .await
+                    {
+                        on_update(updated);
+                    }
+                }
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    res = unread_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    res = notable_rx.recv() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                while notable_rx.try_recv().is_ok() {}
+                let _ = unread_rx.borrow_and_update();
+                if let Ok(updated) = build_room_summaries(
+                    &client,
+                    &active_room_id,
+                    &live_unread_counts,
+                    &mut listened_rooms,
+                )
+                .await
+                {
+                    on_update(updated);
+                }
+            }
+        })
+    }
+
+    /// Snapshots currently synced joined rooms into UI-ready `RoomSummary` structs.
+    pub async fn snapshot_rooms(&self) -> ChatResult<Vec<RoomSummary>> {
+        let mut listened = HashSet::new();
+        build_room_summaries(
+            &self.client,
+            &self.active_room_id,
+            &self.live_unread_counts,
+            &mut listened,
+        )
+        .await
+    }
+
+    pub(super) fn get_joined_room(&self, room_id_str: &str) -> ChatResult<matrix_sdk::Room> {
+        let room_id: OwnedRoomId = room_id_str
+            .parse()
+            .map_err(|_| ChatError::RoomNotFound(room_id_str.to_string()))?;
+        self.client
+            .get_room(&room_id)
+            .ok_or_else(|| ChatError::RoomNotFound(room_id_str.to_string()))
+    }
+}
+
+async fn build_room_summaries(
+    client: &Client,
+    active_room_id: &Arc<Mutex<Option<String>>>,
+    live_unread_counts: &Arc<Mutex<HashMap<String, u32>>>,
+    listened_rooms: &mut HashSet<OwnedRoomId>,
+) -> ChatResult<Vec<RoomSummary>> {
+    let joined = client.rooms();
+    let mut summaries = Vec::with_capacity(joined.len());
+    let open_room = active_room_id.lock().ok().and_then(|g| g.clone());
+    let live_counts_snapshot = live_unread_counts
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    for room in joined {
+        if room.state() != RoomState::Joined && room.state() != RoomState::Invited {
+            continue;
+        }
+        let rid = room.room_id().to_string();
+        let display_name = room
+            .display_name()
+            .await
+            .map_or_else(|_| rid.clone(), |n| n.to_string());
+
+        let unread_counts = room.unread_notification_counts();
+        let client_unread = room.num_unread_messages();
+        let live_unread = u64::from(*live_counts_snapshot.get(&rid).unwrap_or(&0));
+        let is_direct = room.is_direct().await.unwrap_or(false);
+        let is_encrypted = room.encryption_state().is_encrypted();
+        let is_invited = room.state() == RoomState::Invited;
+        let is_marked_unread = room.is_marked_unread();
+        let effective_unread = if open_room.as_deref() == Some(rid.as_str()) {
+            0
+        } else {
+            client_unread
+                .max(unread_counts.notification_count)
+                .max(live_unread)
+                .max(u64::from(is_invited || is_marked_unread))
+        };
+
+        if listened_rooms.insert(room.room_id().to_owned())
+            && let Some(latest_events) = client.latest_events().await
+        {
+            let _ = latest_events.listen_to_room(room.room_id()).await;
+        }
+
+        let latest = room.latest_event().await;
+        let latest_ts = room
+            .latest_event_timestamp()
+            .map_or(0, |t| i64::from(t.get()));
+        let recency_ts = room
+            .recency_stamp()
+            .map_or(0, |s| i64::try_from(u64::from(s)).unwrap_or(0));
+        let last_activity_ts_ms = if latest_ts > 0 { latest_ts } else { recency_ts };
+
+        let (last_message_preview, last_message_sender) = if is_invited {
+            (Some("Room invite — tap to join".to_string()), None)
+        } else {
+            extract_latest_event_preview(&latest)
+        };
+
+        summaries.push(RoomSummary {
+            room_id: room.room_id().to_string(),
+            display_name,
+            avatar_mxc: room.avatar_url().map(|u| u.to_string()),
+            is_direct,
+            is_encrypted,
+            is_pinned: room.is_favourite(),
+            is_muted: false,
+            parent_space_ids: vec![],
+            custom_folder_ids: vec![],
+            unread_count: u32::try_from(effective_unread).unwrap_or(u32::MAX),
+            highlight_count: u32::try_from(unread_counts.highlight_count).unwrap_or(u32::MAX),
+            last_message_preview,
+            last_message_sender,
+            last_activity_ts_ms,
+            active_call_participants: 0,
+        });
+    }
+
+    crate::folders::sort_rooms(&mut summaries);
+    Ok(summaries)
+}
+
+fn extract_latest_event_preview(latest: &UiLatestEventValue) -> (Option<String>, Option<String>) {
+    match latest {
+        UiLatestEventValue::Remote {
+            sender,
+            profile,
+            content,
+            ..
+        } => {
+            let sender_name = match profile {
+                TimelineDetails::Ready(p) => p
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| sender.to_string()),
+                _ => sender.to_string(),
+            };
+            (preview_for_timeline_content(content), Some(sender_name))
+        }
+        UiLatestEventValue::Local { content, .. } => {
+            (preview_for_timeline_content(content), Some("You".to_string()))
+        }
+        UiLatestEventValue::RemoteInvite { .. } => {
+            (Some("Room invite — tap to join".to_string()), None)
+        }
+        UiLatestEventValue::None => (None, None),
+    }
+}
+
+fn preview_for_timeline_content(content: &TimelineItemContent) -> Option<String> {
+    match content {
+        TimelineItemContent::MsgLike(msg_like) => match &msg_like.kind {
+            MsgLikeKind::Message(m) => Some(preview_for_msgtype(m.msgtype())),
+            MsgLikeKind::Sticker(s) => Some(format!("Sticker {}", s.content().body)),
+            MsgLikeKind::Redacted => Some("Message deleted".to_string()),
+            MsgLikeKind::UnableToDecrypt(_) => Some("Encrypted message".to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn preview_for_msgtype(msgtype: &MessageType) -> String {
+    match msgtype {
+        MessageType::Text(t) => t.body.clone(),
+        MessageType::Notice(n) => n.body.clone(),
+        MessageType::Image(_) => "📷 Photo".to_string(),
+        MessageType::Video(_) => "🎬 Video".to_string(),
+        MessageType::Audio(_) => "🎤 Voice message".to_string(),
+        MessageType::File(f) => format!("📎 {}", f.body),
+        _ => msgtype.body().to_string(),
+    }
+}

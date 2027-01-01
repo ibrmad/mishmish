@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <!-- Centered cleanly inside Android's 66dp adaptive icon safe zone (scale 0.78 around 256,256) -->
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="0.78"
+        android:scaleY="0.78">
+        <!-- Pure sunlit apricot silhouette -->
+        <path android:pathData="M256,174 C280,154 318,154 348,176 C378,200 392,238 388,282 C382,346 328,398 256,398 C184,398 130,346 124,282 C120,238 134,200 164,176 C194,154 232,154 256,174 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:centerX="206"
+                    android:centerY="218"
+                    android:gradientRadius="205"
+                    android:type="radial">
+                    <item android:offset="0.0" android:color="#FFFFC46B" />
+                    <item android:offset="0.50" android:color="#FFEE742A" />
+                    <item android:offset="1.0" android:color="#FFBA3A15" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <!-- Crisp geometric sage leaf -->
+        <path android:pathData="M262,150 C264,112 298,90 336,92 C334,130 300,152 262,150 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:startX="266"
+                    android:startY="148"
+                    android:endX="332"
+                    android:endY="94"
+                    android:type="linear">
+                    <item android:offset="0.0" android:color="#FF226A46" />
+                    <item android:offset="1.0" android:color="#FF4DB27E" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+</vector>

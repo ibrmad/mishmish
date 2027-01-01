@@ -1,0 +1,14 @@
+http:
+  bind_addresses: ["0.0.0.0"]
+  port: 5000
+
+apps:
+  sh.mishmi.app:
+    type: gcm
+    # Provide Firebase service account JSON at server/data/sygnal/firebase-sa.json
+    project_id: "REPLACE_WITH_FIREBASE_PROJECT_ID"
+    service_account_file: "/secrets/firebase-sa.json"
+    # High-priority data-only FCM payload so Android always wakes to decrypt E2EE locally
+    fcm_options:
+      android:
+        priority: high

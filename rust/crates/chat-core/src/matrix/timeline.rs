@@ -1,0 +1,642 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use futures_util::StreamExt;
+use matrix_sdk::room::edit::EditedContent;
+use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
+use matrix_sdk::ruma::events::room::message::{
+    MessageType, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
+};
+use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId};
+use matrix_sdk_ui::timeline::{
+    EventSendState, MsgLikeKind, RoomExt, Timeline, TimelineDetails, TimelineEventItemId,
+    TimelineItem, TimelineItemContent,
+};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::album_reducer::reduce_timeline;
+use crate::error::{ChatError, ChatResult};
+use crate::markup::parse_matrix_html;
+use crate::models::{
+    MediaInfo, MessageContent, RawTimelineMessage, ReactionBadge, ReplyPreview, SendState,
+    SpanKind, StyledSpan, TimelineRow,
+};
+use crate::search::IndexUpsert;
+use crate::stickers::classify_sticker_format;
+
+use super::{LiveMatrixSession, SearchDeltaBatch};
+use super::media::{extract_media_source, extract_sticker_source};
+
+impl LiveMatrixSession {
+    /// Subscribes to a room's live `Timeline` stream with real-time local echoes, remote messages,
+    /// reactions, edits, redactions, and automatic re-decryption when Megolm keys arrive.
+    pub async fn subscribe_timeline<F>(
+        &self,
+        room_id_str: &str,
+        on_update: F,
+    ) -> ChatResult<JoinHandle<()>>
+    where
+        F: Fn(Vec<TimelineRow>) + Send + Sync + 'static,
+    {
+        if let Ok(parsed_room_id) = room_id_str.parse::<OwnedRoomId>() {
+            self.sync_service
+                .room_list_service()
+                .set_room_subscriptions(&[&parsed_room_id])
+                .await;
+        }
+
+        let timeline = self.get_or_create_timeline(room_id_str).await?;
+        let (mut items, mut diff_stream) = timeline.subscribe().await;
+
+        let own_user_id = self.client.user_id().map(ToString::to_string);
+        let search_writer_tx = self.search_writer_tx.clone();
+        let room_id_owned = room_id_str.to_string();
+        let mut indexed_bodies: HashMap<String, String> = HashMap::new();
+
+        // Emit cached items immediately (<50ms) before any network pagination
+        let (initial_rows, upserts, removals) = project_timeline_items(
+            &items,
+            own_user_id.as_deref(),
+            &room_id_owned,
+            &mut indexed_bodies,
+        );
+        let mut last_read_event_id = initial_rows.first().and_then(|r| r.event_id.clone());
+        flush_search_deltas(&search_writer_tx, upserts, removals);
+        on_update(initial_rows);
+
+        // Mark room active & clear live unread count immediately
+        if let Ok(mut active) = self.active_room_id.lock() {
+            *active = Some(room_id_owned.clone());
+        }
+        if let Ok(mut counts) = self.live_unread_counts.lock() {
+            counts.remove(&room_id_owned);
+        }
+        self.unread_tx.send_modify(|v| *v = v.wrapping_add(1));
+
+        // Mark room as read when opened so unread badges clear accurately
+        {
+            let tl_mark = Arc::clone(&timeline);
+            self.rt_handle.spawn(async move {
+                let _ = tl_mark.mark_as_read(ReceiptType::Read).await;
+            });
+        }
+
+        // Kick off non-blocking backward pagination if local cache has few messages
+        if items.len() < 30 {
+            let tl_clone = Arc::clone(&timeline);
+            self.rt_handle.spawn(async move {
+                let _ = tl_clone.paginate_backwards(40).await;
+            });
+        }
+
+        let tl_live = Arc::clone(&timeline);
+        let active_guard_ref = Arc::clone(&self.active_room_id);
+        let guard_room_id = room_id_owned.clone();
+        let handle = self.rt_handle.spawn(async move {
+            struct ActiveRoomGuard {
+                active: Arc<Mutex<Option<String>>>,
+                room_id: String,
+            }
+            impl Drop for ActiveRoomGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut g) = self.active.lock()
+                        && g.as_deref() == Some(self.room_id.as_str())
+                    {
+                        *g = None;
+                    }
+                }
+            }
+            let _guard = ActiveRoomGuard {
+                active: active_guard_ref,
+                room_id: guard_room_id,
+            };
+
+            while let Some(diffs) = diff_stream.next().await {
+                for diff in diffs {
+                    diff.apply(&mut items);
+                }
+                let (rows, upserts, removals) = project_timeline_items(
+                    &items,
+                    own_user_id.as_deref(),
+                    &room_id_owned,
+                    &mut indexed_bodies,
+                );
+                flush_search_deltas(&search_writer_tx, upserts, removals);
+                let newest_event_id = rows.first().and_then(|r| r.event_id.clone());
+                on_update(rows);
+                // Only send a read receipt when a genuinely new remote event arrives
+                if newest_event_id.is_some() && newest_event_id != last_read_event_id {
+                    last_read_event_id = newest_event_id;
+                    let _ = tl_live.mark_as_read(ReceiptType::Read).await;
+                }
+            }
+        });
+
+        Ok(handle)
+    }
+
+    /// Requests older messages in a room; the active `subscribe_timeline` listener receives them automatically.
+    pub async fn paginate_room_backwards(&self, room_id_str: &str, limit: u16) -> ChatResult<bool> {
+        let timeline = self.get_or_create_timeline(room_id_str).await?;
+        timeline
+            .paginate_backwards(limit)
+            .await
+            .map_err(|e| ChatError::Network(e.to_string()))
+    }
+
+    /// One-shot timeline snapshot (used primarily by tests; live UI should use `subscribe_timeline`).
+    pub async fn load_room_timeline(&self, room_id_str: &str, limit: u16) -> ChatResult<Vec<TimelineRow>> {
+        let timeline = self.get_or_create_timeline(room_id_str).await?;
+        let (mut items, _) = timeline.subscribe().await;
+
+        if items.len() < usize::from(limit) {
+            let _ = timeline.paginate_backwards(limit).await;
+            let (refreshed, _) = timeline.subscribe().await;
+            items = refreshed;
+        }
+
+        let own_user_id = self.client.user_id().map(ToString::to_string);
+        let mut indexed = HashMap::new();
+        let (rows, upserts, removals) =
+            project_timeline_items(&items, own_user_id.as_deref(), room_id_str, &mut indexed);
+        if let Ok(mut guard) = self.search_index.lock() {
+            let _ = guard.apply_batch(&upserts, &removals);
+        }
+        Ok(rows)
+    }
+
+    pub(super) async fn get_or_create_timeline(&self, room_id_str: &str) -> ChatResult<Arc<Timeline>> {
+        {
+            let guard = self.timelines.lock().await;
+            if let Some(existing) = guard.get(room_id_str) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+
+        let room = self.get_joined_room(room_id_str)?;
+        let timeline = Arc::new(
+            room.timeline()
+                .await
+                .map_err(|e| ChatError::Protocol(e.to_string()))?,
+        );
+
+        let mut guard = self.timelines.lock().await;
+        guard.insert(room_id_str.to_string(), Arc::clone(&timeline));
+        Ok(timeline)
+    }
+
+    /// Sends a Markdown/plain text message via `Timeline::send` / `Timeline::send_reply`
+    /// (`RoomSendQueue`), producing an instant, non-disappearing local echo that smoothly
+    /// transitions `Sending -> Sent` and merges with the remote echo.
+    pub async fn send_text_message(
+        &self,
+        room_id_str: &str,
+        body: &str,
+        reply_to_event_id: Option<&str>,
+    ) -> ChatResult<()> {
+        let timeline = self.get_or_create_timeline(room_id_str).await?;
+
+        if let Some(reply_id_str) = reply_to_event_id
+            && let Ok(reply_event_id) = reply_id_str.parse::<OwnedEventId>()
+        {
+            let content = RoomMessageEventContentWithoutRelation::text_markdown(body);
+            timeline
+                .send_reply(content, reply_event_id)
+                .await
+                .map_err(|e| ChatError::Protocol(e.to_string()))?;
+            return Ok(());
+        }
+
+        let content = RoomMessageEventContent::text_markdown(body);
+        timeline
+            .send(content.into())
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Toggles (adds or redacts) an emoji reaction via `Timeline::toggle_reaction`.
+    pub async fn toggle_reaction(
+        &self,
+        room_id_str: &str,
+        event_id_str: &str,
+        emoji: &str,
+    ) -> ChatResult<bool> {
+        let timeline = self.get_or_create_timeline(room_id_str).await?;
+        let event_id: OwnedEventId = event_id_str
+            .parse()
+            .map_err(|_| ChatError::Protocol(format!("invalid event_id: {event_id_str}")))?;
+        let item_id = TimelineEventItemId::EventId(event_id);
+        timeline
+            .toggle_reaction(&item_id, emoji)
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))
+    }
+
+    /// Edits an existing text message sent by the current user (`m.replace` relation).
+    pub async fn edit_text_message(
+        &self,
+        room_id_str: &str,
+        event_id_str: &str,
+        new_body: &str,
+    ) -> ChatResult<()> {
+        let timeline = self.get_or_create_timeline(room_id_str).await?;
+        let event_id: OwnedEventId = event_id_str
+            .parse()
+            .map_err(|_| ChatError::Protocol(format!("invalid event_id: {event_id_str}")))?;
+        let item_id = TimelineEventItemId::EventId(event_id);
+        let content = RoomMessageEventContentWithoutRelation::text_markdown(new_body);
+        timeline
+            .edit(&item_id, EditedContent::RoomMessage(content))
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to edit message: {e}")))
+    }
+
+    /// Deletes (redacts) an existing message in the room (`m.room.redaction`).
+    pub async fn redact_message(
+        &self,
+        room_id_str: &str,
+        event_id_str: &str,
+        reason: Option<&str>,
+    ) -> ChatResult<()> {
+        let timeline = self.get_or_create_timeline(room_id_str).await?;
+        let event_id: OwnedEventId = event_id_str
+            .parse()
+            .map_err(|_| ChatError::Protocol(format!("invalid event_id: {event_id_str}")))?;
+        let item_id = TimelineEventItemId::EventId(event_id);
+        timeline
+            .redact(&item_id, reason)
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to delete message: {e}")))
+    }
+
+    /// Marks the room's latest message as read (sends a Matrix `m.read` receipt).
+    pub async fn mark_room_read(&self, room_id_str: &str) -> ChatResult<()> {
+        let timeline = self.get_or_create_timeline(room_id_str).await?;
+        let _ = timeline
+            .mark_as_read(ReceiptType::Read)
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Broadcasts typing state (`m.typing`) to the room.
+    pub async fn set_typing(&self, room_id_str: &str, typing: bool) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        room.typing_notice(typing)
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))
+    }
+}
+
+fn flush_search_deltas(
+    search_writer_tx: &mpsc::UnboundedSender<SearchDeltaBatch>,
+    upserts: Vec<IndexUpsert>,
+    removals: Vec<String>,
+) {
+    if upserts.is_empty() && removals.is_empty() {
+        return;
+    }
+    let _ = search_writer_tx.send((upserts, removals));
+}
+
+fn project_timeline_items(
+    items: &matrix_sdk_ui::eyeball_im::Vector<Arc<TimelineItem>>,
+    own_user_id: Option<&str>,
+    room_id: &str,
+    indexed_bodies: &mut HashMap<String, String>,
+) -> (Vec<TimelineRow>, Vec<IndexUpsert>, Vec<String>) {
+    let mut raw_messages = Vec::with_capacity(items.len());
+    let mut upserts = Vec::new();
+    let mut removals = Vec::new();
+
+    for item in items {
+        if let Some(raw) = map_timeline_item(item, own_user_id) {
+            if let Some(event_id) = raw.event_id.as_ref() {
+                match &raw.content {
+                    MessageContent::Text { plain_body, .. } => {
+                        let needs_upsert = indexed_bodies
+                            .get(event_id)
+                            .is_none_or(|prev| prev != plain_body);
+                        if needs_upsert {
+                            indexed_bodies.insert(event_id.clone(), plain_body.clone());
+                            upserts.push(IndexUpsert {
+                                room_id: room_id.to_string(),
+                                event_id: event_id.clone(),
+                                sender_name: raw.sender_name.clone(),
+                                timestamp_ms: raw.timestamp_ms,
+                                body: plain_body.clone(),
+                            });
+                        }
+                    }
+                    MessageContent::Redacted if indexed_bodies.remove(event_id).is_some() => {
+                        removals.push(event_id.clone());
+                    }
+                    _ => {}
+                }
+            }
+            raw_messages.push(raw);
+        }
+    }
+
+    let mut rows = reduce_timeline(&raw_messages);
+    // Reverse so index 0 is newest for Android LazyColumn(reverseLayout = true)
+    rows.reverse();
+    (rows, upserts, removals)
+}
+
+#[allow(clippy::too_many_lines)]
+fn map_timeline_item(
+    item: &TimelineItem,
+    own_user_id: Option<&str>,
+) -> Option<RawTimelineMessage> {
+    let event = item.as_event()?;
+
+    let sender_id = event.sender().to_string();
+    let sender_name = match event.sender_profile() {
+        TimelineDetails::Ready(profile) => profile
+            .display_name
+            .clone()
+            .unwrap_or_else(|| sender_id.clone()),
+        _ => sender_id.clone(),
+    };
+    let sender_avatar_mxc = match event.sender_profile() {
+        TimelineDetails::Ready(profile) => profile.avatar_url.as_ref().map(ToString::to_string),
+        _ => None,
+    };
+
+    let reactions: Vec<ReactionBadge> = event
+        .reactions()
+        .iter()
+        .map(|(key, senders)| ReactionBadge {
+            key: key.clone(),
+            count: u32::try_from(senders.len()).unwrap_or(u32::MAX),
+            includes_me: own_user_id
+                .is_some_and(|me| senders.keys().any(|uid| uid.as_str() == me)),
+        })
+        .collect();
+
+    let (content, reply_to) = match event.content() {
+        TimelineItemContent::MsgLike(msg_like) => {
+            let reply_preview = msg_like.in_reply_to.as_ref().map(|reply| {
+                let (replied_sender, snippet) = match &reply.event {
+                    TimelineDetails::Ready(embedded) => {
+                        let r_sender = match &embedded.sender_profile {
+                            TimelineDetails::Ready(p) => p
+                                .display_name
+                                .clone()
+                                .unwrap_or_else(|| embedded.sender.to_string()),
+                            _ => embedded.sender.to_string(),
+                        };
+                        let r_body = match &embedded.content {
+                            TimelineItemContent::MsgLike(m) => match &m.kind {
+                                MsgLikeKind::Message(inner) => inner.body().to_string(),
+                                MsgLikeKind::Sticker(s) => s.content().body.clone(),
+                                MsgLikeKind::Redacted => "Deleted message".to_string(),
+                                MsgLikeKind::UnableToDecrypt(_) => "Encrypted message".to_string(),
+                                _ => "Message".to_string(),
+                            },
+                            _ => "Message".to_string(),
+                        };
+                        (r_sender, r_body)
+                    }
+                    _ => ("Reply".to_string(), "Original message".to_string()),
+                };
+                ReplyPreview {
+                    event_id: reply.event_id.to_string(),
+                    sender_name: replied_sender,
+                    body_preview: snippet,
+                }
+            });
+
+            let mapped = match &msg_like.kind {
+                MsgLikeKind::Message(msg) => map_message_type(msg.msgtype(), msg.is_edited()),
+                MsgLikeKind::Sticker(sticker) => {
+                    let s = sticker.content();
+                    let (mxc_uri, encrypted_file_json) = extract_sticker_source(&s.source);
+                    let mime = s
+                        .info
+                        .mimetype
+                        .clone()
+                        .unwrap_or_else(|| "image/webp".to_string());
+                    let format = classify_sticker_format(&mime);
+                    MessageContent::Sticker {
+                        body: s.body.clone(),
+                        media: MediaInfo {
+                            mxc_uri,
+                            encrypted_file_json,
+                            mime_type: mime,
+                            width: s.info.width.and_then(|u| u32::try_from(u).ok()),
+                            height: s.info.height.and_then(|u| u32::try_from(u).ok()),
+                            size_bytes: s.info.size.map(u64::from),
+                            blurhash: s.info.blurhash.clone(),
+                            thumbnail_mxc: None,
+                            duration_ms: None,
+                        },
+                        format,
+                        pack_room_id: None,
+                    }
+                }
+                MsgLikeKind::Redacted => MessageContent::Redacted,
+                MsgLikeKind::UnableToDecrypt(_) => MessageContent::UnableToDecrypt,
+                _ => return None,
+            };
+            (mapped, reply_preview)
+        }
+        _ => return None,
+    };
+
+    let ts_ms = i64::from(event.timestamp().get());
+    let event_id = event.event_id().map(ToString::to_string);
+    let send_state = match event.send_state() {
+        Some(EventSendState::NotSentYet { .. }) => SendState::Sending,
+        Some(EventSendState::SendingFailed { .. }) => SendState::Failed,
+        Some(EventSendState::Sent { .. }) | None => SendState::Sent,
+    };
+
+    Some(RawTimelineMessage {
+        stable_id: item.unique_id().0.clone(),
+        event_id,
+        sender_id,
+        sender_name,
+        sender_avatar_mxc,
+        is_own: event.is_own(),
+        timestamp_ms: ts_ms,
+        send_state,
+        reply_to,
+        reactions,
+        album_group_id: None,
+        content,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn map_message_type(msgtype: &MessageType, is_edited: bool) -> MessageContent {
+    match msgtype {
+        MessageType::Text(t) => {
+            let spans = t.formatted.as_ref().map_or_else(
+                || {
+                    vec![StyledSpan {
+                        text: t.body.clone(),
+                        kind: SpanKind::Plain,
+                        href: None,
+                    }]
+                },
+                |fmt| parse_matrix_html(&fmt.body),
+            );
+            MessageContent::Text {
+                plain_body: t.body.clone(),
+                spans,
+                is_edited,
+            }
+        }
+        MessageType::Notice(n) => MessageContent::Text {
+            plain_body: n.body.clone(),
+            spans: vec![StyledSpan {
+                text: n.body.clone(),
+                kind: SpanKind::Plain,
+                href: None,
+            }],
+            is_edited,
+        },
+        MessageType::Image(img) => {
+            let (mxc_uri, encrypted_file_json) = extract_media_source(&img.source);
+            MessageContent::Image {
+                media: MediaInfo {
+                    mxc_uri,
+                    encrypted_file_json,
+                    mime_type: img
+                        .info
+                        .as_ref()
+                        .and_then(|i| i.mimetype.clone())
+                        .unwrap_or_else(|| "image/jpeg".to_string()),
+                    width: img
+                        .info
+                        .as_ref()
+                        .and_then(|i| i.width)
+                        .and_then(|u| u32::try_from(u).ok()),
+                    height: img
+                        .info
+                        .as_ref()
+                        .and_then(|i| i.height)
+                        .and_then(|u| u32::try_from(u).ok()),
+                    size_bytes: img.info.as_ref().and_then(|i| i.size).map(u64::from),
+                    blurhash: img.info.as_ref().and_then(|i| i.blurhash.clone()),
+                    thumbnail_mxc: None,
+                    duration_ms: None,
+                },
+                caption: Some(img.body.clone()),
+            }
+        }
+        MessageType::Video(vid) => {
+            let (mxc_uri, encrypted_file_json) = extract_media_source(&vid.source);
+            MessageContent::Video {
+                media: MediaInfo {
+                    mxc_uri,
+                    encrypted_file_json,
+                    mime_type: vid
+                        .info
+                        .as_ref()
+                        .and_then(|i| i.mimetype.clone())
+                        .unwrap_or_else(|| "video/mp4".to_string()),
+                    width: vid
+                        .info
+                        .as_ref()
+                        .and_then(|i| i.width)
+                        .and_then(|u| u32::try_from(u).ok()),
+                    height: vid
+                        .info
+                        .as_ref()
+                        .and_then(|i| i.height)
+                        .and_then(|u| u32::try_from(u).ok()),
+                    size_bytes: vid.info.as_ref().and_then(|i| i.size).map(u64::from),
+                    blurhash: vid.info.as_ref().and_then(|i| i.blurhash.clone()),
+                    thumbnail_mxc: None,
+                    duration_ms: vid
+                        .info
+                        .as_ref()
+                        .and_then(|i| i.duration)
+                        .and_then(|d| u32::try_from(d.as_millis()).ok()),
+                },
+                caption: Some(vid.body.clone()),
+            }
+        }
+        MessageType::Audio(aud) => {
+            let (mxc_uri, encrypted_file_json) = extract_media_source(&aud.source);
+            let duration_ms = aud
+                .info
+                .as_ref()
+                .and_then(|i| i.duration)
+                .and_then(|d| u32::try_from(d.as_millis()).ok())
+                .or_else(|| {
+                    aud.audio
+                        .as_ref()
+                        .and_then(|a| u32::try_from(a.duration.as_millis()).ok())
+                });
+            let waveform = aud
+                .audio
+                .as_ref()
+                .map(|a| {
+                    a.waveform
+                        .iter()
+                        .map(|b| {
+                            let pct = (u64::from(b.get()) * 100) / 1024;
+                            u8::try_from(pct.clamp(10, 100)).unwrap_or(50)
+                        })
+                        .collect::<Vec<u8>>()
+                })
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| vec![30, 55, 80, 45, 70, 90, 60, 40, 65, 85, 50, 35]);
+
+            MessageContent::VoiceNote {
+                media: MediaInfo {
+                    mxc_uri,
+                    encrypted_file_json,
+                    mime_type: aud
+                        .info
+                        .as_ref()
+                        .and_then(|i| i.mimetype.clone())
+                        .unwrap_or_else(|| "audio/mp4".to_string()),
+                    width: None,
+                    height: None,
+                    size_bytes: aud.info.as_ref().and_then(|i| i.size).map(u64::from),
+                    blurhash: None,
+                    thumbnail_mxc: None,
+                    duration_ms,
+                },
+                waveform,
+            }
+        }
+        MessageType::File(file) => {
+            let (mxc_uri, encrypted_file_json) = extract_media_source(&file.source);
+            MessageContent::File {
+                filename: file.body.clone(),
+                media: MediaInfo {
+                    mxc_uri,
+                    encrypted_file_json,
+                    mime_type: file
+                        .info
+                        .as_ref()
+                        .and_then(|i| i.mimetype.clone())
+                        .unwrap_or_else(|| "application/octet-stream".to_string()),
+                    width: None,
+                    height: None,
+                    size_bytes: file.info.as_ref().and_then(|i| i.size).map(u64::from),
+                    blurhash: None,
+                    thumbnail_mxc: None,
+                    duration_ms: None,
+                },
+            }
+        }
+        _ => MessageContent::Text {
+            plain_body: msgtype.body().to_string(),
+            spans: vec![StyledSpan {
+                text: msgtype.body().to_string(),
+                kind: SpanKind::Plain,
+                href: None,
+            }],
+            is_edited,
+        },
+    }
+}

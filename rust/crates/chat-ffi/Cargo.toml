@@ -1,0 +1,28 @@
+[package]
+name = "chat-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "chat_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["matrix-live"]
+matrix-live = ["chat-core/matrix-live"]
+
+[dependencies]
+chat-core = { workspace = true, default-features = false }
+tokio.workspace = true
+uniffi.workspace = true
+tracing.workspace = true
+thiserror.workspace = true

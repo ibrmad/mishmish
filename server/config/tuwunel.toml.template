@@ -1,0 +1,52 @@
+# Tuwunel v2.x Production Configuration (rendered by ./scripts/bootstrap.sh)
+# WARNING: server_name CANNOT be changed after first startup without wiping the database.
+
+[global]
+server_name = "${MATRIX_DOMAIN}"
+database_path = "/var/lib/tuwunel"
+
+[global.configuration]
+# Fail fast on typos or invalid/deprecated config keys
+error_on_unknown_opts = true
+
+[global.admin]
+# Allows scheduled online RocksDB backups via `docker compose kill -s SIGUSR2 tuwunel`
+signal_execute = ["server backup-database"]
+
+[global.http]
+max_request_size = "${MAX_UPLOAD_SIZE}"
+# Trust Caddy's rightmost X-Forwarded-For value for per-IP rate limiting & audit logs
+ip_source = "rightmost_x_forwarded_for"
+
+[global.http.listen]
+address = ["0.0.0.0"]
+port = 8008
+
+[global.registration]
+${TUWUNEL_REGISTRATION_CONFIG}
+displayname_suffix = ""
+grant_admin_to_first_user = true
+shared_secret = "${TUWUNEL_REGISTRATION_SHARED_SECRET}"
+
+[global.federation]
+enable = ${ALLOW_FEDERATION}
+
+[global.database.backup]
+path = "/var/lib/tuwunel-backups"
+keep = 7
+
+${TUWUNEL_R2_MEDIA_BLOCK}
+
+[global.well_known]
+client = "https://${MATRIX_HOST}"
+server = "${MATRIX_HOST}:443"
+livekit_url = "https://${RTC_HOST}/livekit/jwt"
+
+[global.appservice.livekit_jwt_service]
+url = "http://lk-jwt-service:8080"
+as_token = "${LIVEKIT_AS_TOKEN}"
+hs_token = "${LIVEKIT_HS_TOKEN}"
+sender_localpart = "_livekit_rtc"
+scopes = ["urn:matrix:client:io.element.msc4502:rooms:is_joined"]
+proxy_prefix = "rtc/livekit"
+proxy_url = "http://lk-jwt-service:8080"

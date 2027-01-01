@@ -1,0 +1,40 @@
+# Rust Matrix 2.0 Caddy Reverse Proxy (Automatic HTTPS + HTTP/3 + WebSockets + Security Headers)
+
+(security_headers) {
+    header {
+        Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        -Server
+        -Via
+    }
+}
+
+${CADDY_WELL_KNOWN_BLOCK}
+
+# Homeserver endpoint (Client-Server API + delegated federation on 443 + fallback 8448)
+${MATRIX_HOST}, ${MATRIX_HOST}:8448 {
+    import security_headers
+
+    # Block unauthenticated Synapse-compat version disclosure endpoint
+    handle /_synapse/admin/v1/server_version {
+        respond 404
+    }
+
+    reverse_proxy tuwunel:8008 {
+        header_up X-Forwarded-Proto https
+    }
+}
+
+# MatrixRTC / LiveKit signaling + JWT token service
+${RTC_HOST} {
+    import security_headers
+
+    handle_path /livekit/jwt/* {
+        reverse_proxy lk-jwt-service:8080
+    }
+
+    handle_path /livekit/sfu/* {
+        reverse_proxy livekit:7880
+    }
+}

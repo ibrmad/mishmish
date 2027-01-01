@@ -1,0 +1,48 @@
+# Mishmish Architecture
+
+Mishmish splits protocol logic and UI cleanly across a shared Rust core (`rust/`) and a native Android Jetpack Compose client (`android/`), paired with a self-hosted Matrix 2.0 server stack (`server/`).
+
+## Repository Layout
+
+```text
+├── rust/
+│   └── crates/
+│       ├── chat-core/      # Matrix SDK facade, sync, E2EE, search, media, stickers, RTC
+│       └── chat-ffi/       # Thin UniFFI bindings (cdylib/staticlib) for Kotlin (and future Swift)
+├── android/
+│   ├── app/                # Application entry, navigation, MainActivity, ProGuard/R8 rules
+│   ├── core-design/        # Warm Tactile Surface theme, Figtree typography, motion, shared widgets
+│   ├── core-rust/          # ChatRepository, Keystore session storage, media/sticker stores, UniFFI glue
+│   ├── feature-auth/       # Welcome, homeserver discovery, sign-in, invite-code signup
+│   ├── feature-roomlist/   # Chats, folder filters, global search, calls list, settings & key backup
+│   ├── feature-timeline/   # Chat timeline, composer, replies, reactions, voice notes, stickers, media viewer
+│   └── feature-calls/      # Foreground LiveKit SFrame voice/video calls & incoming call ringing
+├── server/                 # Tuwunel + LiveKit + lk-jwt-service + Caddy + R2 backups
+├── scripts/                # Portable Android Rust cross-compilation & 16 KB alignment check
+└── docs/                   # Architecture, design tokens, and brand SVG assets
+```
+
+## Shared Rust Core (`rust/`)
+
+- **Matrix 2.0 SDK:** Built on `matrix-sdk 0.21` and `matrix-sdk-ui 0.21` with `SyncService` (Simplified Sliding Sync, `MSC4186`), `RoomSendQueue` for offline-capable local echoes, and encrypted SQLite crypto/state storage.
+- **TLS & Networking:** All HTTP clients (`discover_homeserver`, `matrix-sdk`, and LiveKit JWT requests) use `rustls-webpki` with Mozilla's compiled-in root CAs (`webpki-root-certs`). Plaintext `http://` is rejected outside loopback debug builds.
+- **Safety Invariants:** Workspace lints enforce `unsafe_code = "forbid"`, `unwrap_used = "deny"`, and `expect_used = "deny"`.
+- **In-Memory Search:** Decrypted message indexing (`search.rs`) runs in a volatile RAM-only SQLite FTS5 instance fed asynchronously off the UI thread. No plaintext search index is written to disk.
+- **Media Cache (`matrix/media.rs`):** Handles `MSC3916` authenticated media and E2EE decryption into an app-private cache (`0o600` file permissions, atomic writes, 250 MB LRU eviction).
+- **Markup & Stickers:** Matrix HTML and spoilers are parsed in Rust (`markup.rs`). Sticker pack parsing (`MSC2545` / `im.ponies.*`) and size-capped `.tgs` decompression live in `stickers.rs`.
+- **UniFFI Boundary (`chat-ffi`):** Uses UniFFI proc-macros (`#[uniffi::export]`) with Tokio async bridging and cancellable `FfiSubscription` handles that abort background tasks on drop.
+
+## Android Client (`android/`)
+
+- **UI & Performance:** Jetpack Compose (`minSdk 29`, `targetSdk 37`), edge-to-edge insets, `@Immutable` UI models with `kotlinx.collections.immutable`, custom draw-phase spring feedback, and 16 KB ELF page-aligned `arm64-v8a` native libraries.
+- **Secure Storage (`SecureSessionStore.kt`):** Encrypts the persisted session JSON, SQLite store passphrase, recovery key, and muted room list using AES-256-GCM backed by Android Keystore. Sign-out wipes both encrypted preferences and local cache/store directories.
+- **Media & Audio:** Coil 3 with a custom `MatrixMediaFetcher` backed by Rust's decrypted media cache, SHA-256 bounded video thumbnail cache (50 MB LRU), and a shared Media3 `ExoPlayer` for voice notes and inline video playback.
+- **Calls (`feature-calls`):** Exchanges Matrix OpenID tokens with `lk-jwt-service` for LiveKit room JWTs, then connects with fail-closed SFrame E2EE (`E2EEOptions`). Missing or invalid SFrame keys abort the call rather than falling back to unencrypted media.
+
+## Known Gaps & Roadmap
+
+- **Push Notifications:** FCM (via Sygnal) and UnifiedPush distributors + `MessagingStyle` / `CallStyle` notifications.
+- **Background Call Lifecycle:** Full `androidx.core:core-telecom` (`CallsManager.addCall`) and `ForegroundService` (`microphone`/`camera`) integration so calls survive screen lock and app switching.
+- **Call Key Rotation & Verification:** Per-participant MatrixRTC SFrame key rotation (currently exchanged via Megolm-encrypted room events) and interactive emoji/QR cross-signing verification.
+- **Animated Vector Stickers:** Wiring a native Lottie/ThorVG renderer to the existing `.tgs` Rust decoder.
+- **iOS Client:** Native SwiftUI frontend reusing `chat-core` and `chat-ffi`.

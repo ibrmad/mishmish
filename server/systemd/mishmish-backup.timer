@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Mishmish nightly encrypted backup to Cloudflare R2
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

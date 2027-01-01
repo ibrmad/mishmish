@@ -1,0 +1,17 @@
+[Unit]
+Description=Mishmish Tuwunel hot RocksDB + encrypted Cloudflare R2 backup
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ops
+Group=ops
+WorkingDirectory=/opt/mishmish
+ExecStart=/opt/mishmish/scripts/backup.sh
+Nice=10
+IOSchedulingClass=best-effort
+TimeoutStartSec=1800
+
+[Install]
+WantedBy=multi-user.target

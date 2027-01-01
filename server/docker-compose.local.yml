@@ -1,0 +1,97 @@
+# Fast, zero-TLS local development Matrix 2.0 stack (Synapse + Postgres 17 + LiveKit SFU + lk-jwt-service)
+# Exposes loopback-only ports (127.0.0.1) for macOS integration tests & Android via `adb reverse`.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run ./scripts/start-local-dev.sh}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8 --lc-collate=C --lc-ctype=C"
+    volumes:
+      - ./data/local_postgres:/var/lib/postgresql/data
+      - ./generated/init-db.sql:/docker-entrypoint-initdb.d/01-init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - local_matrix
+
+  synapse:
+    image: ghcr.io/element-hq/synapse:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SYNAPSE_CONFIG_PATH: /config/homeserver.local.yaml
+    ports:
+      - "127.0.0.1:8008:8008"
+    volumes:
+      - ./generated/homeserver.local.yaml:/config/homeserver.local.yaml:ro
+      - ./generated/lk-as-registration.yaml:/config/lk-as-registration.yaml:ro
+      - ./generated/synapse.signing.key:/config/synapse.signing.key:ro
+      - ./data/local_synapse_media:/data/media_store
+    healthcheck:
+      test: ["CMD", "curl", "-fSs", "http://localhost:8008/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - local_matrix
+
+  livekit:
+    image: livekit/livekit-server:latest
+    command: ["--config", "/etc/livekit.local.yaml", "--dev", "--node-ip=${LIVEKIT_NODE_IP:-127.0.0.1}"]
+    ports:
+      - "7880:7880/tcp"
+      - "7881:7881/tcp"
+      - "7882:7882/udp"
+    volumes:
+      - ./generated/livekit.local.yaml:/etc/livekit.local.yaml:ro
+    networks:
+      - local_matrix
+
+  lk-jwt-service:
+    image: ghcr.io/element-hq/lk-jwt-service:latest
+    depends_on:
+      - livekit
+      - synapse
+    environment:
+      LIVEKIT_JWT_BIND: ":8080"
+      LIVEKIT_URL: "ws://127.0.0.1:7880"
+      LIVEKIT_KEY: ${LIVEKIT_API_KEY:?Run ./scripts/start-local-dev.sh}
+      LIVEKIT_SECRET: ${LIVEKIT_API_SECRET:?Run ./scripts/start-local-dev.sh}
+      LIVEKIT_AS_TOKEN: ${LIVEKIT_AS_TOKEN:?Run ./scripts/start-local-dev.sh}
+      LIVEKIT_HS_TOKEN: ${LIVEKIT_HS_TOKEN:?Run ./scripts/start-local-dev.sh}
+      LIVEKIT_HS_SERVER_NAME: "localhost"
+      LIVEKIT_CS_API_URL_OVERRIDES: "localhost=http://synapse:8008"
+      LIVEKIT_INSECURE_SKIP_VERIFY_TLS: "YES_I_KNOW_WHAT_I_AM_DOING"
+    ports:
+      - "127.0.0.1:8082:8080"
+    networks:
+      - local_matrix
+
+  # Local-dev shim so lk-jwt-service reaches Synapse (https://localhost:8448) and LiveKit (http://127.0.0.1:7880)
+  lk-federation-tls:
+    image: caddy:2-alpine
+    depends_on:
+      - lk-jwt-service
+      - synapse
+      - livekit
+    network_mode: "service:lk-jwt-service"
+    volumes:
+      - ./config/Caddyfile.local-shim:/etc/caddy/Caddyfile:ro
+
+  # Ketesa (modern 2026 Synapse & MAS Admin Web UI) -> http://127.0.0.1:8088
+  ketesa:
+    image: ghcr.io/etkecc/ketesa:latest
+    ports:
+      - "127.0.0.1:8088:8080"
+    networks:
+      - local_matrix
+
+networks:
+  local_matrix:
+    driver: bridge

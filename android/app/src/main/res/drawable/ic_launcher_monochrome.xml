@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <!-- Pure 2-path monochrome Mishmish apricot for Android 13+ Material You themed icons -->
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="0.78"
+        android:scaleY="0.78">
+        <path
+            android:fillColor="#FF000000"
+            android:pathData="M256,174 C280,154 318,154 348,176 C378,200 392,238 388,282 C382,346 328,398 256,398 C184,398 130,346 124,282 C120,238 134,200 164,176 C194,154 232,154 256,174 Z" />
+        <path
+            android:fillColor="#FF000000"
+            android:pathData="M262,150 C264,112 298,90 336,92 C334,130 300,152 262,150 Z" />
+    </group>
+</vector>

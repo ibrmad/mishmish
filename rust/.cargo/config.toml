@@ -1,0 +1,7 @@
+# Android 15+ mandatory 16 KB ELF page alignment.
+# Target linkers/archivers are resolved portably via CARGO_TARGET_* env vars in scripts/build-android-rust.sh.
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]

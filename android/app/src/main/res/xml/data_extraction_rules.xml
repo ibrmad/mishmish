@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <!-- Never export encrypted Matrix keys, session tokens, or local message stores -->
+    <cloud-backup>
+        <exclude domain="file" path="matrix_core" />
+        <exclude domain="sharedpref" path="chat_secure_session.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="matrix_core" />
+        <exclude domain="sharedpref" path="chat_secure_session.xml" />
+    </device-transfer>
+</data-extraction-rules>

@@ -1,0 +1,41 @@
+# OS, Editor & Local Tooling
+.DS_Store
+.idea/
+*.iml
+.vscode/
+*.swp
+*.log
+*.hprof
+.impeccable/
+
+# Secrets
+.env
+.env.local
+
+# Rust
+rust/target/
+**/target/
+Cargo.lock.bak
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/**/build/
+android/local.properties
+android/core-rust/src/main/jniLibs/
+android/core-rust/src/main/kotlin/uniffi/
+*.apk
+*.aab
+*.keystore
+*.jks
+google-services.json
+
+# Self-Hosted Server Secrets, Backups & Runtime Data
+server/.env
+server/generated/
+server/data/
+server/backups/
+.cloudflare/
+*.key
+*.pem
+*.signing.key

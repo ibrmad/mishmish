@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgP2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDFBF7"/>
+      <stop offset="100%" stop-color="#F2EAE0"/>
+    </linearGradient>
+    <radialGradient id="fruitP2" cx="30%" cy="24%" r="78%">
+      <stop offset="0%" stop-color="#FFC268"/>
+      <stop offset="50%" stop-color="#EE742A"/>
+      <stop offset="100%" stop-color="#BA3A15"/>
+    </radialGradient>
+    <linearGradient id="leafP2" x1="0.1" y1="0.9" x2="0.9" y2="0.1">
+      <stop offset="0%" stop-color="#226A46"/>
+      <stop offset="100%" stop-color="#48AC79"/>
+    </linearGradient>
+    <filter id="shP2" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#7A3214" flood-opacity="0.18"/>
+    </filter>
+  </defs>
+
+  <rect width="512" height="512" fill="url(#bgP2)"/>
+
+  <g filter="url(#shP2)">
+    <path d="M256 174 C280 154 318 154 348 176 C378 200 392 238 388 282 C382 346 328 398 256 398 C184 398 130 346 124 282 C120 238 134 200 164 176 C194 154 232 154 256 174 Z" fill="url(#fruitP2)"/>
+  </g>
+
+  <path d="M262 150 C264 112 298 90 336 92 C334 130 300 152 262 150 Z" fill="url(#leafP2)"/>
+</svg>

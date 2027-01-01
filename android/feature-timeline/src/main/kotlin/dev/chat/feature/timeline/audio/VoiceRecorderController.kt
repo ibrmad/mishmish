@@ -1,0 +1,144 @@
+package dev.chat.feature.timeline.audio
+
+import android.content.Context
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.SystemClock
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.File
+
+/**
+ * Owns Android [MediaRecorder] lifecycle and amplitude sampling outside Compose recomposition.
+ * Always call [release] when the hosting timeline screen leaves composition.
+ */
+class VoiceRecorderController(
+    context: Context,
+    private val scope: CoroutineScope,
+) {
+    private val appContext = context.applicationContext
+
+    private val _isRecording = MutableStateFlow(false)
+    val isRecording: StateFlow<Boolean> = _isRecording.asStateFlow()
+
+    private val _recordingSeconds = MutableStateFlow(0)
+    val recordingSeconds: StateFlow<Int> = _recordingSeconds.asStateFlow()
+
+    private var activeRecorder: MediaRecorder? = null
+    private var activeAudioFile: File? = null
+    private var recordingStartMs: Long = 0L
+    private val recordedSamples = mutableListOf<Int>()
+    private var samplingJob: Job? = null
+
+    fun start() {
+        if (_isRecording.value) return
+
+        var recorder: MediaRecorder? = null
+        var outFile: File? = null
+        try {
+            val outDir = File(appContext.cacheDir, "voice_notes").apply { mkdirs() }
+            outFile = File(outDir, "voice_${System.currentTimeMillis()}.m4a")
+            recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(appContext)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaRecorder()
+            }
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            recorder.setAudioSamplingRate(44100)
+            recorder.setAudioEncodingBitRate(64000)
+            recorder.setOutputFile(outFile.absolutePath)
+            recorder.prepare()
+            recorder.start()
+
+            recordedSamples.clear()
+            activeRecorder = recorder
+            activeAudioFile = outFile
+            recordingStartMs = SystemClock.elapsedRealtime()
+            _recordingSeconds.value = 0
+            _isRecording.value = true
+
+            samplingJob?.cancel()
+            samplingJob = scope.launch {
+                while (isActive && _isRecording.value) {
+                    delay(100L)
+                    _recordingSeconds.value =
+                        ((SystemClock.elapsedRealtime() - recordingStartMs) / 1000L).toInt()
+                    val amp = try {
+                        activeRecorder?.maxAmplitude ?: 0
+                    } catch (_: Exception) {
+                        0
+                    }
+                    val pct = ((amp / 24000f) * 100f).toInt().coerceIn(12, 100)
+                    recordedSamples.add(pct)
+                }
+            }
+        } catch (_: Exception) {
+            try {
+                recorder?.release()
+            } catch (_: Exception) {
+            }
+            outFile?.delete()
+            activeRecorder = null
+            activeAudioFile = null
+            _recordingSeconds.value = 0
+            _isRecording.value = false
+        }
+    }
+
+    fun finish(
+        send: Boolean,
+        onCompleted: (File, Long, List<Int>) -> Unit = { _, _, _ -> },
+    ) {
+        samplingJob?.cancel()
+        samplingJob = null
+
+        val recorder = activeRecorder
+        val file = activeAudioFile
+        val elapsedMs = (SystemClock.elapsedRealtime() - recordingStartMs).coerceAtLeast(300L)
+        val samplesSnapshot = recordedSamples.toList()
+
+        activeRecorder = null
+        activeAudioFile = null
+        recordedSamples.clear()
+        _isRecording.value = false
+        _recordingSeconds.value = 0
+
+        try {
+            recorder?.stop()
+        } catch (_: Exception) {
+            // Short recording stop error
+        }
+        try {
+            recorder?.release()
+        } catch (_: Exception) {
+        }
+
+        if (send && file != null && file.exists() && file.length() > 0L) {
+            val samples = if (samplesSnapshot.isEmpty()) {
+                DEFAULT_WAVEFORM
+            } else {
+                samplesSnapshot.takeLast(48)
+            }
+            onCompleted(file, elapsedMs, samples)
+        } else {
+            file?.delete()
+        }
+    }
+
+    fun release() {
+        finish(send = false)
+    }
+
+    private companion object {
+        val DEFAULT_WAVEFORM = listOf(25, 45, 70, 55, 80, 60, 40, 65, 50, 35)
+    }
+}

@@ -1,0 +1,250 @@
+package dev.chat.feature.timeline.components
+
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import com.adamglin.PhosphorIcons
+import com.adamglin.phosphoricons.Bold
+import com.adamglin.phosphoricons.Regular
+import com.adamglin.phosphoricons.bold.ArrowBendUpLeft
+import com.adamglin.phosphoricons.regular.Copy
+import com.adamglin.phosphoricons.regular.PencilSimple
+import com.adamglin.phosphoricons.regular.Trash
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.chat.core.design.components.BlurBehindWindow
+import dev.chat.core.design.components.ChatMotion
+import dev.chat.core.design.components.IconMedallion
+import dev.chat.core.design.components.TactileFeedback
+import dev.chat.core.design.components.rememberReducedMotion
+import dev.chat.core.design.components.tactileClickable
+import dev.chat.core.design.theme.LocalChatPalette
+import dev.chat.core.rust.model.MessageContentUi
+import dev.chat.core.rust.model.TimelineRowUi
+
+private val QuickReactionEmojis = listOf("❤️", "👍", "😂", "😮", "😢", "🔥")
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MessageActionSheet(
+    row: TimelineRowUi,
+    onDismiss: () -> Unit,
+    onReact: (String) -> Unit,
+    onReply: () -> Unit,
+    onCopy: (String) -> Unit,
+    onEdit: (eventId: String, currentText: String) -> Unit,
+    onDelete: (eventId: String) -> Unit,
+) {
+    val palette = LocalChatPalette.current
+    val textContent = row.content as? MessageContentUi.Text
+    val serverEventId = row.eventId?.takeIf { it.startsWith("$") }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = palette.canvasBackground,
+        shape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp),
+        scrimColor = Color.Black.copy(alpha = 0.08f),
+    ) {
+        BlurBehindWindow()
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 4.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // Quick Emoji Reaction Pill Bar with crisp staggered GPU reveal
+            val reduced = rememberReducedMotion()
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = palette.cardSurface,
+                border = BorderStroke(1.dp, palette.cardBorder),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    QuickReactionEmojis.forEachIndexed { idx, emoji ->
+                        val reveal = remember(emoji) { Animatable(if (reduced) 1f else 0f) }
+                        LaunchedEffect(emoji, reduced) {
+                            if (!reduced) {
+                                reveal.animateTo(
+                                    targetValue = 1f,
+                                    animationSpec = tween(
+                                        durationMillis = 200,
+                                        delayMillis = idx * 24,
+                                        easing = ChatMotion.EaseOutQuint,
+                                    ),
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .graphicsLayer {
+                                    val p = reveal.value
+                                    val s = 0.72f + 0.28f * p
+                                    scaleX = s
+                                    scaleY = s
+                                    translationY = (1f - p) * 10.dp.toPx()
+                                    alpha = p.coerceIn(0f, 1f)
+                                }
+                                .clip(CircleShape)
+                                .background(palette.subtleSurface)
+                                .tactileClickable(
+                                    onClick = {
+                                        onReact(emoji)
+                                        onDismiss()
+                                    },
+                                    feedback = TactileFeedback.Confirm,
+                                    pressedScale = 0.88f,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(text = emoji, fontSize = 22.sp)
+                        }
+                    }
+                }
+            }
+
+            // Grouped Actions Card with warm-sand medallions
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = palette.cardSurface,
+                border = BorderStroke(1.dp, palette.cardBorder),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    ActionSheetRow(
+                        icon = PhosphorIcons.Bold.ArrowBendUpLeft,
+                        label = "Reply",
+                        onClick = {
+                            onReply()
+                            onDismiss()
+                        },
+                    )
+
+                    if (textContent != null && textContent.plainBody.isNotBlank()) {
+                        HorizontalDivider(
+                            color = palette.divider,
+                            thickness = 1.dp,
+                            modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                        )
+                        ActionSheetRow(
+                            icon = PhosphorIcons.Regular.Copy,
+                            label = "Copy text",
+                            onClick = {
+                                onCopy(textContent.plainBody)
+                                onDismiss()
+                            },
+                        )
+                    }
+
+                    if (row.isOwn && serverEventId != null && textContent != null) {
+                        HorizontalDivider(
+                            color = palette.divider,
+                            thickness = 1.dp,
+                            modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                        )
+                        ActionSheetRow(
+                            icon = PhosphorIcons.Regular.PencilSimple,
+                            label = "Edit message",
+                            onClick = {
+                                onEdit(serverEventId, textContent.plainBody)
+                                onDismiss()
+                            },
+                        )
+                    }
+
+                    if (row.isOwn && serverEventId != null) {
+                        HorizontalDivider(
+                            color = palette.divider,
+                            thickness = 1.dp,
+                            modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                        )
+                        ActionSheetRow(
+                            icon = PhosphorIcons.Regular.Trash,
+                            label = "Delete message",
+                            tint = palette.destructive,
+                            medallionBg = palette.destructiveSoft,
+                            onClick = {
+                                onDelete(serverEventId)
+                                onDismiss()
+                            },
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+        }
+    }
+}
+
+@Composable
+private fun ActionSheetRow(
+    icon: ImageVector,
+    label: String,
+    tint: Color = MaterialTheme.colorScheme.onSurface,
+    medallionBg: Color = LocalChatPalette.current.subtleSurface,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 58.dp)
+            .tactileClickable(onClick = onClick, pressedScale = 0.985f)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconMedallion(
+            icon = icon,
+            contentDescription = label,
+            tint = tint,
+            containerColor = medallionBg,
+            visualSize = 38.dp,
+            iconSize = 19.dp,
+        )
+        Spacer(Modifier.width(14.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.Medium,
+            color = tint,
+        )
+    }
+}

@@ -1,0 +1,503 @@
+mod auth;
+mod crypto;
+mod media;
+mod rooms;
+mod rtc;
+mod sync;
+mod timeline;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use matrix_sdk::Client;
+use matrix_sdk::Room;
+use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::config::StoreConfig;
+use matrix_sdk::cross_process_lock::CrossProcessLockConfig;
+use matrix_sdk::ruma::events::room::message::OriginalSyncRoomMessageEvent;
+use matrix_sdk::ruma::events::sticker::OriginalSyncStickerEvent;
+use matrix_sdk_ui::sync_service::SyncService;
+use matrix_sdk_ui::timeline::Timeline;
+use serde::{Deserialize, Serialize};
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use url::Url;
+
+use crate::error::{ChatError, ChatResult};
+use crate::models::{HomeserverInfo, SearchHit};
+use crate::search::{IndexUpsert, LocalSearchIndex};
+
+pub use rtc::{CallSignalEvent, CallSignalKind, LiveKitJoinInfo};
+pub use sync::SyncConnectionState;
+
+pub(super) type SearchDeltaBatch = (Vec<IndexUpsert>, Vec<String>);
+
+/// Serializable session payload persisted securely by the native OS (Android Keystore / iOS Keychain).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedSession {
+    pub homeserver_url: String,
+    pub matrix_session: MatrixSession,
+}
+
+/// Live Matrix 2.0 session powered by `matrix-sdk 0.21` + `matrix-sdk-ui::SyncService`
+/// (unified MSC4186 Simplified Sliding Sync + `EncryptionSyncService` + `RoomSendQueue`).
+pub struct LiveMatrixSession {
+    client: Client,
+    sync_service: Arc<SyncService>,
+    http_client: matrix_sdk::reqwest::Client,
+    media_cache_dir: PathBuf,
+    search_index: Arc<Mutex<LocalSearchIndex>>,
+    search_writer_tx: mpsc::UnboundedSender<SearchDeltaBatch>,
+    timelines: tokio::sync::Mutex<HashMap<String, Arc<Timeline>>>,
+    active_room_id: Arc<Mutex<Option<String>>>,
+    live_unread_counts: Arc<Mutex<HashMap<String, u32>>>,
+    unread_tx: Arc<watch::Sender<u64>>,
+    rt_handle: Handle,
+    sync_started: AtomicBool,
+    sync_stop_requested: Arc<AtomicBool>,
+    sync_supervisor_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for LiveMatrixSession {
+    fn drop(&mut self) {
+        self.sync_stop_requested.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.sync_supervisor_handle.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+impl std::fmt::Debug for LiveMatrixSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveMatrixSession")
+            .field("user_id", &self.client.user_id())
+            .field("media_cache_dir", &self.media_cache_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LiveMatrixSession {
+    /// Probes a homeserver URL (or server name) for Matrix 2.0 capabilities:
+    /// `.well-known/matrix/client`, Sliding Sync (`MSC4186`), OIDC (`MSC2965`/`MSC3861`),
+    /// and `MatrixRTC` `LiveKit` foci.
+    pub async fn discover_homeserver(raw_server: &str) -> ChatResult<HomeserverInfo> {
+        let normalized = normalize_homeserver_url(raw_server)?;
+        let http = build_http_client(Duration::from_secs(8), Some(Duration::from_secs(12)))?;
+
+        // Probe .well-known/matrix/client when available
+        let mut base_url = normalized.as_str().trim_end_matches('/').to_string();
+        let mut oidc_issuer = None;
+        let mut rtc_livekit_service_url = None;
+
+        let well_known_url = format!("{base_url}/.well-known/matrix/client");
+        if let Ok(resp) = http.get(&well_known_url).send().await
+            && resp.status().is_success()
+            && let Ok(bytes) = resp.bytes().await
+            && let Ok(wk) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        {
+            if let Some(hs) = wk
+                .get("m.homeserver")
+                .and_then(|v| v.get("base_url"))
+                .and_then(serde_json::Value::as_str)
+                && normalize_homeserver_url(hs).is_ok()
+            {
+                base_url = hs.trim_end_matches('/').to_string();
+            }
+            oidc_issuer = wk
+                .get("org.matrix.msc2965.authentication")
+                .and_then(|v| v.get("issuer"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string);
+            rtc_livekit_service_url = wk
+                .get("org.matrix.msc4143.rtc_foci")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().find_map(|f| {
+                        if f.get("type")?.as_str()? == "livekit" {
+                            f.get("livekit_service_url")?
+                                .as_str()
+                                .map(ToString::to_string)
+                        } else {
+                            None
+                        }
+                    })
+                });
+        }
+
+        // Probe /_matrix/client/versions for genuine MSC4186 Simplified Sliding Sync support
+        let versions_url = format!("{base_url}/_matrix/client/versions");
+        let versions_resp = http
+            .get(&versions_url)
+            .send()
+            .await
+            .map_err(|e| ChatError::Network(format_error_chain(&e)))?;
+        if !versions_resp.status().is_success() {
+            return Err(ChatError::Network(format!(
+                "homeserver returned {} for /_matrix/client/versions",
+                versions_resp.status()
+            )));
+        }
+        let versions_bytes = versions_resp
+            .bytes()
+            .await
+            .map_err(|e| ChatError::Network(e.to_string()))?;
+        let versions_json: serde_json::Value = serde_json::from_slice(&versions_bytes)
+            .map_err(|e| ChatError::Protocol(format!("invalid versions JSON: {e}")))?;
+
+        let supports_sliding_sync = versions_json
+            .get("unstable_features")
+            .and_then(|u| {
+                u.get("org.matrix.simplified_msc3575")
+                    .or_else(|| u.get("org.matrix.msc4186"))
+            })
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+
+        Ok(HomeserverInfo {
+            homeserver_url: base_url,
+            oidc_issuer,
+            supports_sliding_sync,
+            rtc_livekit_service_url,
+        })
+    }
+
+    /// Logs in with username & password against a self-hosted homeserver and initializes SQLite + `SyncService`.
+    pub async fn login_password(
+        homeserver_url: &str,
+        username: &str,
+        password: &str,
+        data_dir: &Path,
+        passphrase: Option<&str>,
+    ) -> ChatResult<Self> {
+        let url = resolve_homeserver_url(homeserver_url).await?;
+        let (client, media_cache_dir) = build_client(&url, data_dir, passphrase).await?;
+
+        client
+            .matrix_auth()
+            .login_username(username, password)
+            .initial_device_display_name("Mishmish Android")
+            .await
+            .map_err(|e| ChatError::AuthFailed(e.to_string()))?;
+
+        Self::from_authenticated_client(client, data_dir, media_cache_dir).await
+    }
+
+    /// Restores a previously persisted session JSON from secure native storage without re-entering credentials.
+    pub async fn restore_session(
+        persisted_json: &str,
+        data_dir: &Path,
+        passphrase: Option<&str>,
+    ) -> ChatResult<Self> {
+        let persisted: PersistedSession = serde_json::from_str(persisted_json)
+            .map_err(|e| ChatError::AuthFailed(format!("invalid saved session: {e}")))?;
+        let url = normalize_homeserver_url(&persisted.homeserver_url)?;
+        let (client, media_cache_dir) = build_client(&url, data_dir, passphrase).await?;
+
+        client
+            .restore_session(persisted.matrix_session)
+            .await
+            .map_err(|e| ChatError::AuthFailed(e.to_string()))?;
+
+        Self::from_authenticated_client(client, data_dir, media_cache_dir).await
+    }
+
+    async fn from_authenticated_client(
+        client: Client,
+        data_dir: &Path,
+        media_cache_dir: PathBuf,
+    ) -> ChatResult<Self> {
+        // Ensure persistent offline-capable RoomSendQueue is enabled for instant local echoes
+        client.send_queue().set_enabled(true).await;
+
+        let sync_service = Arc::new(
+            SyncService::builder(client.clone())
+                .with_offline_mode()
+                .build()
+                .await
+                .map_err(|e| ChatError::Protocol(e.to_string()))?,
+        );
+
+        // Security hardening: remove any legacy plaintext FTS5 database files from disk and keep
+        // the decrypted message search index strictly in volatile RAM.
+        for suffix in ["", "-wal", "-shm"] {
+            let legacy = data_dir.join(format!("search_fts5.sqlite{suffix}"));
+            let _ = tokio::fs::remove_file(&legacy).await;
+        }
+        let search_index = Arc::new(Mutex::new(LocalSearchIndex::open_in_memory()?));
+        let (search_writer_tx, mut search_writer_rx) = mpsc::unbounded_channel::<SearchDeltaBatch>();
+        let rt_handle = Handle::current();
+        {
+            let writer_index = Arc::clone(&search_index);
+            rt_handle.spawn_blocking(move || {
+                while let Some((upserts, removals)) = search_writer_rx.blocking_recv() {
+                    if let Ok(mut guard) = writer_index.lock() {
+                        let _ = guard.apply_batch(&upserts, &removals);
+                    }
+                }
+            });
+        }
+
+        let http_client = build_http_client(Duration::from_secs(10), Some(Duration::from_secs(15)))?;
+
+        let active_room_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let live_unread_counts: Arc<Mutex<HashMap<String, u32>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (unread_tx_raw, _) = watch::channel(0_u64);
+        let unread_tx = Arc::new(unread_tx_raw);
+
+        // Real-time incoming message & sticker unread tracker (works reliably for E2EE rooms
+        // even when Sliding Sync omits server push notification counts).
+        install_live_unread_trackers(
+            &client,
+            Arc::clone(&active_room_id),
+            Arc::clone(&live_unread_counts),
+            Arc::clone(&unread_tx),
+        );
+
+        Ok(Self {
+            client,
+            sync_service,
+            http_client,
+            media_cache_dir,
+            search_index,
+            search_writer_tx,
+            timelines: tokio::sync::Mutex::new(HashMap::new()),
+            active_room_id,
+            live_unread_counts,
+            unread_tx,
+            rt_handle,
+            sync_started: AtomicBool::new(false),
+            sync_stop_requested: Arc::new(AtomicBool::new(false)),
+            sync_supervisor_handle: Mutex::new(None),
+        })
+    }
+
+    pub fn user_id(&self) -> Option<String> {
+        self.client.user_id().map(ToString::to_string)
+    }
+
+    /// Exports the authenticated session payload as JSON so Android Keystore / iOS Keychain can persist it.
+    pub fn export_session_json(&self) -> ChatResult<String> {
+        let matrix_session = self
+            .client
+            .matrix_auth()
+            .session()
+            .ok_or(ChatError::NotAuthenticated)?;
+        let payload = PersistedSession {
+            homeserver_url: self.client.homeserver().to_string(),
+            matrix_session,
+        };
+        serde_json::to_string(&payload).map_err(|e| ChatError::Storage(e.to_string()))
+    }
+
+    pub fn search_local(
+        &self,
+        query: &str,
+        room_id: Option<&str>,
+        limit: u32,
+    ) -> ChatResult<Vec<SearchHit>> {
+        let guard = self
+            .search_index
+            .lock()
+            .map_err(|_| ChatError::Search("search index lock poisoned".to_string()))?;
+        guard.search(query, room_id, limit)
+    }
+}
+
+fn normalize_homeserver_url(raw_server: &str) -> ChatResult<Url> {
+    let trimmed = raw_server.trim();
+    if trimmed.is_empty() {
+        return Err(ChatError::InvalidAddress("homeserver URL is empty".to_string()));
+    }
+    let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let url = Url::parse(&normalized)
+        .map_err(|e| ChatError::InvalidAddress(format!("{raw_server}: {e}")))?;
+
+    if url.scheme() == "http" {
+        let is_loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost"));
+        if !cfg!(debug_assertions) || !is_loopback {
+            return Err(ChatError::InvalidAddress(
+                "plaintext http:// is disabled; use https://".to_string(),
+            ));
+        }
+    }
+
+    Ok(url)
+}
+
+/// Resolves a server URL (or bare domain like `mishmi.sh`) via `/.well-known/matrix/client`
+/// when available, falling back to the normalized URL directly.
+pub(super) async fn resolve_homeserver_url(raw_server: &str) -> ChatResult<Url> {
+    let normalized = normalize_homeserver_url(raw_server)?;
+    if let Ok(http) = build_http_client(Duration::from_secs(5), Some(Duration::from_secs(8))) {
+        let wk_url = format!(
+            "{}/.well-known/matrix/client",
+            normalized.as_str().trim_end_matches('/')
+        );
+        if let Ok(resp) = http.get(&wk_url).send().await
+            && resp.status().is_success()
+            && let Ok(bytes) = resp.bytes().await
+            && let Ok(wk) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(hs) = wk
+                .get("m.homeserver")
+                .and_then(|v| v.get("base_url"))
+                .and_then(serde_json::Value::as_str)
+            && let Ok(resolved) = normalize_homeserver_url(hs)
+        {
+            return Ok(resolved);
+        }
+    }
+    Ok(normalized)
+}
+
+pub(super) async fn build_client(
+    url: &Url,
+    data_dir: &Path,
+    passphrase: Option<&str>,
+) -> ChatResult<(Client, PathBuf)> {
+    let sqlite_dir = data_dir.join("matrix_store");
+    let media_cache_dir = data_dir.join("media_cache");
+    tokio::fs::create_dir_all(&sqlite_dir)
+        .await
+        .map_err(|e| ChatError::Storage(e.to_string()))?;
+    tokio::fs::create_dir_all(&media_cache_dir)
+        .await
+        .map_err(|e| ChatError::Storage(e.to_string()))?;
+
+    let store_config = StoreConfig::new(CrossProcessLockConfig::MultiProcess {
+        holder_name: "mishmish-core".to_string(),
+    });
+    let http_client = build_http_client(Duration::from_secs(15), None)?;
+
+    let client = Client::builder()
+        .homeserver_url(url.as_str())
+        .http_client(http_client)
+        .store_config(store_config)
+        .sqlite_store(&sqlite_dir, passphrase)
+        .handle_refresh_tokens()
+        .build()
+        .await
+        .map_err(|e| ChatError::Network(format_error_chain(&e)))?;
+
+    Ok((client, media_cache_dir))
+}
+
+/// Builds a `reqwest::Client` backed by `rustls-webpki` and Mozilla's compiled-in root CA
+/// bundle (`webpki-root-certs`). Avoids Android's `PKIXRevocationChecker` false-positive
+/// revocation errors when cleartext HTTP CRL/OCSP fetches are blocked by `network_security_config`.
+fn build_http_client(
+    connect_timeout: Duration,
+    request_timeout: Option<Duration>,
+) -> ChatResult<matrix_sdk::reqwest::Client> {
+    let root_certs: Vec<matrix_sdk::reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .filter_map(|der| matrix_sdk::reqwest::Certificate::from_der(der.as_ref()).ok())
+        .collect();
+    let mut builder = matrix_sdk::reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .tls_certs_only(root_certs);
+    if let Some(timeout) = request_timeout {
+        builder = builder.timeout(timeout);
+    }
+    builder
+        .build()
+        .map_err(|e| ChatError::Network(format_error_chain(&e)))
+}
+
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        parts.push(src.to_string());
+        cur = src.source();
+    }
+    parts.join(": ")
+}
+
+fn install_live_unread_trackers(
+    client: &Client,
+    active_room_id: Arc<Mutex<Option<String>>>,
+    live_unread_counts: Arc<Mutex<HashMap<String, u32>>>,
+    unread_tx: Arc<watch::Sender<u64>>,
+) {
+    let own_uid = client.user_id().map(ToString::to_string);
+    {
+        let active = Arc::clone(&active_room_id);
+        let counts = Arc::clone(&live_unread_counts);
+        let tx = Arc::clone(&unread_tx);
+        let own = own_uid.clone();
+        client.add_event_handler(move |ev: OriginalSyncRoomMessageEvent, room: Room| {
+            let active = Arc::clone(&active);
+            let counts = Arc::clone(&counts);
+            let tx = Arc::clone(&tx);
+            let own = own.clone();
+            async move {
+                record_live_unread(
+                    own.as_deref(),
+                    ev.sender.as_str(),
+                    u64::from(ev.origin_server_ts.get()),
+                    room.room_id().as_str(),
+                    &active,
+                    &counts,
+                    &tx,
+                );
+            }
+        });
+    }
+    client.add_event_handler(move |ev: OriginalSyncStickerEvent, room: Room| {
+        let active = Arc::clone(&active_room_id);
+        let counts = Arc::clone(&live_unread_counts);
+        let tx = Arc::clone(&unread_tx);
+        let own = own_uid.clone();
+        async move {
+            record_live_unread(
+                own.as_deref(),
+                ev.sender.as_str(),
+                u64::from(ev.origin_server_ts.get()),
+                room.room_id().as_str(),
+                &active,
+                &counts,
+                &tx,
+            );
+        }
+    });
+}
+
+fn record_live_unread(
+    own_uid: Option<&str>,
+    sender: &str,
+    ev_ms: u64,
+    room_id: &str,
+    active_room_id: &Mutex<Option<String>>,
+    live_unread_counts: &Mutex<HashMap<String, u32>>,
+    unread_tx: &watch::Sender<u64>,
+) {
+    if own_uid == Some(sender) {
+        return;
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    if now_ms.saturating_sub(ev_ms) > 300_000 {
+        return;
+    }
+    let is_open = active_room_id
+        .lock()
+        .is_ok_and(|g| g.as_deref() == Some(room_id));
+    if !is_open {
+        if let Ok(mut map) = live_unread_counts.lock() {
+            *map.entry(room_id.to_string()).or_insert(0) += 1;
+        }
+        unread_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+}

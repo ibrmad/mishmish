@@ -1,0 +1,66 @@
+#[cfg(feature = "matrix-live")]
+use std::sync::Arc;
+use std::sync::Mutex;
+
+use crate::types::{FfiCallSignalEvent, FfiRoomSummary, FfiSyncState, FfiTimelineRow};
+
+/// Cancellable handle returned by real-time `UniFFI` stream subscriptions (`subscribe_room_list`, `subscribe_timeline`).
+#[derive(Debug, uniffi::Object)]
+pub struct FfiSubscription {
+    handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+#[cfg(feature = "matrix-live")]
+impl FfiSubscription {
+    pub(crate) fn new(handle: tokio::task::JoinHandle<()>) -> Arc<Self> {
+        Arc::new(Self {
+            handle: Mutex::new(Some(handle)),
+        })
+    }
+}
+
+impl Drop for FfiSubscription {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.handle.lock()
+            && let Some(h) = guard.take()
+        {
+            h.abort();
+        }
+    }
+}
+
+#[uniffi::export]
+impl FfiSubscription {
+    pub fn cancel(&self) {
+        if let Ok(mut guard) = self.handle.lock()
+            && let Some(h) = guard.take()
+        {
+            h.abort();
+        }
+    }
+}
+
+#[uniffi::export(with_foreign)]
+pub trait FfiRoomListListener: Send + Sync {
+    fn on_rooms_updated(&self, rooms: Vec<FfiRoomSummary>);
+}
+
+#[uniffi::export(with_foreign)]
+pub trait FfiTimelineListener: Send + Sync {
+    fn on_timeline_updated(&self, rows: Vec<FfiTimelineRow>);
+}
+
+#[uniffi::export(with_foreign)]
+pub trait FfiSyncStateListener: Send + Sync {
+    fn on_sync_state_changed(&self, state: FfiSyncState);
+}
+
+#[uniffi::export(with_foreign)]
+pub trait FfiCallSignalListener: Send + Sync {
+    fn on_call_signal(&self, event: FfiCallSignalEvent);
+}
+
+#[uniffi::export(with_foreign)]
+pub trait FfiTypingListener: Send + Sync {
+    fn on_typing_changed(&self, room_id: String, typing_names: Vec<String>);
+}

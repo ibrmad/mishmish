@@ -1,0 +1,421 @@
+package dev.chat.feature.timeline.components
+
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.adamglin.PhosphorIcons
+import com.adamglin.phosphoricons.Fill
+import com.adamglin.phosphoricons.fill.Heart
+import dev.chat.core.design.components.ChatHaptics
+import dev.chat.core.design.components.ChatMotion
+import dev.chat.core.design.components.SwipeToReplyBox
+import dev.chat.core.design.components.rememberReducedMotion
+import dev.chat.core.design.theme.LocalChatPalette
+import dev.chat.core.rust.media.MatrixMediaRequest
+import dev.chat.core.rust.model.MediaAlbumItemUi
+import dev.chat.core.rust.model.MessageContentUi
+import dev.chat.core.rust.model.SpanKindUi
+import dev.chat.core.rust.model.TimelineRowUi
+import dev.chat.feature.timeline.MediaAlbumMosaic
+import dev.chat.feature.timeline.audio.VoicePlaybackState
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun TimelineBubbleRow(
+    row: TimelineRowUi,
+    isDirectChat: Boolean = false,
+    groupedWithPrevious: Boolean = false,
+    groupedWithNext: Boolean = false,
+    highlighted: Boolean = false,
+    playbackState: VoicePlaybackState,
+    onToggleVoicePlay: (stableId: String, mxcUri: String, encryptedFileJson: String?) -> Unit,
+    onSeekVoice: (stableId: String, fraction: Float) -> Unit,
+    onPhotoClick: (MediaAlbumItemUi) -> Unit,
+    onVideoNoteClick: (mxcUri: String, encryptedFileJson: String?) -> Unit = { _, _ -> },
+    resolveVideoThumbnailFile: (suspend (MatrixMediaRequest) -> java.io.File?)? = null,
+    onReply: () -> Unit,
+    onDoubleTapReact: () -> Unit,
+    onLongPress: () -> Unit,
+    onReactionClick: (String) -> Unit,
+    animatePopIn: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalChatPalette.current
+    val view = LocalView.current
+    val reduced = rememberReducedMotion()
+    val alignment = if (row.isOwn) Alignment.CenterEnd else Alignment.CenterStart
+    val bubbleColor = if (row.isOwn) palette.outgoingBubble else palette.incomingBubble
+    val borderColor = if (highlighted) {
+        palette.accent
+    } else if (row.isOwn) {
+        palette.outgoingBubbleBorder
+    } else {
+        palette.incomingBubbleBorder
+    }
+    val borderWidth = if (highlighted) 2.dp else 1.dp
+    val textColor = if (row.isOwn) palette.outgoingText else palette.incomingText
+    val metaColor = if (row.isOwn) palette.outgoingSecondaryText else palette.secondaryText
+    val bubbleShape = if (row.isOwn) {
+        RoundedCornerShape(
+            topStart = 20.dp,
+            topEnd = if (groupedWithPrevious) 7.dp else 20.dp,
+            bottomStart = 20.dp,
+            bottomEnd = if (groupedWithNext) 7.dp else 6.dp,
+        )
+    } else {
+        RoundedCornerShape(
+            topStart = if (groupedWithPrevious) 7.dp else 20.dp,
+            topEnd = 20.dp,
+            bottomStart = if (groupedWithNext) 7.dp else 6.dp,
+            bottomEnd = 20.dp,
+        )
+    }
+
+    // Snappy single-layer Telegram-style pop-in (zero detached overlay, 120fps smooth)
+    val popProgress = remember(row.stableId) { Animatable(if (!animatePopIn || reduced) 1f else 0f) }
+    LaunchedEffect(row.stableId, animatePopIn) {
+        if (animatePopIn && !reduced && popProgress.value < 1f) {
+            popProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.88f,
+                    stiffness = 620f,
+                ),
+            )
+        }
+    }
+
+    // Playful double-tap heart burst animation
+    var heartBurstSeq by remember { mutableIntStateOf(0) }
+    val heartScale = remember { Animatable(0f) }
+    val heartAlpha = remember { Animatable(0f) }
+    val heartRise = remember { Animatable(0f) }
+
+    LaunchedEffect(heartBurstSeq) {
+        if (heartBurstSeq > 0 && !reduced) {
+            heartScale.snapTo(0.2f)
+            heartAlpha.snapTo(1f)
+            heartRise.snapTo(0f)
+            launch {
+                heartScale.animateTo(
+                    targetValue = 1.12f,
+                    animationSpec = spring(
+                        dampingRatio = 0.72f,
+                        stiffness = 560f,
+                    ),
+                )
+            }
+            launch {
+                heartRise.animateTo(-34f, tween(520, easing = ChatMotion.EaseOutQuint))
+            }
+            launch {
+                heartAlpha.animateTo(0f, tween(460, delayMillis = 160))
+            }
+        }
+    }
+
+    val triggerDoubleTap = {
+        ChatHaptics.confirm(view)
+        heartBurstSeq++
+        onDoubleTapReact()
+    }
+
+    val triggerLongPress = {
+        ChatHaptics.grip(view)
+        onLongPress()
+    }
+
+    SwipeToReplyBox(
+        onTriggerReply = onReply,
+        contentAlignment = alignment,
+        modifier = modifier.graphicsLayer {
+            val p = popProgress.value
+            val s = 0.94f + 0.06f * p
+            scaleX = s
+            scaleY = s
+            alpha = p.coerceIn(0f, 1f)
+            translationY = (1f - p) * 24.dp.toPx()
+            transformOrigin = if (row.isOwn) {
+                TransformOrigin(0.95f, 0.92f)
+            } else {
+                TransformOrigin(0.05f, 0.92f)
+            }
+        },
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Column(
+                horizontalAlignment = if (row.isOwn) Alignment.End else Alignment.Start,
+                modifier = Modifier.widthIn(max = 312.dp),
+            ) {
+                when (val content = row.content) {
+                    is MessageContentUi.Sticker -> {
+                        StickerBubbleContent(
+                            content = content,
+                            isOwn = row.isOwn,
+                            timeLabel = row.timeLabel,
+                            onDoubleTapReact = triggerDoubleTap,
+                            onLongPress = triggerLongPress,
+                        )
+                    }
+
+                    is MessageContentUi.VideoNote -> {
+                        VideoNoteBubbleContent(
+                            content = content,
+                            onClick = { onVideoNoteClick(content.mxcUri, content.encryptedFileJson) },
+                            onDoubleTapReact = triggerDoubleTap,
+                            onLongPress = triggerLongPress,
+                        )
+                    }
+
+                    is MessageContentUi.MediaAlbum -> {
+                        val singleCaption = content.items.singleOrNull()?.caption
+                        Surface(
+                            shape = bubbleShape,
+                            color = bubbleColor,
+                            border = BorderStroke(borderWidth, borderColor),
+                            shadowElevation = 0.dp,
+                            tonalElevation = 0.dp,
+                        ) {
+                            Column(
+                                modifier = Modifier.combinedClickable(
+                                    onClick = { content.items.firstOrNull()?.let(onPhotoClick) },
+                                    onDoubleClick = triggerDoubleTap,
+                                    onLongClick = triggerLongPress,
+                                ),
+                            ) {
+                                Box {
+                                    MediaAlbumMosaic(
+                                        items = content.items,
+                                        aspectRatio = content.aspectRatio,
+                                        onItemClick = onPhotoClick,
+                                        resolveVideoThumbnailFile = resolveVideoThumbnailFile,
+                                    )
+                                    if (singleCaption == null) {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = Color(0xFF1A1613).copy(alpha = 0.68f),
+                                            modifier = Modifier
+                                                .align(Alignment.BottomEnd)
+                                                .padding(8.dp),
+                                        ) {
+                                            DeliveryStatusRow(
+                                                timeLabel = row.timeLabel,
+                                                isOwn = row.isOwn,
+                                                sendState = row.sendState,
+                                                metaColor = Color(0xFFFAF7F2),
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                if (singleCaption != null) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    ) {
+                                        Text(
+                                            text = singleCaption,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = textColor,
+                                        )
+                                        DeliveryStatusRow(
+                                            timeLabel = row.timeLabel,
+                                            isOwn = row.isOwn,
+                                            sendState = row.sendState,
+                                            metaColor = metaColor,
+                                            modifier = Modifier
+                                                .align(Alignment.End)
+                                                .padding(top = 3.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    else -> {
+                        val showSenderName = !isDirectChat && row.showSenderHeader && !row.isOwn
+                        val textContent = content as? MessageContentUi.Text
+                        val shortInlineText = textContent?.takeIf {
+                            !showSenderName &&
+                                row.replyTo == null &&
+                                !it.isEdited &&
+                                it.spans.size == 1 &&
+                                it.spans.first().kind == SpanKindUi.Plain &&
+                                !it.spans.first().text.contains('\n') &&
+                                it.spans.first().text.length <= 22
+                        }
+
+                        Surface(
+                            shape = bubbleShape,
+                            color = bubbleColor,
+                            border = BorderStroke(borderWidth, borderColor),
+                            shadowElevation = 0.dp,
+                            tonalElevation = 0.dp,
+                        ) {
+                            if (shortInlineText != null) {
+                                Row(
+                                    modifier = Modifier
+                                        .combinedClickable(
+                                            onClick = {},
+                                            onDoubleClick = triggerDoubleTap,
+                                            onLongClick = triggerLongPress,
+                                        )
+                                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.Bottom,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Text(
+                                        text = shortInlineText.spans.first().text,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = textColor,
+                                    )
+                                    DeliveryStatusRow(
+                                        timeLabel = row.timeLabel,
+                                        isOwn = row.isOwn,
+                                        sendState = row.sendState,
+                                        metaColor = metaColor,
+                                        modifier = Modifier.padding(bottom = 1.dp),
+                                    )
+                                }
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .combinedClickable(
+                                            onClick = {},
+                                            onDoubleClick = triggerDoubleTap,
+                                            onLongClick = triggerLongPress,
+                                        )
+                                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                                ) {
+                                    if (showSenderName) {
+                                        Text(
+                                            text = row.senderName,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.accentContent,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Spacer(Modifier.height(3.dp))
+                                    }
+
+                                    row.replyTo?.let { reply ->
+                                        ReplyQuoteHeader(
+                                            reply = reply,
+                                            isOwn = row.isOwn,
+                                            textColor = textColor,
+                                        )
+                                        Spacer(Modifier.height(6.dp))
+                                    }
+
+                                    when (content) {
+                                        is MessageContentUi.Text -> {
+                                            RichTextContent(
+                                                spans = content.spans,
+                                                textColor = textColor,
+                                                isOwn = row.isOwn,
+                                            )
+                                        }
+
+                                        is MessageContentUi.VoiceNote -> {
+                                            VoiceNoteBubble(
+                                                stableId = row.stableId,
+                                                content = content,
+                                                isOwn = row.isOwn,
+                                                playbackState = playbackState,
+                                                onTogglePlay = {
+                                                    onToggleVoicePlay(
+                                                        row.stableId,
+                                                        content.mxcUri,
+                                                        content.encryptedFileJson,
+                                                    )
+                                                },
+                                                onSeek = { pct -> onSeekVoice(row.stableId, pct) },
+                                            )
+                                        }
+
+                                        is MessageContentUi.MediaAlbum,
+                                        is MessageContentUi.Sticker,
+                                        is MessageContentUi.VideoNote,
+                                        -> Unit
+                                    }
+
+                                    val editedPrefix = if (textContent?.isEdited == true) {
+                                        "edited · "
+                                    } else {
+                                        ""
+                                    }
+                                    DeliveryStatusRow(
+                                        timeLabel = "$editedPrefix${row.timeLabel}",
+                                        isOwn = row.isOwn,
+                                        sendState = row.sendState,
+                                        metaColor = metaColor,
+                                        modifier = Modifier
+                                            .align(Alignment.End)
+                                            .padding(top = 4.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (row.reactions.isNotEmpty()) {
+                    ReactionPillsRow(
+                        reactions = row.reactions,
+                        onReactionClick = onReactionClick,
+                    )
+                }
+            }
+
+            if (heartAlpha.value > 0.01f) {
+                Icon(
+                    imageVector = PhosphorIcons.Fill.Heart,
+                    contentDescription = null,
+                    tint = palette.accent,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .graphicsLayer {
+                            scaleX = heartScale.value
+                            scaleY = heartScale.value
+                            translationY = heartRise.value.dp.toPx()
+                            alpha = heartAlpha.value
+                        },
+                )
+            }
+        }
+    }
+}

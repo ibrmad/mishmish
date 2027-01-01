@@ -1,0 +1,157 @@
+package dev.chat.core.rust.security
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.io.File
+import java.security.KeyStore
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * Android Keystore (AES-256-GCM, TEE/StrongBox-backed where supported by device hardware) storage for:
+ * 1. The Matrix SQLite store encryption passphrase
+ * 2. The serialized authenticated `FfiMatrixSession` JSON
+ * 3. Encrypted user preferences (e.g. muted rooms)
+ *
+ * Security-critical writes use synchronous `commit()` so credentials/keys are never lost on crash.
+ */
+class SecureSessionStore(context: Context) {
+
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val rng = SecureRandom()
+
+    val dataDir: File
+        get() = File(appContext.filesDir, "matrix_core").apply { mkdirs() }
+
+    /** Returns (or generates & seals) a 256-bit passphrase for SQLite/SQLCipher store encryption. */
+    fun getOrCreateDbPassphrase(): String {
+        val existing = readDecrypted(KEY_DB_PASSPHRASE)
+        if (existing != null) return existing
+        val randomBytes = ByteArray(32).also { rng.nextBytes(it) }
+        val passphrase = Base64.encodeToString(randomBytes, Base64.NO_WRAP)
+        writeEncrypted(KEY_DB_PASSPHRASE, passphrase)
+        return passphrase
+    }
+
+    fun saveSessionJson(sessionJson: String) {
+        writeEncrypted(KEY_SESSION_JSON, sessionJson)
+    }
+
+    fun loadSessionJson(): String? = readDecrypted(KEY_SESSION_JSON)
+
+    fun saveRecoveryKey(recoveryKey: String) {
+        writeEncrypted(KEY_RECOVERY_KEY, recoveryKey)
+    }
+
+    fun loadRecoveryKey(): String? = readDecrypted(KEY_RECOVERY_KEY)
+
+    fun saveMutedRoomIds(roomIds: Set<String>) {
+        if (roomIds.isEmpty()) {
+            prefs.edit().remove(KEY_MUTED_ROOMS).apply()
+        } else {
+            writeEncrypted(KEY_MUTED_ROOMS, roomIds.joinToString("\n"))
+        }
+    }
+
+    fun loadMutedRoomIds(): Set<String> {
+        val raw = readDecrypted(KEY_MUTED_ROOMS) ?: return emptySet()
+        return raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    fun saveThemeMode(modeName: String) {
+        prefs.edit().putString(KEY_THEME_MODE, modeName).apply()
+    }
+
+    fun loadThemeMode(): String? = prefs.getString(KEY_THEME_MODE, null)
+
+    fun clearSession() {
+        prefs.edit().remove(KEY_SESSION_JSON).commit()
+    }
+
+    /** Clears stored session/recovery credentials and wipes local Matrix store and all media caches. */
+    fun clearAllData() {
+        prefs.edit()
+            .remove(KEY_SESSION_JSON)
+            .remove(KEY_RECOVERY_KEY)
+            .remove(KEY_MUTED_ROOMS)
+            .commit()
+        File(appContext.filesDir, "matrix_core").deleteRecursively()
+        SENSITIVE_CACHE_DIRS.forEach { dirName ->
+            File(appContext.cacheDir, dirName).deleteRecursively()
+        }
+    }
+
+    private fun writeEncrypted(prefKey: String, plaintext: String) {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val packed = ByteArray(1 + iv.size + ciphertext.size)
+        packed[0] = iv.size.toByte()
+        System.arraycopy(iv, 0, packed, 1, iv.size)
+        System.arraycopy(ciphertext, 0, packed, 1 + iv.size, ciphertext.size)
+        prefs.edit().putString(prefKey, Base64.encodeToString(packed, Base64.NO_WRAP)).commit()
+    }
+
+    private fun readDecrypted(prefKey: String): String? {
+        val encoded = prefs.getString(prefKey, null) ?: return null
+        return try {
+            val packed = Base64.decode(encoded, Base64.NO_WRAP)
+            if (packed.size < 2) return null
+            val ivLen = packed[0].toInt() and 0xFF
+            if (packed.size <= 1 + ivLen) return null
+            val iv = packed.copyOfRange(1, 1 + ivLen)
+            val ciphertext = packed.copyOfRange(1 + ivLen, packed.size)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun getOrCreateMasterKey(): SecretKey {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+        if (existing != null) return existing
+
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        val spec = KeyGenParameterSpec.Builder(
+            KEYSTORE_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        generator.init(spec)
+        return generator.generateKey()
+    }
+
+    private companion object {
+        const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        const val KEYSTORE_ALIAS = "dev_chat_master_aes256_gcm"
+        const val TRANSFORMATION = "AES/GCM/NoPadding"
+        const val PREFS_NAME = "chat_secure_session"
+        const val KEY_DB_PASSPHRASE = "db_passphrase_v1"
+        const val KEY_SESSION_JSON = "matrix_session_v1"
+        const val KEY_RECOVERY_KEY = "matrix_e2ee_recovery_key_v1"
+        const val KEY_MUTED_ROOMS = "muted_room_ids_v1"
+        const val KEY_THEME_MODE = "ui_theme_mode_v1"
+        val SENSITIVE_CACHE_DIRS = listOf(
+            "video_thumbs",
+            "coil_image_cache",
+            "custom_stickers",
+            "outgoing_media",
+            "rendered_stickers",
+            "voice_notes",
+            "voice_recordings",
+        )
+    }
+}

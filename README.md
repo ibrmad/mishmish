@@ -1,0 +1,87 @@
+# Mishmish
+
+> **Status: Alpha (Under Active Development).** Mishmish is still under development, has not undergone a security audit, and is missing some daily-driver features (such as background push notifications). Expect breaking changes.
+
+A native Android Matrix 2.0 messenger backed by a shared Rust core (`matrix-sdk 0.21` + UniFFI) and a self-hosted Matrix server stack (`mishmi.sh`).
+
+## Repository Layout
+
+- `rust/`: Shared Rust engine (`chat-core`, `chat-ffi`) handling Matrix Sliding Sync (`MSC4186`), Megolm E2EE, encrypted SQLite storage, RAM-only FTS5 search, HTML/spoiler parsing, media caching, sticker packs, and LiveKit JWT/signaling. Workspace lints enforce `unsafe_code = "forbid"`, `unwrap_used = "deny"`, and `expect_used = "deny"`.
+- `android/`: Native Jetpack Compose + Material 3 Android client (`sh.mishmi.app`, `minSdk 29`, 16 KB ELF page-aligned native libs) with light and dark themes, encrypted DMs and groups, replies, reactions, edits/deletes, photo/video/voice notes, custom stickers, key backup/restore, and LiveKit SFrame voice/video calls.
+- `server/`: Self-hosted Docker Compose stack (Tuwunel, LiveKit, `lk-jwt-service`, Caddy, optional Cloudflare R2 media and encrypted restic backups) plus a local development stack.
+- `scripts/`: Portable Android Rust cross-compilation and UniFFI binding generation script.
+- `docs/`: [Architecture](docs/ARCHITECTURE.md), [Design System](docs/DESIGN.md), and brand SVGs (`docs/brand/`).
+
+## Building the Android App
+
+### Prerequisites
+
+- Rust (`rustup`, Edition 2024 / Rust 1.96+) with the Android ARM64 target:
+  ```bash
+  rustup target add aarch64-linux-android
+  ```
+- Android SDK + NDK 28 (`ANDROID_HOME` or `ANDROID_NDK_HOME`)
+- JDK 17+
+
+### 1. Build the Rust Core and Kotlin Bindings
+
+Debug library and Kotlin bindings:
+```bash
+./scripts/build-android-rust.sh debug
+```
+
+Release library (`arm64-v8a`, LTO + stripped, 16 KB page-aligned):
+```bash
+./scripts/build-android-rust.sh release
+```
+
+Because the release profile strips symbols, run a `debug` pass first whenever UniFFI signatures change so `uniffi-bindgen` can regenerate `android/core-rust/src/main/kotlin/uniffi/chat_ffi/chat_ffi.kt`.
+
+### 2. Build the Android APK
+
+Debug build (permits `http://127.0.0.1:8008` for local development):
+```bash
+cd android
+./gradlew :app:assembleDebug
+```
+
+Release build (HTTPS-only, R8 minified and resource shrunk):
+```bash
+cd android
+MISHMISH_KEYSTORE_PATH=/path/to/release.jks \
+MISHMISH_KEYSTORE_PASSWORD=... \
+MISHMISH_KEY_ALIAS=... \
+MISHMISH_KEY_PASSWORD=... \
+./gradlew :app:assembleRelease
+```
+
+If `MISHMISH_KEYSTORE_PATH` is unset, `assembleRelease` falls back to the local Android debug keystore for personal device testing.
+
+### Running Tests
+
+```bash
+# Rust lints & unit tests
+cd rust
+cargo clippy --workspace -- -D warnings
+cargo test --workspace
+
+# Android unit tests
+cd ../android
+./gradlew :core-rust:testDebugUnitTest
+```
+
+## Self-Hosting the Server
+
+See [server/README.md](server/README.md) for production deployment (Tuwunel + LiveKit + Caddy) and local development setup.
+
+## Status and Security Notes
+
+Mishmish is in **alpha** and has not had an independent security audit. Known gaps in progress:
+
+- **Push notifications:** Not wired yet; messages and calls arrive while the app is open.
+- **Background call lifecycle:** Foreground voice/video calls work over LiveKit with fail-closed SFrame E2EE, while Android `core-telecom` and foreground-service background protection are still in progress.
+- **Verification & call key rotation:** Chat key backup/restore works in Settings; interactive emoji/QR device verification and per-participant MatrixRTC SFrame key rotation are on the roadmap.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

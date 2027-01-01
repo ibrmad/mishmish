@@ -1,0 +1,566 @@
+package dev.chat.core.design.components
+
+import android.os.Build
+import android.view.View
+import android.view.Window
+import android.view.WindowManager
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarData
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.dropShadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.shadow.Shadow
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogWindowProvider
+import dev.chat.core.design.theme.LocalChatPalette
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.HazeStyle
+import dev.chrisbanes.haze.HazeTint
+import dev.chrisbanes.haze.hazeEffect
+
+val LocalRootHaze = staticCompositionLocalOf<HazeState?> { null }
+
+val FloatingDockHeight = 66.dp
+
+/**
+ * Warm translucent glass for floating chrome only (dock, frosted top bar, floating buttons).
+ * Content cards stay opaque alabaster/hearth; only floating chrome takes glass.
+ */
+fun Modifier.warmGlass(
+    state: HazeState?,
+    shape: Shape,
+    tintAlpha: Float = 0.72f,
+    shadow: Boolean = true,
+    rim: Boolean = true,
+): Modifier = composed {
+    val palette = LocalChatPalette.current
+    val dark = palette.isDark
+    val base = if (dark) palette.cardSurface else palette.cardSurface
+    val solid = if (dark) palette.cardSurface.copy(alpha = 0.96f) else palette.cardSurface.copy(alpha = 0.96f)
+    val rimBrush = Brush.verticalGradient(
+        if (dark) {
+            listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.03f))
+        } else {
+            listOf(Color.White.copy(alpha = 0.92f), palette.cardBorder.copy(alpha = 0.65f))
+        },
+    )
+    this
+        .then(
+            if (shadow) {
+                Modifier.dropShadow(
+                    shape,
+                    Shadow(
+                        radius = 22.dp,
+                        color = if (dark) Color.Black.copy(alpha = 0.45f) else Color(0xFF2B2219).copy(alpha = 0.10f),
+                        offset = DpOffset(0.dp, 8.dp),
+                    ),
+                )
+            } else {
+                Modifier
+            },
+        )
+        .clip(shape)
+        .then(
+            if (state != null) {
+                Modifier.hazeEffect(
+                    state,
+                    HazeStyle(
+                        backgroundColor = palette.canvasBackground,
+                        tint = HazeTint(base.copy(alpha = if (dark) (tintAlpha + 0.08f).coerceAtMost(0.92f) else tintAlpha)),
+                        blurRadius = 22.dp,
+                        noiseFactor = 0.03f,
+                        fallbackTint = HazeTint(solid),
+                    ),
+                )
+            } else {
+                Modifier.background(solid)
+            },
+        )
+        .then(if (rim) Modifier.border(1.dp, rimBrush, shape) else Modifier)
+}
+
+/**
+ * Warm persimmon-coral glow under primary actions (FAB, Send, Join, Sign in).
+ * Casts a soft colored offset glow on light sandstone and a restrained ambient halo on dark basalt.
+ */
+fun Modifier.coralGlow(
+    shape: Shape,
+    strength: Float = 1f,
+    radius: Dp = 16.dp,
+): Modifier = composed {
+    val palette = LocalChatPalette.current
+    if (palette.isDark) {
+        this.dropShadow(
+            shape,
+            Shadow(
+                radius = radius * 0.85f,
+                color = palette.accentContent.copy(alpha = 0.22f * strength),
+                offset = DpOffset(0.dp, 4.dp),
+            ),
+        )
+    } else {
+        this
+            .dropShadow(
+                shape,
+                Shadow(
+                    radius = radius,
+                    color = palette.accent.copy(alpha = 0.36f * strength),
+                    offset = DpOffset(0.dp, 6.dp),
+                ),
+            )
+            .dropShadow(
+                shape,
+                Shadow(
+                    radius = 5.dp,
+                    color = Color(0xFF2B1A12).copy(alpha = 0.10f * strength),
+                    offset = DpOffset(0.dp, 2.dp),
+                ),
+            )
+    }
+}
+
+/**
+ * Soft focus-lifting well container: rests on warm sand, lifts -1.5dp into alabaster/hearth
+ * with a coral edge and subtle focus glow when active.
+ */
+@Composable
+fun FocusLiftWell(
+    focused: Boolean,
+    shape: Shape = RoundedCornerShape(20.dp),
+    restingColor: Color = LocalChatPalette.current.subtleSurface,
+    focusedColor: Color = LocalChatPalette.current.cardSurface,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val palette = LocalChatPalette.current
+    val lift by animateFloatAsState(
+        targetValue = if (focused) 1f else 0f,
+        animationSpec = chatMotionSpec(ChatMotion.ease(220)),
+        label = "well_lift",
+    )
+    val fill by animateColorAsState(
+        targetValue = if (focused) focusedColor else restingColor,
+        animationSpec = chatMotionSpec(ChatMotion.ease(220)),
+        label = "well_fill",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (focused) palette.accent else palette.cardBorder,
+        animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+        label = "well_border",
+    )
+
+    Box(
+        modifier = modifier
+            .graphicsLayer { translationY = -1.5.dp.toPx() * lift }
+            .dropShadow(
+                shape,
+                Shadow(
+                    radius = 14.dp,
+                    color = palette.accent.copy(alpha = (if (palette.isDark) 0.18f else 0.22f) * lift),
+                    offset = DpOffset(0.dp, 4.dp),
+                ),
+            )
+            .clip(shape)
+            .background(fill)
+            .border(if (focused) 1.5.dp else 1.dp, borderColor, shape),
+    ) {
+        content()
+    }
+}
+
+/**
+ * Warm-sand circular medallion for icons inside cards and top-bar actions (48dp touch target when clickable).
+ */
+@Composable
+fun IconMedallion(
+    icon: ImageVector,
+    contentDescription: String?,
+    tint: Color = MaterialTheme.colorScheme.onSurface,
+    containerColor: Color = LocalChatPalette.current.subtleSurface,
+    visualSize: Dp = 40.dp,
+    iconSize: Dp = 20.dp,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val base = modifier.size(if (onClick != null) 48.dp else visualSize)
+    Box(
+        modifier = if (onClick != null) {
+            base
+                .clip(CircleShape)
+                .tactileClickable(onClick = onClick, pressedScale = 0.90f)
+        } else {
+            base
+        },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(visualSize)
+                .clip(CircleShape)
+                .background(containerColor),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = tint,
+                modifier = Modifier.size(iconSize),
+            )
+        }
+    }
+}
+
+@Immutable
+data class DockTabItem(
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val badgeCount: Int = 0,
+)
+
+/**
+ * Material You / M3 Expressive tonal floating navigation dock: compact (`256dp × 66dp`)
+ * warm tonal container with a stepped tonal active capsule (no stark white pill, no loud glow)
+ * and crisp unread badge support on destination icons.
+ */
+@Composable
+fun GlassBottomDock(
+    tabs: List<DockTabItem>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    hazeState: HazeState? = LocalRootHaze.current,
+) {
+    val palette = LocalChatPalette.current
+    val widthPx = remember { mutableIntStateOf(0) }
+    val count = tabs.size
+    val shown by rememberUpdatedState(selectedIndex.coerceIn(0, (count - 1).coerceAtLeast(0)))
+    val edges = rememberLiquidEdges {
+        val w = widthPx.intValue
+        if (w == 0 || count == 0) {
+            null
+        } else {
+            val slot = w.toFloat() / count
+            slot * shown to slot * (shown + 1)
+        }
+    }
+    // Crisp white/hearth floating pill with bold persimmon-coral active capsule and quiet neutral shadow
+    val dockSurface = if (palette.isDark) Color(0xFF26211D) else Color(0xFFFFFFFF)
+    val dockBorder = if (palette.isDark) Color(0xFF383029) else Color(0xFFE6DDD1)
+    val activeCapsuleColor = palette.accent
+    val activeInkColor = Color.White
+    val inactiveInkColor = palette.secondaryText
+    @Suppress("UNUSED_EXPRESSION")
+    hazeState
+
+    Row(
+        modifier = modifier
+            .height(FloatingDockHeight)
+            .dropShadow(
+                CircleShape,
+                Shadow(
+                    radius = 16.dp,
+                    color = if (palette.isDark) {
+                        Color.Black.copy(alpha = 0.44f)
+                    } else {
+                        Color(0xFF241F1C).copy(alpha = 0.11f)
+                    },
+                    offset = DpOffset(0.dp, 6.dp),
+                ),
+            )
+            .clip(CircleShape)
+            .background(dockSurface)
+            .border(1.dp, dockBorder, CircleShape)
+            .padding(5.dp)
+            .onSizeChanged { if (widthPx.intValue != it.width) widthPx.intValue = it.width }
+            .drawBehind {
+                val slot = if (count == 0) 0f else size.width / count
+                if (slot == 0f) return@drawBehind
+                val pad = 2.dp.toPx()
+                val placed = edges.placed
+                val start = if (placed) edges.start else slot * shown
+                val squash = if (placed) (edges.stretch(slot) * 0.16f).coerceAtMost(0.14f) else 0f
+                val h = size.height * (1f - squash)
+                val w = if (placed) edges.end - edges.start else slot
+                val top = (size.height - h) / 2f
+                val capsuleLeft = start + pad * 0.25f
+                val capsuleWidth = (w - pad * 0.5f).coerceAtLeast(1f)
+                drawRoundRect(
+                    color = activeCapsuleColor,
+                    topLeft = Offset(capsuleLeft, top),
+                    size = Size(capsuleWidth, h),
+                    cornerRadius = CornerRadius(h / 2f),
+                )
+            },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        tabs.forEachIndexed { index, tab ->
+            val isSelected = index == selectedIndex
+            val ink by animateColorAsState(
+                targetValue = if (isSelected) activeInkColor else inactiveInkColor,
+                animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+                label = "dock_tab_ink",
+            )
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .tactileClickable(
+                        onClick = { onSelect(index) },
+                        role = Role.Tab,
+                        pressedScale = 0.91f,
+                    )
+                    .semantics { selected = isSelected },
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(contentAlignment = Alignment.TopEnd) {
+                        Icon(
+                            imageVector = if (isSelected) tab.selectedIcon else tab.unselectedIcon,
+                            contentDescription = tab.label,
+                            tint = ink,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        if (tab.badgeCount > 0) {
+                            val badgeBg = if (isSelected) Color.White else palette.accent
+                            val badgeInk = if (isSelected) palette.accentContent else Color.White
+                            Box(
+                                modifier = Modifier
+                                    .offset(x = 9.dp, y = (-4).dp)
+                                    .widthIn(min = 17.dp)
+                                    .height(17.dp)
+                                    .clip(CircleShape)
+                                    .background(badgeBg)
+                                    .padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
+                                    style = MaterialTheme.typography.labelSmall.tabular().copy(
+                                        fontSize = 10.sp,
+                                        lineHeight = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    color = badgeInk,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = tab.label,
+                        color = ink,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 11.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Immutable
+data class CapsuleTabOption(
+    val title: String,
+    val badgeCount: Int = 0,
+)
+
+/**
+ * Clean, airy, unboxed filter chips (All, Direct, Groups, Unread) with crisp warm-espresso
+ * active state so folder tabs stay tidy and never visually compete with the coral dock or unread badges.
+ */
+@Composable
+fun LiquidCapsuleTabs(
+    options: List<CapsuleTabOption>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalChatPalette.current
+    val activeBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
+    val activeInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
+    val inactiveBg = palette.subtleSurface.copy(alpha = 0.8f)
+
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        options.forEachIndexed { index, option ->
+            val isSelected = index == selectedIndex
+            val chipBg by animateColorAsState(
+                targetValue = if (isSelected) activeBg else inactiveBg,
+                animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+                label = "filter_chip_bg",
+            )
+            val ink by animateColorAsState(
+                targetValue = if (isSelected) activeInk else palette.secondaryText,
+                animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+                label = "filter_chip_ink",
+            )
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 44.dp)
+                    .tactileClickable(
+                        onClick = { onSelect(index) },
+                        role = Role.Tab,
+                        pressedScale = 0.94f,
+                    )
+                    .semantics { selected = isSelected },
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .height(36.dp)
+                        .clip(CircleShape)
+                        .background(chipBg)
+                        .then(
+                            if (isSelected) {
+                                Modifier
+                            } else {
+                                Modifier.border(1.dp, palette.cardBorder.copy(alpha = 0.65f), CircleShape)
+                            },
+                        )
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        text = option.title,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (option.badgeCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(palette.accent)
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        ) {
+                            Text(
+                                text = option.badgeCount.toString(),
+                                style = MaterialTheme.typography.labelSmall.tabular().copy(
+                                    fontSize = 10.5.sp,
+                                    lineHeight = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                                color = Color.White,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Android 12+ cross-window blur behind bottom sheets and dialogs; falls back cleanly to dim below API 31.
+ */
+@Composable
+fun BlurBehindWindow(radius: Dp = 24.dp, dim: Float = 0.20f) {
+    val view = LocalView.current
+    val dark = LocalChatPalette.current.isDark
+    DisposableEffect(view, dark) {
+        val window = view.findDialogWindow()
+        if (window != null) {
+            window.setDimAmount(if (dark) dim + 0.16f else dim)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                window.attributes = window.attributes.apply {
+                    blurBehindRadius = (radius.value * view.resources.displayMetrics.density).toInt()
+                }
+            }
+        }
+        onDispose {}
+    }
+}
+
+private fun View.findDialogWindow(): Window? {
+    var current: Any? = this
+    while (current is View) {
+        if (current is DialogWindowProvider) return current.window
+        current = current.parent
+    }
+    return null
+}
+
+/** Warm inverse-ink pill snackbar floating cleanly above the dock. */
+@Composable
+fun GlassSnackbarHost(
+    hostState: SnackbarHostState,
+    modifier: Modifier = Modifier,
+) {
+    SnackbarHost(hostState = hostState, modifier = modifier) { data: SnackbarData ->
+        Snackbar(
+            snackbarData = data,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+            shape = RoundedCornerShape(20.dp),
+            containerColor = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.94f),
+            contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+            actionColor = MaterialTheme.colorScheme.inversePrimary,
+        )
+    }
+}

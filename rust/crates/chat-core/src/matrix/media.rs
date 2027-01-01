@@ -1,0 +1,377 @@
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+const MAX_MEDIA_CACHE_BYTES: u64 = 250 * 1024 * 1024; // 250 MB LRU cap
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+use matrix_sdk::attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo};
+use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
+use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
+use matrix_sdk::ruma::events::GlobalAccountDataEventType;
+use matrix_sdk::ruma::events::room::{ImageInfo, MediaSource};
+use matrix_sdk::ruma::events::sticker::{StickerEventContent, StickerMediaSource};
+use matrix_sdk::ruma::{OwnedMxcUri, UInt};
+use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
+
+use crate::error::{ChatError, ChatResult};
+
+use super::LiveMatrixSession;
+
+impl LiveMatrixSession {
+    /// Uploads and sends a local image/audio/file attachment (automatically E2EE-encrypted in encrypted rooms).
+    pub async fn send_attachment_file(
+        &self,
+        room_id_str: &str,
+        file_path: &Path,
+        mime_type: &str,
+    ) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        let bytes = tokio::fs::read(file_path)
+            .await
+            .map_err(|e| ChatError::Media(format!("failed to read attachment: {e}")))?;
+        let filename = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("attachment")
+            .to_string();
+        let mime = mime_type
+            .parse()
+            .map_err(|e| ChatError::Media(format!("invalid mime_type {mime_type}: {e}")))?;
+
+        room.send_attachment(filename, &mime, bytes, AttachmentConfig::new())
+            .await
+            .map_err(|e| ChatError::Media(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Uploads and sends a real Matrix voice note (`MSC3245`/`MSC3246`) with duration and normalized waveform.
+    pub async fn send_voice_note_file(
+        &self,
+        room_id_str: &str,
+        file_path: &Path,
+        mime_type: &str,
+        duration_ms: u64,
+        waveform: Vec<u8>,
+    ) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        let bytes = tokio::fs::read(file_path)
+            .await
+            .map_err(|e| ChatError::Media(format!("failed to read voice note: {e}")))?;
+        let size = UInt::try_from(bytes.len()).ok();
+        let filename = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("voice-note.m4a")
+            .to_string();
+        let mime = mime_type
+            .parse()
+            .map_err(|e| ChatError::Media(format!("invalid mime_type {mime_type}: {e}")))?;
+
+        let norm_waveform: Vec<f32> = waveform
+            .into_iter()
+            .map(|v| (f32::from(v) / 100.0).clamp(0.0, 1.0))
+            .collect();
+
+        let audio_info = BaseAudioInfo {
+            duration: Some(Duration::from_millis(duration_ms.max(200))),
+            size,
+            waveform: if norm_waveform.is_empty() {
+                None
+            } else {
+                Some(norm_waveform)
+            },
+        };
+        let config = AttachmentConfig::new().info(AttachmentInfo::Voice(audio_info));
+        room.send_attachment(filename, &mime, bytes, config)
+            .await
+            .map_err(|e| ChatError::Media(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Uploads and sends a real E2EE-compatible Matrix `m.sticker` event over the room timeline.
+    pub async fn send_sticker_file(
+        &self,
+        room_id_str: &str,
+        body: &str,
+        file_path: &Path,
+        mime_type: &str,
+        width: u32,
+        height: u32,
+    ) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        let timeline = self.get_or_create_timeline(room_id_str).await?;
+        let bytes = tokio::fs::read(file_path)
+            .await
+            .map_err(|e| ChatError::Media(format!("failed to read sticker file: {e}")))?;
+        let size = UInt::try_from(bytes.len()).ok();
+
+        let mut info = ImageInfo::new();
+        info.mimetype = Some(mime_type.to_string());
+        info.width = Some(UInt::from(width));
+        info.height = Some(UInt::from(height));
+        info.size = size;
+
+        let source = if room.encryption_state().is_encrypted() {
+            let mut cursor = Cursor::new(bytes);
+            let encrypted_file = self
+                .client
+                .upload_encrypted_file(&mut cursor)
+                .await
+                .map_err(|e| ChatError::Media(format!("failed to upload encrypted sticker: {e}")))?;
+            StickerMediaSource::Encrypted(Box::new(encrypted_file))
+        } else {
+            let mime = mime_type
+                .parse()
+                .map_err(|e| ChatError::Media(format!("invalid mime_type {mime_type}: {e}")))?;
+            let resp = self
+                .client
+                .media()
+                .upload(&mime, bytes, None)
+                .await
+                .map_err(|e| ChatError::Media(format!("failed to upload sticker: {e}")))?;
+            StickerMediaSource::Plain(resp.content_uri)
+        };
+
+        let content = StickerEventContent::with_source(body.to_string(), info, source);
+        timeline
+            .send(AnyMessageLikeEventContent::Sticker(content))
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to send sticker: {e}")))?;
+        Ok(())
+    }
+
+    /// Uploads a local image file to the Matrix media repository and returns its `mxc://` URI.
+    pub async fn upload_media_file(&self, file_path: &Path, mime_type: &str) -> ChatResult<String> {
+        let bytes = tokio::fs::read(file_path)
+            .await
+            .map_err(|e| ChatError::Media(format!("failed to read media file: {e}")))?;
+        let mime = mime_type
+            .parse()
+            .map_err(|e| ChatError::Media(format!("invalid mime_type {mime_type}: {e}")))?;
+        let resp = self
+            .client
+            .media()
+            .upload(&mime, bytes, None)
+            .await
+            .map_err(|e| ChatError::Media(format!("failed to upload media: {e}")))?;
+        Ok(resp.content_uri.to_string())
+    }
+
+    /// Sends a custom `mxc://` sticker into a room (re-uploading encrypted for E2EE rooms).
+    pub async fn send_sticker_mxc(
+        &self,
+        room_id_str: &str,
+        body: &str,
+        mxc_uri: &str,
+        mime_type: &str,
+        width: u32,
+        height: u32,
+    ) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        if room.encryption_state().is_encrypted() {
+            let local_path = self.fetch_media_to_cache(mxc_uri, None, None, None).await?;
+            return self
+                .send_sticker_file(room_id_str, body, &local_path, mime_type, width, height)
+                .await;
+        }
+        let timeline = self.get_or_create_timeline(room_id_str).await?;
+        let mut info = ImageInfo::new();
+        info.mimetype = Some(mime_type.to_string());
+        info.width = Some(UInt::from(width));
+        info.height = Some(UInt::from(height));
+        let source = StickerMediaSource::Plain(OwnedMxcUri::from(mxc_uri));
+        let content = StickerEventContent::with_source(body.to_string(), info, source);
+        timeline
+            .send(AnyMessageLikeEventContent::Sticker(content))
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to send sticker: {e}")))?;
+        Ok(())
+    }
+
+    /// Persists custom sticker packs (`MSC2545` `im.ponies.user_emotes`) into Matrix account data
+    /// so custom packs sync seamlessly across all user devices.
+    pub async fn save_custom_stickers_json(&self, json_str: &str) -> ChatResult<()> {
+        let raw_val: Box<RawValue> = RawValue::from_string(json_str.to_string())
+            .map_err(|e| ChatError::Protocol(format!("invalid sticker JSON: {e}")))?;
+        let raw_event = matrix_sdk::ruma::serde::Raw::from_json(raw_val);
+        let event_type = GlobalAccountDataEventType::from("im.ponies.user_emotes");
+        self.client
+            .account()
+            .set_account_data_raw(event_type, raw_event)
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to save custom stickers: {e}")))?;
+        Ok(())
+    }
+
+    /// Loads persisted custom sticker packs (`im.ponies.user_emotes`) from Matrix account data.
+    pub async fn load_custom_stickers_json(&self) -> ChatResult<Option<String>> {
+        let event_type = GlobalAccountDataEventType::from("im.ponies.user_emotes");
+        let raw = self
+            .client
+            .account()
+            .account_data_raw(event_type)
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to load custom stickers: {e}")))?;
+        Ok(raw.map(|r| r.json().get().to_string()))
+    }
+
+    /// Fetches an authenticated (`MSC3916`) and optionally E2EE-encrypted Matrix media item to our
+    /// deterministic local disk cache, returning the local file path for zero-copy Android Coil 3 loading.
+    pub async fn fetch_media_to_cache(
+        &self,
+        mxc_uri: &str,
+        encrypted_file_json: Option<&str>,
+        thumbnail_width: Option<u32>,
+        thumbnail_height: Option<u32>,
+    ) -> ChatResult<PathBuf> {
+        let variant = match (thumbnail_width, thumbnail_height) {
+            (Some(w), Some(h)) => format!("thumb_{w}x{h}"),
+            _ => "full".to_string(),
+        };
+        let cache_path = self.media_cache_path_for(mxc_uri, &variant);
+        if cache_path.exists() {
+            return Ok(cache_path);
+        }
+
+        let source = if let Some(enc_json) = encrypted_file_json {
+            let encrypted_file = serde_json::from_str(enc_json)
+                .map_err(|e| ChatError::Media(format!("invalid encrypted file JSON: {e}")))?;
+            MediaSource::Encrypted(Box::new(encrypted_file))
+        } else {
+            MediaSource::Plain(OwnedMxcUri::from(mxc_uri))
+        };
+
+        let format = match (thumbnail_width, thumbnail_height) {
+            (Some(w), Some(h)) => MediaFormat::Thumbnail(MediaThumbnailSettings::new(
+                UInt::from(w),
+                UInt::from(h),
+            )),
+            _ => MediaFormat::File,
+        };
+
+        let bytes = self
+            .client
+            .media()
+            .get_media_content(&MediaRequestParameters { source, format }, true)
+            .await
+            .map_err(|e| ChatError::Media(e.to_string()))?;
+
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        tokio::fs::write(&tmp_path, &bytes)
+            .await
+            .map_err(|e| ChatError::Storage(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).await;
+        }
+        if let Err(e) = tokio::fs::rename(&tmp_path, &cache_path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(ChatError::Storage(e.to_string()));
+        }
+
+        let cache_dir = self.media_cache_dir.clone();
+        self.rt_handle.spawn(async move {
+            prune_media_cache_lru(&cache_dir, MAX_MEDIA_CACHE_BYTES).await;
+        });
+
+        Ok(cache_path)
+    }
+
+    pub fn media_cache_path_for(&self, mxc_uri: &str, variant: &str) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(mxc_uri.as_bytes());
+        hasher.update(b"|");
+        hasher.update(variant.as_bytes());
+        let key = hex::encode(hasher.finalize());
+        self.media_cache_dir.join(key)
+    }
+}
+
+pub(super) fn extract_media_source(source: &MediaSource) -> (String, Option<String>) {
+    match source {
+        MediaSource::Plain(uri) => (uri.to_string(), None),
+        MediaSource::Encrypted(enc) => (
+            enc.url.to_string(),
+            serde_json::to_string(enc).ok(),
+        ),
+    }
+}
+
+pub(super) fn extract_sticker_source(source: &StickerMediaSource) -> (String, Option<String>) {
+    match source {
+        StickerMediaSource::Plain(uri) => (uri.to_string(), None),
+        StickerMediaSource::Encrypted(enc) => (
+            enc.url.to_string(),
+            serde_json::to_string(enc).ok(),
+        ),
+        _ => (String::new(), None),
+    }
+}
+
+/// Evicts oldest cached media files by modification time whenever total size exceeds `max_bytes`.
+async fn prune_media_cache_lru(cache_dir: &Path, max_bytes: u64) {
+    let Ok(mut entries) = tokio::fs::read_dir(cache_dir).await else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(len);
+        files.push((entry.path(), len, mtime));
+    }
+
+    if total_bytes <= max_bytes {
+        return;
+    }
+
+    // Oldest modified files first
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    for (path, len, _) in files {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if tokio::fs::remove_file(&path).await.is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prune_media_cache_lru_evicts_oldest_files_first() {
+        let dir = std::env::temp_dir().join(format!(
+            "chat_lru_test_{}_{}",
+            std::process::id(),
+            TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let old_file = dir.join("old_item");
+        let new_file = dir.join("new_item");
+        tokio::fs::write(&old_file, vec![1u8; 600]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::fs::write(&new_file, vec![2u8; 600]).await.unwrap();
+
+        prune_media_cache_lru(&dir, 700).await;
+
+        assert!(!old_file.exists(), "oldest cached file should be evicted");
+        assert!(new_file.exists(), "newest cached file should be kept");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+}

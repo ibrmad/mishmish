@@ -1,0 +1,250 @@
+package dev.chat.core.rust.model
+
+import androidx.compose.runtime.Immutable
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
+
+@Immutable
+sealed interface FolderId {
+    data object All : FolderId
+    data object Direct : FolderId
+    data object Groups : FolderId
+    data object Unread : FolderId
+    data class Space(val spaceId: String) : FolderId
+    data class Custom(val folderId: String) : FolderId
+}
+
+@Immutable
+data class FolderTabUi(
+    val id: FolderId,
+    val title: String,
+    val unreadCount: Int = 0,
+)
+
+@Immutable
+data class RoomSummaryUi(
+    val roomId: String,
+    val displayName: String,
+    val avatarMxc: String?,
+    val isDirect: Boolean,
+    val isEncrypted: Boolean,
+    val isPinned: Boolean,
+    val isMuted: Boolean,
+    val unreadCount: Int,
+    val highlightCount: Int,
+    val lastMessagePreview: String,
+    val lastMessageTimeLabel: String,
+    val activeCallParticipants: Int = 0,
+)
+
+enum class SendStateUi { Sending, Sent, Read, Failed }
+
+@Immutable
+sealed interface SyncStatusUi {
+    data object Idle : SyncStatusUi
+    data object Connected : SyncStatusUi
+    data object Offline : SyncStatusUi
+    data class Error(val reason: String) : SyncStatusUi
+}
+
+enum class SpanKindUi {
+    Plain, Bold, Italic, Strikethrough, InlineCode, CodeBlock, BlockQuote, Spoiler, Link, UserMention
+}
+
+@Immutable
+data class StyledSpanUi(
+    val text: String,
+    val kind: SpanKindUi,
+    val href: String? = null,
+)
+
+@Immutable
+data class AlbumSlotUi(
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float,
+)
+
+@Immutable
+data class MediaAlbumItemUi(
+    val eventId: String,
+    val mxcUri: String,
+    val encryptedFileJson: String? = null,
+    val blurHash: String?,
+    val isVideo: Boolean,
+    val slot: AlbumSlotUi,
+    val caption: String? = null,
+)
+
+@Immutable
+data class ReactionUi(
+    val emoji: String,
+    val count: Int,
+    val includesMe: Boolean,
+)
+
+@Immutable
+data class ReplyPreviewUi(
+    val eventId: String,
+    val senderName: String,
+    val snippet: String,
+)
+
+@Immutable
+sealed interface MessageContentUi {
+    @Immutable
+    data class Text(
+        val plainBody: String,
+        val spans: ImmutableList<StyledSpanUi>,
+        val isEdited: Boolean = false,
+    ) : MessageContentUi
+
+    @Immutable
+    data class MediaAlbum(
+        val items: ImmutableList<MediaAlbumItemUi>,
+        val aspectRatio: Float,
+    ) : MessageContentUi
+
+    @Immutable
+    data class VoiceNote(
+        val mxcUri: String = "",
+        val encryptedFileJson: String? = null,
+        val durationLabel: String,
+        val waveform: ImmutableList<Int>,
+        val isPlaying: Boolean = false,
+        val progress: Float = 0f,
+    ) : MessageContentUi
+
+    @Immutable
+    data class VideoNote(
+        val durationLabel: String,
+        val mxcUri: String,
+        val encryptedFileJson: String? = null,
+        val blurHash: String?,
+    ) : MessageContentUi
+
+    @Immutable
+    data class Sticker(
+        val shortcode: String,
+        val emoji: String,
+        val mxcUri: String,
+        val encryptedFileJson: String? = null,
+        val isAnimated: Boolean,
+        val packName: String?,
+    ) : MessageContentUi
+}
+
+@Immutable
+data class TimelineRowUi(
+    val stableId: String,
+    val eventId: String? = null,
+    val senderName: String,
+    val isOwn: Boolean,
+    val timeLabel: String,
+    val dateGroupLabel: String = "",
+    val sendState: SendStateUi,
+    val showSenderHeader: Boolean,
+    val replyTo: ReplyPreviewUi? = null,
+    val reactions: ImmutableList<ReactionUi> = persistentListOf(),
+    val content: MessageContentUi,
+) {
+    val contentType: String
+        get() = when (content) {
+            is MessageContentUi.Text -> "text"
+            is MessageContentUi.MediaAlbum -> "album"
+            is MessageContentUi.VoiceNote -> "voice"
+            is MessageContentUi.VideoNote -> "video_note"
+            is MessageContentUi.Sticker -> "sticker"
+        }
+}
+
+@Immutable
+data class StickerUi(
+    val shortcode: String,
+    val emoji: String,
+    val label: String,
+    val mxcUri: String,
+    val isAnimated: Boolean,
+    val mimeType: String = "image/png",
+)
+
+@Immutable
+data class StickerPackUi(
+    val packId: String,
+    val displayName: String,
+    val iconEmoji: String,
+    val stickers: ImmutableList<StickerUi>,
+    val isCustom: Boolean = false,
+)
+
+@Immutable
+data class DirectoryUserUi(
+    val userId: String,
+    val displayName: String,
+    val avatarMxc: String? = null,
+)
+
+@Immutable
+data class RoomMemberUi(
+    val userId: String,
+    val displayName: String,
+    val avatarMxc: String? = null,
+    val isInvited: Boolean = false,
+    val powerLevel: Long = 0L,
+    val isSelf: Boolean = false,
+)
+
+@Immutable
+data class RoomDetailsUi(
+    val roomId: String,
+    val displayName: String,
+    val topic: String? = null,
+    val isDirect: Boolean = false,
+    val isEncrypted: Boolean = true,
+    val isPinned: Boolean = false,
+    val members: ImmutableList<RoomMemberUi> = persistentListOf(),
+)
+
+enum class StickerShape(val label: String) {
+    Original("Original"),
+    RoundedDieCut("Die-cut"),
+    Circle("Circle"),
+}
+
+@Immutable
+data class MessageSearchHitUi(
+    val roomId: String,
+    val roomName: String,
+    val eventId: String,
+    val senderName: String,
+    val timeLabel: String,
+    val snippet: String,
+)
+
+@Immutable
+data class IncomingCallSignalUi(
+    val callId: String,
+    val roomId: String,
+    val roomName: String,
+    val callerId: String,
+    val callerName: String,
+    val isVideo: Boolean,
+    val sframeKey: String,
+    val isRing: Boolean,
+    val isDirect: Boolean = true,
+)
+
+enum class ThemeMode(val label: String) {
+    System("System"),
+    Light("Light"),
+    Dark("Dark"),
+}
+
+@Immutable
+data class HomeserverProbeUi(
+    val normalizedUrl: String,
+    val supportsSlidingSync: Boolean,
+    val hasRtcSupport: Boolean,
+    val oidcIssuer: String? = null,
+)

@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bgP3" cx="50%" cy="46%" r="62%">
+      <stop offset="0%" stop-color="#312822"/>
+      <stop offset="62%" stop-color="#201A16"/>
+      <stop offset="100%" stop-color="#16120F"/>
+    </radialGradient>
+    <radialGradient id="haloP3" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#E36723" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#E36723" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="fruitP3" cx="30%" cy="24%" r="78%">
+      <stop offset="0%" stop-color="#FFC56C"/>
+      <stop offset="50%" stop-color="#EF752B"/>
+      <stop offset="100%" stop-color="#B93814"/>
+    </radialGradient>
+    <linearGradient id="leafP3" x1="0.1" y1="0.9" x2="0.9" y2="0.1">
+      <stop offset="0%" stop-color="#24724C"/>
+      <stop offset="100%" stop-color="#55BE8A"/>
+    </linearGradient>
+    <filter id="shP3" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="16" stdDeviation="18" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+
+  <rect width="512" height="512" fill="url(#bgP3)"/>
+  <circle cx="256" cy="278" r="190" fill="url(#haloP3)"/>
+
+  <g filter="url(#shP3)">
+    <path d="M256 174 C280 154 318 154 348 176 C378 200 392 238 388 282 C382 346 328 398 256 398 C184 398 130 346 124 282 C120 238 134 200 164 176 C194 154 232 154 256 174 Z" fill="url(#fruitP3)"/>
+  </g>
+
+  <path d="M262 150 C264 112 298 90 336 92 C334 130 300 152 262 150 Z" fill="url(#leafP3)"/>
+</svg>

@@ -1,0 +1,618 @@
+package dev.chat.feature.timeline.components
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import coil3.compose.AsyncImage
+import com.adamglin.PhosphorIcons
+import com.adamglin.phosphoricons.Bold
+import com.adamglin.phosphoricons.Fill
+import com.adamglin.phosphoricons.Regular
+import com.adamglin.phosphoricons.bold.ArrowLeft
+import com.adamglin.phosphoricons.bold.Plus
+import com.adamglin.phosphoricons.fill.Bell
+import com.adamglin.phosphoricons.fill.BellSlash
+import com.adamglin.phosphoricons.fill.Phone
+import com.adamglin.phosphoricons.fill.Play
+import com.adamglin.phosphoricons.fill.PushPin
+import com.adamglin.phosphoricons.fill.VideoCamera
+import com.adamglin.phosphoricons.regular.PencilSimple
+import com.adamglin.phosphoricons.regular.SignOut
+import dev.chat.core.design.components.IconMedallion
+import dev.chat.core.design.components.TactileAvatar
+import dev.chat.core.design.components.TactileCard
+import dev.chat.core.design.components.TactileFeedback
+import dev.chat.core.design.components.tabular
+import dev.chat.core.design.components.tactileClickable
+import dev.chat.core.design.theme.LocalChatPalette
+import dev.chat.core.rust.media.MatrixMediaRequest
+import dev.chat.core.rust.model.MediaAlbumItemUi
+import dev.chat.core.rust.model.MessageContentUi
+import dev.chat.core.rust.model.RoomDetailsUi
+import dev.chat.core.rust.model.RoomMemberUi
+import dev.chat.core.rust.model.RoomSummaryUi
+import dev.chat.core.rust.model.TimelineRowUi
+import dev.chat.core.rust.repo.ChatRepository
+
+/**
+ * Full-screen Chat & Group Profile screen:
+ * - Avatar, room name, topic, and quick actions (Voice, Video, Pin, Mute)
+ * - Shared Media gallery grid (photos & videos straight from timeline)
+ * - Room members list with power-level badges + live directory Invite dialog
+ * - Edit group name/topic & Leave conversation
+ */
+@Composable
+fun RoomInfoScreen(
+    room: RoomSummaryUi,
+    timelineRows: List<TimelineRowUi>,
+    repository: ChatRepository,
+    onBack: () -> Unit,
+    onStartVoiceCall: () -> Unit,
+    onStartVideoCall: () -> Unit,
+    onOpenPhoto: (HeroPhotoPayload) -> Unit,
+    onOpenVideo: (HeroVideoPayload) -> Unit,
+    onRoomLeft: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    BackHandler(onBack = onBack)
+    val palette = LocalChatPalette.current
+
+    var details by remember(room.roomId) { mutableStateOf<RoomDetailsUi?>(null) }
+    var reloadNonce by remember(room.roomId) { mutableIntStateOf(0) }
+    var showEditDialog by remember { mutableStateOf(false) }
+    var showInviteDialog by remember { mutableStateOf(false) }
+    var showLeaveDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(room.roomId, reloadNonce) {
+        val loaded = repository.loadRoomDetails(room.roomId)
+        if (loaded != null) details = loaded
+    }
+
+    val sharedMedia = remember(timelineRows) {
+        buildList {
+            for (row in timelineRows) {
+                val content = row.content
+                if (content is MessageContentUi.MediaAlbum) {
+                    for (item in content.items) {
+                        if (item.mxcUri.startsWith("mxc://")) {
+                            add(Triple(item, row.senderName, row.timeLabel))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val isPinned = details?.isPinned ?: room.isPinned
+    val isMuted = room.isMuted
+    val displayTitle = details?.displayName ?: room.displayName
+    val displayTopic = details?.topic
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(palette.canvasBackground),
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item(key = "header_nav") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    IconMedallion(
+                        icon = PhosphorIcons.Bold.ArrowLeft,
+                        contentDescription = "Back",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        containerColor = palette.subtleSurface,
+                        visualSize = 40.dp,
+                        iconSize = 19.dp,
+                        onClick = onBack,
+                    )
+                    if (!room.isDirect) {
+                        IconMedallion(
+                            icon = PhosphorIcons.Regular.PencilSimple,
+                            contentDescription = "Edit group",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            containerColor = palette.subtleSurface,
+                            visualSize = 40.dp,
+                            iconSize = 19.dp,
+                            onClick = { showEditDialog = true },
+                        )
+                    }
+                }
+            }
+
+            item(key = "profile_hero") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    TactileAvatar(
+                        seedKey = room.roomId,
+                        displayName = displayTitle,
+                        size = 86.dp,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = displayTitle,
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = if (room.isDirect) {
+                            "Direct chat"
+                        } else {
+                            val count = details?.members?.size ?: 0
+                            if (count > 0) "$count members" else "Group chat"
+                        },
+                        style = MaterialTheme.typography.bodySmall.tabular(),
+                        color = palette.secondaryText,
+                    )
+                    if (!displayTopic.isNullOrBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = displayTopic,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.secondaryText,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    Spacer(Modifier.height(18.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        QuickActionTile(
+                            icon = PhosphorIcons.Fill.Phone,
+                            label = "Voice",
+                            tint = palette.onlineGreen,
+                            iconBg = palette.onlineSoft,
+                            onClick = onStartVoiceCall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        QuickActionTile(
+                            icon = PhosphorIcons.Fill.VideoCamera,
+                            label = "Video",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            iconBg = palette.subtleSurface,
+                            onClick = onStartVideoCall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        QuickActionTile(
+                            icon = PhosphorIcons.Fill.PushPin,
+                            label = if (isPinned) "Pinned" else "Pin",
+                            tint = if (isPinned) palette.accentContent else MaterialTheme.colorScheme.onSurface,
+                            iconBg = if (isPinned) palette.accentSoft else palette.subtleSurface,
+                            onClick = {
+                                repository.toggleRoomPinned(room.roomId, !isPinned) {
+                                    reloadNonce++
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        QuickActionTile(
+                            icon = if (isMuted) PhosphorIcons.Fill.BellSlash else PhosphorIcons.Fill.Bell,
+                            label = if (isMuted) "Muted" else "Mute",
+                            tint = if (isMuted) palette.accentContent else MaterialTheme.colorScheme.onSurface,
+                            iconBg = if (isMuted) palette.accentSoft else palette.subtleSurface,
+                            onClick = { repository.toggleRoomMuted(room.roomId) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
+            if (sharedMedia.isNotEmpty()) {
+                item(key = "shared_media") {
+                    TactileCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp)) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "Shared media",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "${sharedMedia.size}",
+                                    style = MaterialTheme.typography.labelMedium.tabular(),
+                                    color = palette.secondaryText,
+                                )
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            val rowsChunked = sharedMedia.take(9).chunked(3)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                rowsChunked.forEach { rowItems ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        rowItems.forEach { (item, sender, time) ->
+                                            SharedMediaThumb(
+                                                item = item,
+                                                resolveVideoThumbnailFile = repository::resolveVideoThumbnailFile,
+                                                onClick = {
+                                                    if (item.isVideo) {
+                                                        onOpenVideo(
+                                                            HeroVideoPayload(
+                                                                mxcUri = item.mxcUri,
+                                                                encryptedFileJson = item.encryptedFileJson,
+                                                                senderName = sender,
+                                                                timeLabel = time,
+                                                            ),
+                                                        )
+                                                    } else {
+                                                        onOpenPhoto(
+                                                            HeroPhotoPayload(
+                                                                mxcUri = item.mxcUri,
+                                                                encryptedFileJson = item.encryptedFileJson,
+                                                                senderName = sender,
+                                                                timeLabel = time,
+                                                            ),
+                                                        )
+                                                    }
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                        repeat(3 - rowItems.size) {
+                                            Spacer(Modifier.weight(1f))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val members = details?.members.orEmpty()
+            if (members.isNotEmpty() || !room.isDirect) {
+                item(key = "members_card") {
+                    TactileCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "Members (${members.size})",
+                                style = MaterialTheme.typography.titleSmall.tabular(),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            if (!room.isDirect) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = palette.accentSoft,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .tactileClickable(
+                                            onClick = { showInviteDialog = true },
+                                            feedback = TactileFeedback.Confirm,
+                                            pressedScale = 0.92f,
+                                        ),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = PhosphorIcons.Bold.Plus,
+                                            contentDescription = "Invite member",
+                                            tint = palette.accentContent,
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                        Text(
+                                            text = "Invite",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.accentContent,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        members.forEachIndexed { idx, member ->
+                            MemberRowItem(member = member)
+                            if (idx < members.lastIndex) {
+                                HorizontalDivider(
+                                    color = palette.divider,
+                                    thickness = 1.dp,
+                                    modifier = Modifier.padding(start = 68.dp, end = 16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "leave_card") {
+                TactileCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 58.dp)
+                            .tactileClickable(
+                                onClick = { showLeaveDialog = true },
+                                pressedScale = 0.985f,
+                            )
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        IconMedallion(
+                            icon = PhosphorIcons.Regular.SignOut,
+                            contentDescription = null,
+                            tint = palette.destructive,
+                            containerColor = palette.destructiveSoft,
+                            visualSize = 38.dp,
+                            iconSize = 18.dp,
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Text(
+                            text = if (room.isDirect) "Leave chat" else "Leave group",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.destructive,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showEditDialog) {
+        EditGroupDialog(
+            initialName = displayTitle,
+            initialTopic = displayTopic.orEmpty(),
+            onDismiss = { showEditDialog = false },
+            onSave = { nextName, nextTopic ->
+                if (nextName.isNotEmpty() && nextName != displayTitle) {
+                    repository.renameRoom(room.roomId, nextName) { reloadNonce++ }
+                }
+                if (nextTopic != displayTopic.orEmpty()) {
+                    repository.setRoomTopic(room.roomId, nextTopic) { reloadNonce++ }
+                }
+                showEditDialog = false
+            },
+        )
+    }
+
+    if (showInviteDialog) {
+        InviteMemberDialog(
+            repository = repository,
+            onDismiss = { showInviteDialog = false },
+            onInvite = { userId ->
+                repository.inviteUserToRoom(room.roomId, userId) { reloadNonce++ }
+                showInviteDialog = false
+            },
+        )
+    }
+
+    if (showLeaveDialog) {
+        LeaveRoomDialog(
+            isDirect = room.isDirect,
+            displayTitle = displayTitle,
+            onDismiss = { showLeaveDialog = false },
+            onConfirmLeave = {
+                showLeaveDialog = false
+                repository.leaveRoom(room.roomId, onLeft = onRoomLeft)
+            },
+        )
+    }
+}
+
+@Composable
+private fun QuickActionTile(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    iconBg: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .tactileClickable(onClick = onClick, pressedScale = 0.92f)
+            .padding(vertical = 8.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(iconBg),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = tint,
+                modifier = Modifier.size(21.dp),
+            )
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun SharedMediaThumb(
+    item: MediaAlbumItemUi,
+    resolveVideoThumbnailFile: suspend (MatrixMediaRequest) -> java.io.File?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalChatPalette.current
+    val req = remember(item.mxcUri, item.encryptedFileJson) {
+        MatrixMediaRequest(
+            mxcUri = item.mxcUri,
+            encryptedFileJson = item.encryptedFileJson,
+            isThumbnail = item.encryptedFileJson == null,
+            widthPx = 300,
+            heightPx = 300,
+        )
+    }
+    var videoThumbFile by remember(item.mxcUri) { mutableStateOf<java.io.File?>(null) }
+    LaunchedEffect(item.mxcUri, item.isVideo) {
+        if (item.isVideo) {
+            videoThumbFile = resolveVideoThumbnailFile(req)
+        }
+    }
+    Box(
+        modifier = modifier
+            .aspectRatio(1f)
+            .clip(RoundedCornerShape(14.dp))
+            .background(palette.subtleSurface)
+            .tactileClickable(onClick = onClick, pressedScale = 0.94f),
+    ) {
+        val model: Any? = if (item.isVideo) videoThumbFile else req
+        if (model != null) {
+            AsyncImage(
+                model = model,
+                contentDescription = if (item.isVideo) "Video preview" else "Photo",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        if (item.isVideo) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.56f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = PhosphorIcons.Fill.Play,
+                    contentDescription = "Play video",
+                    tint = Color.White,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MemberRowItem(member: RoomMemberUi) {
+    val palette = LocalChatPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TactileAvatar(
+            seedKey = member.userId,
+            displayName = member.displayName,
+            size = 42.dp,
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = if (member.isSelf) "${member.displayName} (You)" else member.displayName,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = member.userId,
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.secondaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        val roleLabel = when {
+            member.isInvited -> "Invited"
+            member.powerLevel >= 100 -> "Admin"
+            member.powerLevel >= 50 -> "Mod"
+            else -> null
+        }
+        if (roleLabel != null) {
+            Surface(
+                shape = CircleShape,
+                color = if (member.isInvited) palette.subtleSurface else palette.accentSoft,
+            ) {
+                Text(
+                    text = roleLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (member.isInvited) palette.secondaryText else palette.accentContent,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+    }
+}

@@ -1,0 +1,510 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use chat_core::matrix::LiveMatrixSession;
+
+use crate::listeners::{
+    FfiCallSignalListener, FfiRoomListListener, FfiSubscription, FfiSyncStateListener,
+    FfiTimelineListener, FfiTypingListener,
+};
+use crate::types::{
+    FfiChatError, FfiDirectoryUser, FfiHomeserverInfo, FfiLiveKitJoinInfo, FfiRoomDetails,
+    FfiRoomSummary, FfiSearchHit, FfiTimelineRow,
+};
+
+/// Live authenticated Matrix 2.0 session exported across `UniFFI` to Kotlin & Swift.
+#[derive(Debug, uniffi::Object)]
+pub struct FfiMatrixSession {
+    inner: LiveMatrixSession,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl FfiMatrixSession {
+    #[uniffi::constructor]
+    pub async fn login_password(
+        homeserver_url: String,
+        username: String,
+        password: String,
+        data_dir: String,
+        passphrase: Option<String>,
+    ) -> Result<Arc<Self>, FfiChatError> {
+        let inner = LiveMatrixSession::login_password(
+            &homeserver_url,
+            &username,
+            &password,
+            Path::new(&data_dir),
+            passphrase.as_deref(),
+        )
+        .await?;
+        Ok(Arc::new(Self { inner }))
+    }
+
+    #[uniffi::constructor]
+    pub async fn register_with_token(
+        homeserver_url: String,
+        username: String,
+        password: String,
+        invite_token: String,
+        data_dir: String,
+        passphrase: Option<String>,
+    ) -> Result<Arc<Self>, FfiChatError> {
+        let inner = LiveMatrixSession::register_with_token(
+            &homeserver_url,
+            &username,
+            &password,
+            &invite_token,
+            Path::new(&data_dir),
+            passphrase.as_deref(),
+        )
+        .await?;
+        Ok(Arc::new(Self { inner }))
+    }
+
+    #[uniffi::constructor]
+    pub async fn restore_session(
+        persisted_json: String,
+        data_dir: String,
+        passphrase: Option<String>,
+    ) -> Result<Arc<Self>, FfiChatError> {
+        let inner = LiveMatrixSession::restore_session(
+            &persisted_json,
+            Path::new(&data_dir),
+            passphrase.as_deref(),
+        )
+        .await?;
+        Ok(Arc::new(Self { inner }))
+    }
+
+    pub fn user_id(&self) -> Option<String> {
+        self.inner.user_id()
+    }
+
+    pub fn export_session_json(&self) -> Result<String, FfiChatError> {
+        self.inner.export_session_json().map_err(Into::into)
+    }
+
+    pub fn start_background_sync(&self) -> Result<(), FfiChatError> {
+        self.inner.start_background_sync().map_err(Into::into)
+    }
+
+    pub fn subscribe_sync_state(
+        &self,
+        listener: Arc<dyn FfiSyncStateListener>,
+    ) -> Arc<FfiSubscription> {
+        let handle = self.inner.subscribe_sync_state(move |state| {
+            listener.on_sync_state_changed(state.into());
+        });
+        FfiSubscription::new(handle)
+    }
+
+    pub async fn stop_background_sync(&self) {
+        self.inner.stop_background_sync().await;
+    }
+
+    pub async fn sync_once(&self) -> Result<(), FfiChatError> {
+        self.inner.sync_once().await.map_err(Into::into)
+    }
+
+    pub fn e2ee_recovery_state(&self) -> String {
+        self.inner.e2ee_recovery_state()
+    }
+
+    pub async fn enable_e2ee_recovery(&self) -> Result<String, FfiChatError> {
+        self.inner.enable_e2ee_recovery().await.map_err(Into::into)
+    }
+
+    pub async fn recover_e2ee(&self, recovery_key: String) -> Result<(), FfiChatError> {
+        self.inner
+            .recover_e2ee(&recovery_key)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn create_room(&self, name: String, encrypted: bool) -> Result<String, FfiChatError> {
+        self.inner
+            .create_room(&name, encrypted)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn create_group_room(
+        &self,
+        name: String,
+        topic: Option<String>,
+        invite_user_ids: Vec<String>,
+        encrypted: bool,
+    ) -> Result<String, FfiChatError> {
+        self.inner
+            .create_group_room(&name, topic.as_deref(), &invite_user_ids, encrypted)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn search_user_directory(
+        &self,
+        search_term: String,
+        limit: u32,
+    ) -> Result<Vec<FfiDirectoryUser>, FfiChatError> {
+        let users = self
+            .inner
+            .search_user_directory(&search_term, limit)
+            .await?;
+        Ok(users.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn create_dm(&self, user_id: String) -> Result<String, FfiChatError> {
+        self.inner.create_dm(&user_id).await.map_err(Into::into)
+    }
+
+    pub async fn invite_user(&self, room_id: String, user_id: String) -> Result<(), FfiChatError> {
+        self.inner
+            .invite_user(&room_id, &user_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn join_room(&self, room_id: String) -> Result<(), FfiChatError> {
+        self.inner.join_room(&room_id).await.map_err(Into::into)
+    }
+
+    pub async fn get_room_details(&self, room_id: String) -> Result<FfiRoomDetails, FfiChatError> {
+        self.inner
+            .get_room_details(&room_id)
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub async fn rename_room(
+        &self,
+        room_id: String,
+        new_name: String,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .rename_room(&room_id, &new_name)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn set_room_topic(
+        &self,
+        room_id: String,
+        new_topic: String,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .set_room_topic(&room_id, &new_topic)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn set_room_pinned(&self, room_id: String, pinned: bool) -> Result<(), FfiChatError> {
+        self.inner
+            .set_room_pinned(&room_id, pinned)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn kick_member(
+        &self,
+        room_id: String,
+        user_id: String,
+        reason: Option<String>,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .kick_member(&room_id, &user_id, reason.as_deref())
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn leave_room(&self, room_id: String) -> Result<(), FfiChatError> {
+        self.inner.leave_room(&room_id).await.map_err(Into::into)
+    }
+
+    pub fn subscribe_typing(&self, listener: Arc<dyn FfiTypingListener>) -> Arc<FfiSubscription> {
+        let handle = self.inner.subscribe_typing(move |room_id, names| {
+            listener.on_typing_changed(room_id, names);
+        });
+        FfiSubscription::new(handle)
+    }
+
+    pub fn subscribe_room_list(&self, listener: Arc<dyn FfiRoomListListener>) -> Arc<FfiSubscription> {
+        let handle = self.inner.subscribe_room_list(move |rooms| {
+            let mapped: Vec<FfiRoomSummary> = rooms.into_iter().map(Into::into).collect();
+            listener.on_rooms_updated(mapped);
+        });
+        FfiSubscription::new(handle)
+    }
+
+    pub async fn subscribe_timeline(
+        &self,
+        room_id: String,
+        listener: Arc<dyn FfiTimelineListener>,
+    ) -> Result<Arc<FfiSubscription>, FfiChatError> {
+        let handle = self
+            .inner
+            .subscribe_timeline(&room_id, move |rows| {
+                let mapped: Vec<FfiTimelineRow> = rows.into_iter().map(Into::into).collect();
+                listener.on_timeline_updated(mapped);
+            })
+            .await?;
+        Ok(FfiSubscription::new(handle))
+    }
+
+    pub async fn paginate_backwards(&self, room_id: String, limit: u16) -> Result<bool, FfiChatError> {
+        self.inner
+            .paginate_room_backwards(&room_id, limit)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn snapshot_rooms(&self) -> Result<Vec<FfiRoomSummary>, FfiChatError> {
+        let rooms = self.inner.snapshot_rooms().await?;
+        Ok(rooms.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn load_timeline(
+        &self,
+        room_id: String,
+        limit: u16,
+    ) -> Result<Vec<FfiTimelineRow>, FfiChatError> {
+        let rows = self.inner.load_room_timeline(&room_id, limit).await?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn send_text(
+        &self,
+        room_id: String,
+        body: String,
+        reply_to_event_id: Option<String>,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .send_text_message(&room_id, &body, reply_to_event_id.as_deref())
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn toggle_reaction(
+        &self,
+        room_id: String,
+        event_id: String,
+        emoji: String,
+    ) -> Result<bool, FfiChatError> {
+        self.inner
+            .toggle_reaction(&room_id, &event_id, &emoji)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn edit_text(
+        &self,
+        room_id: String,
+        event_id: String,
+        new_body: String,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .edit_text_message(&room_id, &event_id, &new_body)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn redact_message(
+        &self,
+        room_id: String,
+        event_id: String,
+        reason: Option<String>,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .redact_message(&room_id, &event_id, reason.as_deref())
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn mark_room_read(&self, room_id: String) -> Result<(), FfiChatError> {
+        self.inner.mark_room_read(&room_id).await.map_err(Into::into)
+    }
+
+    pub async fn set_typing(&self, room_id: String, typing: bool) -> Result<(), FfiChatError> {
+        self.inner
+            .set_typing(&room_id, typing)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn send_attachment_file(
+        &self,
+        room_id: String,
+        file_path: String,
+        mime_type: String,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .send_attachment_file(&room_id, Path::new(&file_path), &mime_type)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn send_voice_note_file(
+        &self,
+        room_id: String,
+        file_path: String,
+        mime_type: String,
+        duration_ms: u64,
+        waveform: Vec<u8>,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .send_voice_note_file(
+                &room_id,
+                Path::new(&file_path),
+                &mime_type,
+                duration_ms,
+                waveform,
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn send_sticker_file(
+        &self,
+        room_id: String,
+        body: String,
+        file_path: String,
+        mime_type: String,
+        width: u32,
+        height: u32,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .send_sticker_file(
+                &room_id,
+                &body,
+                Path::new(&file_path),
+                &mime_type,
+                width,
+                height,
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn upload_media_file(
+        &self,
+        file_path: String,
+        mime_type: String,
+    ) -> Result<String, FfiChatError> {
+        self.inner
+            .upload_media_file(Path::new(&file_path), &mime_type)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn send_sticker_mxc(
+        &self,
+        room_id: String,
+        body: String,
+        mxc_uri: String,
+        mime_type: String,
+        width: u32,
+        height: u32,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .send_sticker_mxc(&room_id, &body, &mxc_uri, &mime_type, width, height)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn save_custom_stickers_json(&self, json_str: String) -> Result<(), FfiChatError> {
+        self.inner
+            .save_custom_stickers_json(&json_str)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn load_custom_stickers_json(&self) -> Result<Option<String>, FfiChatError> {
+        self.inner
+            .load_custom_stickers_json()
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn fetch_livekit_join_info(
+        &self,
+        room_id: String,
+    ) -> Result<FfiLiveKitJoinInfo, FfiChatError> {
+        self.inner
+            .fetch_livekit_join_info(&room_id)
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub async fn send_call_ring(
+        &self,
+        room_id: String,
+        call_id: String,
+        is_video: bool,
+        sframe_key: String,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .send_call_ring(&room_id, &call_id, is_video, &sframe_key)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn send_call_hangup(
+        &self,
+        room_id: String,
+        call_id: String,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .send_call_hangup(&room_id, &call_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub fn subscribe_call_signals(
+        &self,
+        listener: Arc<dyn FfiCallSignalListener>,
+    ) -> Arc<FfiSubscription> {
+        let handle = self.inner.subscribe_call_signals(move |event| {
+            listener.on_call_signal(event.into());
+        });
+        FfiSubscription::new(handle)
+    }
+
+    pub async fn fetch_media_file(
+        &self,
+        mxc_uri: String,
+        encrypted_file_json: Option<String>,
+        thumbnail_width: Option<u32>,
+        thumbnail_height: Option<u32>,
+    ) -> Result<String, FfiChatError> {
+        let path = self
+            .inner
+            .fetch_media_to_cache(
+                &mxc_uri,
+                encrypted_file_json.as_deref(),
+                thumbnail_width,
+                thumbnail_height,
+            )
+            .await?;
+        Ok(path.to_string_lossy().to_string())
+    }
+
+    pub fn search_messages(
+        &self,
+        query: String,
+        room_id: Option<String>,
+        limit: u32,
+    ) -> Result<Vec<FfiSearchHit>, FfiChatError> {
+        let hits = self
+            .inner
+            .search_local(&query, room_id.as_deref(), limit)?;
+        Ok(hits.into_iter().map(Into::into).collect())
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn ffi_discover_homeserver(raw_server: String) -> Result<FfiHomeserverInfo, FfiChatError> {
+    LiveMatrixSession::discover_homeserver(&raw_server)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}

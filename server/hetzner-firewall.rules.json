@@ -1,0 +1,64 @@
+[
+  {
+    "direction": "in",
+    "protocol": "tcp",
+    "port": "22",
+    "source_ips": ["0.0.0.0/0", "::/0"],
+    "description": "SSH (key-only sshd, fail2ban + UFW also active)"
+  },
+  {
+    "direction": "in",
+    "protocol": "tcp",
+    "port": "80",
+    "source_ips": ["0.0.0.0/0", "::/0"],
+    "description": "HTTP - Let's Encrypt ACME + HTTPS redirect"
+  },
+  {
+    "direction": "in",
+    "protocol": "tcp",
+    "port": "443",
+    "source_ips": ["0.0.0.0/0", "::/0"],
+    "description": "HTTPS - Matrix client API, federation, LiveKit WSS"
+  },
+  {
+    "direction": "in",
+    "protocol": "udp",
+    "port": "443",
+    "source_ips": ["0.0.0.0/0", "::/0"],
+    "description": "HTTP/3 QUIC"
+  },
+  {
+    "direction": "in",
+    "protocol": "tcp",
+    "port": "8448",
+    "source_ips": ["0.0.0.0/0", "::/0"],
+    "description": "Matrix federation fallback (drop if ALLOW_FEDERATION=false)"
+  },
+  {
+    "direction": "in",
+    "protocol": "tcp",
+    "port": "7881",
+    "source_ips": ["0.0.0.0/0", "::/0"],
+    "description": "LiveKit ICE over TCP fallback"
+  },
+  {
+    "direction": "in",
+    "protocol": "udp",
+    "port": "3478",
+    "source_ips": ["0.0.0.0/0", "::/0"],
+    "description": "LiveKit embedded STUN/TURN"
+  },
+  {
+    "direction": "in",
+    "protocol": "udp",
+    "port": "50000-50200",
+    "source_ips": ["0.0.0.0/0", "::/0"],
+    "description": "LiveKit WebRTC media UDP range"
+  },
+  {
+    "direction": "in",
+    "protocol": "icmp",
+    "source_ips": ["0.0.0.0/0", "::/0"],
+    "description": "ICMP + ICMPv6 (needed for IPv6 neighbor discovery and PMTU)"
+  }
+]
