@@ -194,17 +194,17 @@ impl LiveMatrixSession {
                     },
                     ToString::to_string,
                 );
-            let is_verified = if check_identities && !is_self && !is_invited {
-                self.client
+            let is_verified = check_identities
+                && !is_self
+                && !is_invited
+                && self
+                    .client
                     .encryption()
                     .get_user_identity(m.user_id())
                     .await
                     .ok()
                     .flatten()
-                    .is_some_and(|id| id.is_verified())
-            } else {
-                false
-            };
+                    .is_some_and(|id| id.is_verified());
             members.push(RoomMemberInfo {
                 is_self,
                 user_id: uid,
