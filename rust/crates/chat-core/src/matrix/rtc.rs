@@ -1,10 +1,15 @@
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use matrix_sdk::deserialized_responses::EncryptionInfo;
 use matrix_sdk::ruma::api::client::account::request_openid_token::v3::Request as OpenIdTokenRequest;
+use matrix_sdk::ruma::events::call::member::{
+    ActiveFocus, ActiveLivekitFocus, Application, CallApplicationContent, CallMemberEventContent,
+    CallMemberStateKey, CallScope, Focus, LivekitFocus,
+};
 use matrix_sdk::ruma::events::room::member::MembershipState;
+use matrix_sdk::ruma::events::rtc::notification::CallIntent;
 use matrix_sdk::ruma::events::{AnySyncTimelineEvent, AnyToDeviceEvent, AnyToDeviceEventContent};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::RoomId;
@@ -78,6 +83,7 @@ impl std::fmt::Debug for CallKeyEvent {
 const CALL_SIGNAL_EVENT_TYPE: &str = "dev.chat.call.signal";
 const CALL_SFRAME_KEY_EVENT_TYPE: &str = "sh.mishmi.call.sframe_key";
 const MAX_CALL_SIGNAL_AGE_MS: u64 = 60_000;
+const CALL_MEMBERSHIP_EXPIRY_SECS: u64 = 3_600; // 1 hour auto-expiry prevents zombie active-call banners
 const MAX_SFRAME_KEY_RING_SIZE: u32 = 16;
 const SFRAME_KEY_BYTES_LEN: usize = 32;
 const MAX_CALL_ID_LEN: usize = 128;
@@ -250,6 +256,85 @@ impl LiveMatrixSession {
         room.send_raw(CALL_SIGNAL_EVENT_TYPE, payload)
             .await
             .map_err(|e| ChatError::Protocol(format!("failed to send call hangup: {e}")))?;
+        Ok(())
+    }
+
+    /// Publishes standard `MatrixRTC` (`MSC3401`/`MSC4143`) `m.call.member` room state for this
+    /// device so room lists and timelines show live active call presence (`"N in call now"`).
+    /// Expires automatically after 1 hour if the device disconnects abruptly without leaving.
+    pub async fn join_call_membership(
+        &self,
+        room_id_str: &str,
+        call_id: &str,
+        is_video: bool,
+    ) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        if room.state() != RoomState::Joined || !room.encryption_state().is_encrypted() {
+            return Err(ChatError::Protocol(
+                "refusing to publish call membership for an unencrypted or non-joined room"
+                    .to_string(),
+            ));
+        }
+        let clean_call_id = call_id.trim();
+        if clean_call_id.is_empty() || clean_call_id.len() > MAX_CALL_ID_LEN {
+            return Err(ChatError::InvalidAddress("invalid call_id".to_string()));
+        }
+        let own_user_id = self
+            .client
+            .user_id()
+            .ok_or(ChatError::NotAuthenticated)?
+            .to_owned();
+        let own_device_id = self
+            .client
+            .device_id()
+            .ok_or(ChatError::NotAuthenticated)?
+            .to_owned();
+
+        let raw_service_url = self.discover_livekit_service_url().await?;
+        let service_url = super::normalize_homeserver_url(&raw_service_url)?;
+        let state_key = build_call_member_state_key(own_user_id, own_device_id.as_str());
+        let app_content = CallApplicationContent::new_with_intent(
+            clean_call_id.to_string(),
+            CallScope::Room,
+            if is_video {
+                CallIntent::Video
+            } else {
+                CallIntent::Audio
+            },
+        );
+        let content = CallMemberEventContent::new(
+            Application::Call(app_content),
+            own_device_id,
+            ActiveFocus::Livekit(ActiveLivekitFocus::new()),
+            vec![Focus::Livekit(LivekitFocus::new(service_url.to_string()))],
+            None,
+            Some(Duration::from_secs(CALL_MEMBERSHIP_EXPIRY_SECS)),
+        );
+        room.send_state_event_for_key(&state_key, content)
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to publish call membership: {e}")))?;
+        Ok(())
+    }
+
+    /// Clears this device's `m.call.member` room state on call end or room switch.
+    pub async fn leave_call_membership(&self, room_id_str: &str) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        if room.state() != RoomState::Joined || !room.encryption_state().is_encrypted() {
+            return Ok(());
+        }
+        let own_user_id = self
+            .client
+            .user_id()
+            .ok_or(ChatError::NotAuthenticated)?
+            .to_owned();
+        let own_device_id = self
+            .client
+            .device_id()
+            .ok_or(ChatError::NotAuthenticated)?;
+        let state_key = build_call_member_state_key(own_user_id, own_device_id.as_str());
+        room.send_state_event_for_key(&state_key, CallMemberEventContent::new_empty(None))
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to clear call membership: {e}")))?;
         Ok(())
     }
 
@@ -605,6 +690,15 @@ impl LiveMatrixSession {
     }
 }
 
+fn build_call_member_state_key(
+    user_id: matrix_sdk::ruma::OwnedUserId,
+    device_id: &str,
+) -> CallMemberStateKey {
+    // Prefix with `_` per MSC3401/MSC4143 so state_key (`_@user:server_DEVICE_m.call`) satisfies
+    // Matrix room auth rules forbidding non-member state_keys starting with `@` != sender.
+    CallMemberStateKey::new(user_id, Some(format!("{device_id}_m.call")), true)
+}
+
 struct CallHandlerGuard {
     client: matrix_sdk::Client,
     handle: Option<matrix_sdk::event_handler::EventHandlerHandle>,
@@ -803,6 +897,16 @@ fn validate_livekit_ws_url(raw_url: &str) -> ChatResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_member_state_key_uses_underscore_prefix_for_matrix_auth_rules() {
+        let Ok(alice) = "@alice:mishmi.sh".parse::<matrix_sdk::ruma::OwnedUserId>() else {
+            return;
+        };
+        let key = build_call_member_state_key(alice, "DEV123");
+        assert!(key.as_ref().starts_with('_'));
+        assert_eq!(key.as_ref(), "_@alice:mishmi.sh_DEV123_m.call");
+    }
 
     #[test]
     fn livekit_ws_url_validation_requires_wss_for_remote_hosts() {

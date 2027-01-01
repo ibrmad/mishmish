@@ -28,7 +28,10 @@ import dev.chat.core.rust.repo.ChatRepository
 import dev.chat.feature.calls.TelecomCallManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
@@ -140,14 +143,59 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
         } catch (_: UnsupportedOperationException) {
             // Emulator images without telecom feature
         }
-        // Keep OngoingCallService synchronized with active VoIP call lifecycle
+        // Keep OngoingCallService and MatrixRTC (`m.call.member`) room presence synchronized
+        // with the active VoIP call lifecycle, refreshing membership every 40 min for long calls.
         appScope.launch {
+            var publishedRoomId: String? = null
+            var publishedCallId: String? = null
+            var publishedVideo: Boolean? = null
+            var membershipRefreshJob: Job? = null
+
             telecomCallManager.activeCall.collect { active ->
                 if (active != null && !ongoingCallServiceStarted) {
                     ongoingCallServiceStarted = OngoingCallService.start(this@ChatApplication)
                 } else if (active == null && ongoingCallServiceStarted) {
                     ongoingCallServiceStarted = false
                     OngoingCallService.stop(this@ChatApplication)
+                }
+
+                if (active != null) {
+                    val roomChanged = publishedRoomId != null && publishedRoomId != active.roomId
+                    if (roomChanged) {
+                        publishedRoomId?.let { repository.leaveCallMembership(it) }
+                    }
+                    if (active.roomId != publishedRoomId ||
+                        active.callId != publishedCallId ||
+                        active.isVideo != publishedVideo
+                    ) {
+                        publishedRoomId = active.roomId
+                        publishedCallId = active.callId
+                        publishedVideo = active.isVideo
+                        repository.joinCallMembership(active.roomId, active.callId, active.isVideo)
+                        membershipRefreshJob?.cancel()
+                        val targetRoom = active.roomId
+                        val targetCall = active.callId
+                        membershipRefreshJob = appScope.launch {
+                            while (isActive) {
+                                delay(40L * 60L * 1000L)
+                                val cur = telecomCallManager.activeCall.value
+                                if (cur == null || cur.roomId != targetRoom || cur.callId != targetCall) {
+                                    break
+                                }
+                                repository.joinCallMembership(targetRoom, targetCall, cur.isVideo)
+                            }
+                        }
+                    }
+                } else if (publishedRoomId != null) {
+                    membershipRefreshJob?.cancel()
+                    membershipRefreshJob = null
+                    val prevRoom = publishedRoomId
+                    publishedRoomId = null
+                    publishedCallId = null
+                    publishedVideo = null
+                    if (prevRoom != null) {
+                        repository.leaveCallMembership(prevRoom)
+                    }
                 }
             }
         }

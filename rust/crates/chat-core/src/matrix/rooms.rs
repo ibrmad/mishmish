@@ -12,6 +12,7 @@ use matrix_sdk::ruma::api::client::room::create_room::v3::{
     Request as CreateRoomRequest, RoomPreset,
 };
 use matrix_sdk::ruma::events::{InitialStateEvent, StateEventType, SyncStateEvent};
+use matrix_sdk::ruma::events::call::member::CallMemberEventContent;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::message::MessageType;
@@ -741,22 +742,26 @@ impl LiveMatrixSession {
         let active_room_id = Arc::clone(&self.active_room_id);
         let live_unread_counts = Arc::clone(&self.live_unread_counts);
         let mut unread_rx = self.unread_tx.subscribe();
+        let (call_member_guard, mut call_member_rx) = subscribe_call_member_updates(&client);
 
         self.rt_handle.spawn(async move {
+            let _call_member_guard = call_member_guard;
             let mut listened_rooms: HashSet<OwnedRoomId> = HashSet::new();
             let mut notif_rx = notif_settings.subscribe_to_changes();
+            let mut has_active_calls = false;
 
             // Immediate first paint from local SQLite store + live NotificationSettings rules
-            if let Ok((initial_rooms, initial_spaces)) = build_room_list_snapshot(
+            if let Some(active) = emit_room_list_snapshot(
                 &client,
                 &notif_settings,
                 &active_room_id,
                 &live_unread_counts,
                 &mut listened_rooms,
+                &on_update,
             )
             .await
             {
-                on_update(initial_rooms, initial_spaces);
+                has_active_calls = active;
             }
 
             let mut notable_rx = client.room_info_notable_update_receiver();
@@ -771,9 +776,11 @@ impl LiveMatrixSession {
                     let changed = tokio::select! {
                         biased;
                         res = unread_rx.changed() => res.is_ok(),
+                        res = call_member_rx.changed() => res.is_ok(),
                         res = notif_rx.recv() => !matches!(res, Err(tokio::sync::broadcast::error::RecvError::Closed)),
                         res = notable_rx.recv() => res.is_ok(),
                         item = entries.next() => item.is_some(),
+                        () = tokio::time::sleep(Duration::from_secs(60)), if has_active_calls => true,
                     };
                     if !changed {
                         break;
@@ -782,52 +789,49 @@ impl LiveMatrixSession {
                     while notable_rx.try_recv().is_ok() {}
                     while notif_rx.try_recv().is_ok() {}
                     let _ = unread_rx.borrow_and_update();
-                    if let Ok((updated_rooms, updated_spaces)) = build_room_list_snapshot(
+                    let _ = call_member_rx.borrow_and_update();
+                    if let Some(active) = emit_room_list_snapshot(
                         &client,
                         &notif_settings,
                         &active_room_id,
                         &live_unread_counts,
                         &mut listened_rooms,
+                        &on_update,
                     )
                     .await
                     {
-                        on_update(updated_rooms, updated_spaces);
+                        has_active_calls = active;
                     }
                 }
             }
             loop {
-                tokio::select! {
+                let changed = tokio::select! {
                     biased;
-                    res = unread_rx.changed() => {
-                        if res.is_err() {
-                            break;
-                        }
-                    }
-                    res = notif_rx.recv() => {
-                        if matches!(res, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
-                            break;
-                        }
-                    }
-                    res = notable_rx.recv() => {
-                        if res.is_err() {
-                            break;
-                        }
-                    }
+                    res = unread_rx.changed() => res.is_ok(),
+                    res = call_member_rx.changed() => res.is_ok(),
+                    res = notif_rx.recv() => !matches!(res, Err(tokio::sync::broadcast::error::RecvError::Closed)),
+                    res = notable_rx.recv() => res.is_ok(),
+                    () = tokio::time::sleep(Duration::from_secs(60)), if has_active_calls => true,
+                };
+                if !changed {
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 while notable_rx.try_recv().is_ok() {}
                 while notif_rx.try_recv().is_ok() {}
                 let _ = unread_rx.borrow_and_update();
-                if let Ok((updated_rooms, updated_spaces)) = build_room_list_snapshot(
+                let _ = call_member_rx.borrow_and_update();
+                if let Some(active) = emit_room_list_snapshot(
                     &client,
                     &notif_settings,
                     &active_room_id,
                     &live_unread_counts,
                     &mut listened_rooms,
+                    &on_update,
                 )
                 .await
                 {
-                    on_update(updated_rooms, updated_spaces);
+                    has_active_calls = active;
                 }
             }
         })
@@ -869,6 +873,31 @@ impl LiveMatrixSession {
             .get_room(&room_id)
             .ok_or_else(|| ChatError::RoomNotFound(room_id_str.to_string()))
     }
+}
+
+async fn emit_room_list_snapshot<F>(
+    client: &Client,
+    notif_settings: &NotificationSettings,
+    active_room_id: &Arc<Mutex<Option<(String, u64)>>>,
+    live_unread_counts: &Arc<Mutex<HashMap<String, u32>>>,
+    listened_rooms: &mut HashSet<OwnedRoomId>,
+    on_update: &F,
+) -> Option<bool>
+where
+    F: Fn(Vec<RoomSummary>, Vec<SpaceSummary>),
+{
+    let (rooms, spaces) = build_room_list_snapshot(
+        client,
+        notif_settings,
+        active_room_id,
+        live_unread_counts,
+        listened_rooms,
+    )
+    .await
+    .ok()?;
+    let has_active_calls = rooms.iter().any(|r| r.active_call_participants > 0);
+    on_update(rooms, spaces);
+    Some(has_active_calls)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -990,6 +1019,11 @@ async fn build_room_list_snapshot(
         let mut parent_space_ids = room_to_spaces.remove(&rid).unwrap_or_default();
         parent_space_ids.sort();
         parent_space_ids.dedup();
+        let active_call_participants = if is_invited || !is_encrypted {
+            0
+        } else {
+            count_distinct_call_participants(&room.active_room_call_participants())
+        };
 
         summaries.push(RoomSummary {
             room_id: rid,
@@ -1007,7 +1041,7 @@ async fn build_room_list_snapshot(
             last_message_preview,
             last_message_sender,
             last_activity_ts_ms,
-            active_call_participants: 0,
+            active_call_participants,
         });
     }
 
@@ -1099,6 +1133,43 @@ async fn read_avatar_image_bytes(
 
 const MAX_PINNED_EVENT_IDS: usize = 50;
 
+struct RoomListEventGuard {
+    client: Client,
+    handle: Option<matrix_sdk::event_handler::EventHandlerHandle>,
+}
+
+impl Drop for RoomListEventGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            self.client.remove_event_handler(h);
+        }
+    }
+}
+
+fn subscribe_call_member_updates(
+    client: &Client,
+) -> (RoomListEventGuard, tokio::sync::watch::Receiver<u64>) {
+    let (tx, rx) = tokio::sync::watch::channel(0_u64);
+    let handle = client.add_event_handler(move |_ev: SyncStateEvent<CallMemberEventContent>| {
+        let tx = tx.clone();
+        async move {
+            tx.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    });
+    (
+        RoomListEventGuard {
+            client: client.clone(),
+            handle: Some(handle),
+        },
+        rx,
+    )
+}
+
+fn count_distinct_call_participants(user_ids: &[OwnedUserId]) -> u32 {
+    let unique: HashSet<&str> = user_ids.iter().map(|uid| uid.as_str()).collect();
+    u32::try_from(unique.len()).unwrap_or(u32::MAX)
+}
+
 async fn load_current_pinned_ids(room: &Room) -> Vec<String> {
     let raw_ids = if let Some(cached) = room.pinned_event_ids() {
         cached
@@ -1154,5 +1225,20 @@ mod tests {
         assert_eq!(capped.len(), MAX_PINNED_EVENT_IDS);
         assert_eq!(capped.first().map(String::as_str), Some("$ev_15"));
         assert_eq!(capped.last().map(String::as_str), Some("$ev_64"));
+    }
+
+    #[test]
+    fn counts_distinct_active_call_participants_across_devices() {
+        let Ok(alice) = "@alice:mishmi.sh".parse::<OwnedUserId>() else {
+            return;
+        };
+        let Ok(bob) = "@bob:mishmi.sh".parse::<OwnedUserId>() else {
+            return;
+        };
+        assert_eq!(count_distinct_call_participants(&[]), 0);
+        assert_eq!(
+            count_distinct_call_participants(&[alice.clone(), alice, bob]),
+            2
+        );
     }
 }

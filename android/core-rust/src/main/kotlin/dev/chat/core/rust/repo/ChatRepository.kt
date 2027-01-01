@@ -267,6 +267,21 @@ class ChatRepository(context: Context? = null) {
     private var activeVisibleRoomId: String? = null
 
     @Volatile
+    private var activeCallMembershipRoomId: String? = null
+
+    @Volatile
+    private var activeCallJoinJob: Job? = null
+
+    // Tracks rooms with published/pending m.call.member state until leave completes so signOut never leaks them
+    private val pendingCallMembershipRooms = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    // Single-concurrency FIFO dispatcher guaranteeing strict ordering of leave/join state writes
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val callMembershipDispatcher = Dispatchers.IO.limitedParallelism(1)
+
+    private val callMembershipLock = kotlinx.coroutines.sync.Mutex()
+
+    @Volatile
     private var pendingPushEndpoint: String? = null
 
     @Volatile
@@ -1072,6 +1087,14 @@ class ChatRepository(context: Context? = null) {
 
         val sessionToStop = liveSession
         val inMemoryPushEndpoint = pendingPushEndpoint
+        val callRoomsToLeave = buildSet {
+            activeCallMembershipRoomId?.takeIf { it.isNotBlank() }?.let(::add)
+            addAll(pendingCallMembershipRooms)
+        }
+        activeCallMembershipRoomId = null
+        pendingCallMembershipRooms.clear()
+        activeCallJoinJob?.cancel()
+        activeCallJoinJob = null
         val signOutJob = scope.launch(start = CoroutineStart.LAZY) {
             sessionRestoreLock.withLock {
                 abortPendingOidcLoginLocked()
@@ -1079,6 +1102,19 @@ class ChatRepository(context: Context? = null) {
                 val pushEndpointToRemove = store?.loadPushEndpoint() ?: inMemoryPushEndpoint
                 // Wipe stored session immediately on IO before network teardown
                 store?.clearSession()
+                try {
+                    withTimeoutOrNull(2_000L) {
+                        callMembershipLock.withLock {
+                            for (roomId in callRoomsToLeave) {
+                                sessionToStop?.leaveCallMembership(roomId)
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "leaveCallMembership during signOut failed: ${e.message}")
+                }
                 try {
                     if (!pushEndpointToRemove.isNullOrBlank()) {
                         withTimeoutOrNull(3_000L) {
@@ -3481,6 +3517,62 @@ class ChatRepository(context: Context? = null) {
     fun sendCallHangup(roomId: String, callId: String) {
         launchWithSession(logOp = "sendCallHangup") { session ->
             session.sendCallHangup(roomId, callId)
+        }
+    }
+
+    fun joinCallMembership(roomId: String, callId: String, isVideo: Boolean) {
+        val startGen = signOutGeneration.get()
+        val session = liveSession ?: return
+        activeCallMembershipRoomId = roomId
+        pendingCallMembershipRooms.add(roomId)
+        // Cancel only any earlier pending join; never cancel an in-flight leave for another room.
+        // callMembershipDispatcher (FIFO) + callMembershipLock serialize leave(old) ahead of join(new).
+        activeCallJoinJob?.cancel()
+        activeCallJoinJob = scope.launch(callMembershipDispatcher) {
+            callMembershipLock.withLock {
+                if (liveSession !== session ||
+                    signOutGeneration.get() != startGen ||
+                    activeCallMembershipRoomId != roomId
+                ) {
+                    return@withLock
+                }
+                try {
+                    withTimeoutOrNull(10_000L) {
+                        session.joinCallMembership(roomId, callId, isVideo)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "joinCallMembership failed: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun leaveCallMembership(roomId: String) {
+        val startGen = signOutGeneration.get()
+        val session = liveSession ?: return
+        if (activeCallMembershipRoomId == roomId) {
+            activeCallMembershipRoomId = null
+            activeCallJoinJob?.cancel()
+            activeCallJoinJob = null
+        }
+        scope.launch(callMembershipDispatcher) {
+            callMembershipLock.withLock {
+                if (liveSession !== session || signOutGeneration.get() != startGen) {
+                    return@withLock
+                }
+                try {
+                    withTimeoutOrNull(10_000L) {
+                        session.leaveCallMembership(roomId)
+                    }
+                    pendingCallMembershipRooms.remove(roomId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "leaveCallMembership failed: ${e.message}")
+                }
+            }
         }
     }
 

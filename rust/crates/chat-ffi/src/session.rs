@@ -684,6 +684,25 @@ impl FfiMatrixSession {
             .map_err(Into::into)
     }
 
+    pub async fn join_call_membership(
+        &self,
+        room_id: String,
+        call_id: String,
+        is_video: bool,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .join_call_membership(&room_id, &call_id, is_video)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn leave_call_membership(&self, room_id: String) -> Result<(), FfiChatError> {
+        self.inner
+            .leave_call_membership(&room_id)
+            .await
+            .map_err(Into::into)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn distribute_call_key(
         &self,
