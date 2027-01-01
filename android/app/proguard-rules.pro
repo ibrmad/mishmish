@@ -52,3 +52,15 @@
     boolean getRECOVER_STACK_TRACES() return false;
 }
 -dontwarn kotlinx.coroutines.**
+
+# ------------------------------------------------------------------------------
+# CameraX & ZXing (open-source QR verification scanner)
+# ------------------------------------------------------------------------------
+-keep class androidx.camera.** { *; }
+-keep class com.google.zxing.** { *; }
+-dontwarn com.google.zxing.**
+
+# ------------------------------------------------------------------------------
+# AndroidX BiometricPrompt (App Lock)
+# ------------------------------------------------------------------------------
+-keep class androidx.biometric.** { *; }

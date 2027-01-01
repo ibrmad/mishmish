@@ -13,10 +13,12 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
+import dev.chat.app.ChatApplication
 import dev.chat.app.MainActivity
 import dev.chat.app.R
 import dev.chat.core.rust.model.PushNotificationKindUi
 import dev.chat.core.rust.model.PushNotificationUi
+import dev.chat.core.rust.security.SecureSessionStore
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 
@@ -56,6 +58,7 @@ data class PendingRoomOpenPayload(
 object MishmishNotificationManager {
     const val EXTRA_OPEN_ROOM_ID = "sh.mishmi.app.EXTRA_OPEN_ROOM_ID"
     const val EXTRA_OPEN_ROOM_NONCE = "sh.mishmi.app.EXTRA_OPEN_ROOM_NONCE"
+    const val EXTRA_OPEN_ROOM_TOKEN = "sh.mishmi.app.EXTRA_OPEN_ROOM_TOKEN"
     const val EXTRA_ACCOUNT_USER_ID = "sh.mishmi.app.EXTRA_ACCOUNT_USER_ID"
     const val EXTRA_CALL_NONCE = "sh.mishmi.app.EXTRA_CALL_NONCE"
     const val EXTRA_CALL_ID = "sh.mishmi.app.EXTRA_CALL_ID"
@@ -228,10 +231,15 @@ object MishmishNotificationManager {
 
         val notifId = roomNotificationId(roomId)
         val roomUri = Uri.parse("mishmish://room/${Uri.encode(roomId)}")
+        val cleanAccountId = accountUserId?.takeIf { it.isNotBlank() }
+        val sealedToken = (context.applicationContext as? ChatApplication)
+            ?.repository
+            ?.sealNotificationRoomToken(roomId, cleanAccountId)
+            ?: SecureSessionStore(context.applicationContext).sealNotificationRoomToken(roomId, cleanAccountId)
         val openNonce = registerPendingRoomOpenPayload(
             PendingRoomOpenPayload(
                 roomId = roomId,
-                accountUserId = accountUserId?.takeIf { it.isNotBlank() },
+                accountUserId = cleanAccountId,
                 createdAtMs = System.currentTimeMillis(),
             ),
         )
@@ -240,6 +248,9 @@ object MishmishNotificationManager {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             data = roomUri
             putExtra(EXTRA_OPEN_ROOM_NONCE, openNonce)
+            if (!sealedToken.isNullOrBlank()) {
+                putExtra(EXTRA_OPEN_ROOM_TOKEN, sealedToken)
+            }
         }
         val openPendingIntent = PendingIntent.getActivity(
             context,

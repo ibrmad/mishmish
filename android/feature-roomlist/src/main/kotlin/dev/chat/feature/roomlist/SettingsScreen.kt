@@ -61,6 +61,9 @@ import com.adamglin.phosphoricons.regular.ArrowsClockwise
 import com.adamglin.phosphoricons.regular.Bell
 import com.adamglin.phosphoricons.regular.CaretRight
 import com.adamglin.phosphoricons.regular.Copy
+import com.adamglin.phosphoricons.regular.Devices
+import com.adamglin.phosphoricons.regular.EyeSlash
+import com.adamglin.phosphoricons.regular.Fingerprint
 import com.adamglin.phosphoricons.regular.Info
 import com.adamglin.phosphoricons.regular.Link
 import com.adamglin.phosphoricons.regular.MagnifyingGlass
@@ -92,6 +95,7 @@ internal fun SettingsDestinationContent(
     hasNotificationPermission: Boolean = true,
     onConfigureNotifications: () -> Unit = {},
     onSendTestNotification: () -> Unit = {},
+    onToggleAppLock: (Boolean) -> Unit = {},
     onRetrySync: () -> Unit,
     onRequestSignOut: () -> Unit,
 ) {
@@ -99,6 +103,8 @@ internal fun SettingsDestinationContent(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val themeMode by repository.themeMode.collectAsStateWithLifecycle()
+    val appLockEnabled by repository.appLockEnabled.collectAsStateWithLifecycle()
+    val screenSecurityEnabled by repository.screenSecurityEnabled.collectAsStateWithLifecycle()
     val pushStatus by repository.pushStatus.collectAsStateWithLifecycle()
     val deviceVerificationState by repository.deviceVerificationState.collectAsStateWithLifecycle()
     val ownProfile by repository.ownProfile.collectAsStateWithLifecycle()
@@ -107,6 +113,7 @@ internal fun SettingsDestinationContent(
     var cacheBytes by remember { mutableLongStateOf(0L) }
     var recoveryState by remember(authState) { mutableStateOf(repository.getE2eeRecoveryState()) }
     var showKeyBackupDialog by remember { mutableStateOf(false) }
+    var showActiveDevicesSheet by remember { mutableStateOf(false) }
     var showClearCacheDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var showEditProfileDialog by remember { mutableStateOf(false) }
@@ -375,7 +382,7 @@ internal fun SettingsDestinationContent(
             val verifySubtitle = when {
                 authState !is AuthState.Live -> "Sign in to verify your devices"
                 isDeviceVerified -> "This phone is trusted across your account"
-                else -> "Match emojis with another signed-in device"
+                else -> "Scan a QR code or match emojis with another device"
             }
             SettingsRowItem(
                 icon = PhosphorIcons.Fill.Check,
@@ -386,6 +393,22 @@ internal fun SettingsDestinationContent(
                 trailingColor = if (isDeviceVerified) palette.onlineGreen else palette.accentContent,
                 onClick = if (authState is AuthState.Live && !isDeviceVerified) {
                     { repository.startSelfVerification() }
+                } else {
+                    null
+                },
+            )
+            SettingsInsetDivider()
+            SettingsRowItem(
+                icon = PhosphorIcons.Regular.Devices,
+                iconTint = palette.accentContent,
+                title = "Signed-in devices",
+                subtitle = if (authState is AuthState.Live) {
+                    "Review and sign out other phones or browsers"
+                } else {
+                    "Sign in to manage your devices"
+                },
+                onClick = if (authState is AuthState.Live) {
+                    { showActiveDevicesSheet = true }
                 } else {
                     null
                 },
@@ -408,54 +431,37 @@ internal fun SettingsDestinationContent(
                 },
             )
             SettingsInsetDivider()
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 56.dp)
-                    .tactileClickable(
-                        onClick = { repository.setLinkPreviewsEnabled(!linkPreviewsEnabled) },
-                        feedback = TactileFeedback.Tap,
-                        pressedScale = 0.99f,
-                    )
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = PhosphorIcons.Regular.Link,
-                    contentDescription = null,
-                    tint = if (linkPreviewsEnabled) palette.accentContent else palette.secondaryText,
-                    modifier = Modifier.size(22.dp),
-                )
-                Spacer(Modifier.width(16.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Link previews",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "Show titles and thumbnails via your server. Off by default.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.secondaryText,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Switch(
-                    checked = linkPreviewsEnabled,
-                    onCheckedChange = repository::setLinkPreviewsEnabled,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = palette.accent,
-                        uncheckedThumbColor = palette.secondaryText,
-                        uncheckedTrackColor = palette.subtleSurface,
-                        uncheckedBorderColor = palette.cardBorder,
-                    ),
-                )
-            }
+            SettingsToggleRowItem(
+                icon = PhosphorIcons.Regular.Fingerprint,
+                iconTint = if (appLockEnabled) palette.onlineGreen else palette.secondaryText,
+                title = "App lock",
+                subtitle = "Require fingerprint, face, or PIN to open Mishmish",
+                checked = appLockEnabled,
+                enabled = authState is AuthState.Live,
+                onCheckedChange = onToggleAppLock,
+            )
+            SettingsInsetDivider()
+            SettingsToggleRowItem(
+                icon = PhosphorIcons.Regular.EyeSlash,
+                iconTint = if (screenSecurityEnabled) palette.onlineGreen else palette.secondaryText,
+                title = "Block screenshots",
+                subtitle = "Hide previews in recent apps and block screen captures",
+                checked = screenSecurityEnabled,
+                enabled = true,
+                onCheckedChange = { enabled ->
+                    repository.setScreenSecurityEnabled(enabled)
+                },
+            )
+            SettingsInsetDivider()
+            SettingsToggleRowItem(
+                icon = PhosphorIcons.Regular.Link,
+                iconTint = if (linkPreviewsEnabled) palette.accentContent else palette.secondaryText,
+                title = "Link previews",
+                subtitle = "Show titles and thumbnails via your server. Off by default.",
+                checked = linkPreviewsEnabled,
+                enabled = true,
+                onCheckedChange = repository::setLinkPreviewsEnabled,
+            )
             SettingsInsetDivider()
             SettingsRowItem(
                 icon = PhosphorIcons.Regular.MagnifyingGlass,
@@ -511,6 +517,13 @@ internal fun SettingsDestinationContent(
                 onClick = onRequestSignOut,
             )
         }
+    }
+
+    if (showActiveDevicesSheet && authState is AuthState.Live) {
+        ActiveDevicesSheet(
+            repository = repository,
+            onDismiss = { showActiveDevicesSheet = false },
+        )
     }
 
     if (showKeyBackupDialog) {
@@ -699,6 +712,76 @@ private fun SettingsRowItem(
                 modifier = Modifier.size(14.dp),
             )
         }
+    }
+}
+
+@Composable
+private fun SettingsToggleRowItem(
+    icon: ImageVector,
+    iconTint: Color,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val palette = LocalChatPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 58.dp)
+            .then(
+                if (enabled) {
+                    Modifier.tactileClickable(
+                        onClick = { onCheckedChange(!checked) },
+                        role = Role.Switch,
+                        pressedScale = 0.99f,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .padding(horizontal = 20.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = iconTint,
+            modifier = Modifier.size(21.dp),
+        )
+        Spacer(Modifier.width(15.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = if (enabled) MaterialTheme.colorScheme.onSurface else palette.secondaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.secondaryText,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = if (enabled) onCheckedChange else null,
+            enabled = enabled,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = palette.accent,
+                uncheckedThumbColor = Color.White,
+                uncheckedTrackColor = palette.cardBorder,
+                uncheckedBorderColor = Color.Transparent,
+            ),
+        )
     }
 }
 

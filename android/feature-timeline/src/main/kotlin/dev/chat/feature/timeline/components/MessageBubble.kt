@@ -252,6 +252,7 @@ fun TimelineBubbleRow(
                                                 isOwn = row.isOwn,
                                                 sendState = row.sendState,
                                                 metaColor = Color(0xFFFAF7F2),
+                                                groupReadCount = if (!isDirectChat) row.readBy.size else 0,
                                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                             )
                                         }
@@ -271,6 +272,7 @@ fun TimelineBubbleRow(
                                             isOwn = row.isOwn,
                                             sendState = row.sendState,
                                             metaColor = metaColor,
+                                            groupReadCount = if (!isDirectChat) row.readBy.size else 0,
                                             modifier = Modifier
                                                 .align(Alignment.End)
                                                 .padding(top = 3.dp),
@@ -327,6 +329,7 @@ fun TimelineBubbleRow(
                                         isOwn = row.isOwn,
                                         sendState = row.sendState,
                                         metaColor = metaColor,
+                                        groupReadCount = if (!isDirectChat) row.readBy.size else 0,
                                         modifier = Modifier.padding(bottom = 1.dp),
                                     )
                                 }
@@ -442,6 +445,7 @@ fun TimelineBubbleRow(
                                         isOwn = row.isOwn,
                                         sendState = row.sendState,
                                         metaColor = metaColor,
+                                        groupReadCount = if (!isDirectChat) row.readBy.size else 0,
                                         modifier = Modifier
                                             .align(Alignment.End)
                                             .padding(top = 4.dp),

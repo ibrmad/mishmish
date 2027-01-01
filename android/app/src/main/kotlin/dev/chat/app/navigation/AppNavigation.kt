@@ -93,6 +93,7 @@ import dev.chat.feature.calls.MinimizedVideoCallPipOverlay
 import dev.chat.feature.calls.TelecomCallManager
 import dev.chat.feature.roomlist.RoomListScreen
 import dev.chat.feature.timeline.TimelineScreen
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -129,10 +130,15 @@ fun ChatAppNavigation(
     repository: ChatRepository,
     callManager: TelecomCallManager,
     modifier: Modifier = Modifier,
+    activeRoomId: String? = null,
+    onActiveRoomIdChange: (String?) -> Unit = {},
+    highlightEventId: String? = null,
+    onHighlightEventIdChange: (String?) -> Unit = {},
     isInPictureInPictureMode: Boolean = false,
     expandActiveCallNonce: Int = 0,
     onSystemBarDarkOverrides: (forceDarkStatusBars: Boolean, forceDarkNavigationBars: Boolean) -> Unit = { _, _ -> },
     onCallMinimizedChanged: (Boolean) -> Unit = {},
+    onToggleAppLock: (Boolean) -> Unit = {},
     deepLinkRoom: DeepLinkRoomIntent? = null,
     onConsumeDeepLinkRoom: () -> Unit = {},
     deepLinkCall: DeepLinkCallIntent? = null,
@@ -152,9 +158,6 @@ fun ChatAppNavigation(
     val incomingCall by callManager.incomingCall.collectAsStateWithLifecycle()
     val activeVerification by repository.activeVerification.collectAsStateWithLifecycle()
 
-    // Rotation & PiP-safe active room ID persisted via rememberSaveable
-    var activeRoomId by rememberSaveable { mutableStateOf<String?>(null) }
-    var highlightEventId by rememberSaveable { mutableStateOf<String?>(null) }
     var fallbackActiveRoom by remember { mutableStateOf<RoomSummaryUi?>(null) }
     var pendingCall by remember { mutableStateOf<PendingCallRequest?>(null) }
     var isCallMinimized by rememberSaveable { mutableStateOf(false) }
@@ -234,7 +237,9 @@ fun ChatAppNavigation(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notifPermissionGranted) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            MishmishNotificationManager.sendTestNotification(context)
+            scope.launch(Dispatchers.IO) {
+                MishmishNotificationManager.sendTestNotification(context)
+            }
             repository.emitNoticeMessage("Test notification sent")
         }
     }
@@ -268,8 +273,8 @@ fun ChatAppNavigation(
             return@LaunchedEffect
         }
         fallbackActiveRoom = matched
-        activeRoomId = target.roomId
-        highlightEventId = null
+        onActiveRoomIdChange(target.roomId)
+        onHighlightEventIdChange(null)
         MishmishNotificationManager.cancelRoomNotifications(context, target.roomId)
         onConsumeDeepLinkRoom()
     }
@@ -287,13 +292,16 @@ fun ChatAppNavigation(
     }
 
     fun handleRoomSelection(selected: RoomSummaryUi) {
+        if (deepLinkRoom != null) {
+            onConsumeDeepLinkRoom()
+        }
         if (selected.isInvited) {
             pendingInviteRoom = selected
             return
         }
         fallbackActiveRoom = selected
-        highlightEventId = null
-        activeRoomId = selected.roomId
+        onHighlightEventIdChange(null)
+        onActiveRoomIdChange(selected.roomId)
     }
 
     LaunchedEffect(oidcCallbackUrl) {
@@ -307,7 +315,8 @@ fun ChatAppNavigation(
         when (authState) {
             is AuthState.Live -> wasLiveSession = true
             is AuthState.NeedsLogin -> {
-                activeRoomId = null
+                onActiveRoomIdChange(null)
+                onHighlightEventIdChange(null)
                 fallbackActiveRoom = null
                 pendingInviteRoom = null
                 endedBeatState = null
@@ -610,7 +619,7 @@ fun ChatAppNavigation(
             )
         } else {
             BackHandler(enabled = activeRoomId != null && !showFullScreenCall && !showIncomingCall) {
-                activeRoomId = null
+                onActiveRoomIdChange(null)
             }
 
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -635,14 +644,15 @@ fun ChatAppNavigation(
                                 onRoomClick = ::handleRoomSelection,
                                 onSearchHitClick = { selected, eventId ->
                                     fallbackActiveRoom = selected
-                                    highlightEventId = eventId
-                                    activeRoomId = selected.roomId
+                                    onHighlightEventIdChange(eventId)
+                                    onActiveRoomIdChange(selected.roomId)
                                 },
                                 onJoinActiveCall = { launchOutgoingCall(it, isVideo = false) },
                                 onStartVideoCall = { launchOutgoingCall(it, isVideo = true) },
                                 hasNotificationPermission = notifPermissionGranted,
                                 onConfigureNotifications = ::requestNotificationPermissionOrSync,
                                 onSendTestNotification = ::sendTestNotificationWithPermission,
+                                onToggleAppLock = onToggleAppLock,
                             )
                         }
                         Box(
@@ -662,8 +672,8 @@ fun ChatAppNavigation(
                                     room = resolvedRoom,
                                     repository = repository,
                                     onBack = {
-                                        activeRoomId = null
-                                        highlightEventId = null
+                                        onActiveRoomIdChange(null)
+                                        onHighlightEventIdChange(null)
                                     },
                                     onStartVoiceCall = { launchOutgoingCall(resolvedRoom, isVideo = false) },
                                     onStartVideoCall = { launchOutgoingCall(resolvedRoom, isVideo = true) },
@@ -731,22 +741,23 @@ fun ChatAppNavigation(
                                             onRoomClick = ::handleRoomSelection,
                                             onSearchHitClick = { selected, eventId ->
                                                 fallbackActiveRoom = selected
-                                                highlightEventId = eventId
-                                                activeRoomId = selected.roomId
+                                                onHighlightEventIdChange(eventId)
+                                                onActiveRoomIdChange(selected.roomId)
                                             },
                                             onJoinActiveCall = { launchOutgoingCall(it, isVideo = false) },
                                             onStartVideoCall = { launchOutgoingCall(it, isVideo = true) },
                                             hasNotificationPermission = notifPermissionGranted,
                                             onConfigureNotifications = ::requestNotificationPermissionOrSync,
                                             onSendTestNotification = ::sendTestNotificationWithPermission,
+                                            onToggleAppLock = onToggleAppLock,
                                         )
                                     } else {
                                         TimelineScreen(
                                             room = compactRoom,
                                             repository = repository,
                                             onBack = {
-                                                activeRoomId = null
-                                                highlightEventId = null
+                                                onActiveRoomIdChange(null)
+                                                onHighlightEventIdChange(null)
                                             },
                                             onStartVoiceCall = { launchOutgoingCall(compactRoom, isVideo = false) },
                                             onStartVideoCall = { launchOutgoingCall(compactRoom, isVideo = true) },
@@ -941,8 +952,8 @@ fun ChatAppNavigation(
                             pendingInviteRoom = null
                             repository.acceptRoomInvite(target.roomId) {
                                 fallbackActiveRoom = target.copy(isInvited = false, lastMessagePreview = "")
-                                highlightEventId = null
-                                activeRoomId = target.roomId
+                                onHighlightEventIdChange(null)
+                                onActiveRoomIdChange(target.roomId)
                             }
                         },
                         shape = CircleShape,
@@ -975,10 +986,14 @@ fun ChatAppNavigation(
             VerificationDialog(
                 state = verification,
                 onAccept = { repository.acceptVerification(verification.flowId) },
+                onStartSas = { repository.startVerificationSas(verification.flowId) },
+                onScanQrBytes = { qrBytes -> repository.scanVerificationQr(verification.flowId, qrBytes) },
+                onConfirmQr = { repository.confirmQrVerification(verification.flowId) },
                 onConfirmMatch = { repository.confirmVerificationEmojis(verification.flowId) },
                 onMismatch = { repository.mismatchVerificationEmojis(verification.flowId) },
                 onCancel = { repository.cancelVerification(verification.flowId) },
                 onDismiss = repository::dismissVerification,
+                onNotice = repository::emitNoticeMessage,
             )
         }
 
@@ -999,8 +1014,8 @@ fun ChatAppNavigation(
                         repository.sendTextOptimistic(targetRoom.roomId, sharePayload.text, null)
                     }
                     fallbackActiveRoom = targetRoom
-                    highlightEventId = null
-                    activeRoomId = targetRoom.roomId
+                    onHighlightEventIdChange(null)
+                    onActiveRoomIdChange(targetRoom.roomId)
                     onConsumeSharedContent()
                 },
                 onDismiss = onConsumeSharedContent,

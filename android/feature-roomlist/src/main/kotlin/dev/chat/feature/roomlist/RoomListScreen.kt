@@ -95,6 +95,7 @@ fun RoomListScreen(
     hasNotificationPermission: Boolean = true,
     onConfigureNotifications: () -> Unit = {},
     onSendTestNotification: () -> Unit = {},
+    onToggleAppLock: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val folders by repository.folders.collectAsStateWithLifecycle()
@@ -284,6 +285,7 @@ fun RoomListScreen(
                             hasNotificationPermission = hasNotificationPermission,
                             onConfigureNotifications = onConfigureNotifications,
                             onSendTestNotification = onSendTestNotification,
+                            onToggleAppLock = onToggleAppLock,
                             onRetrySync = repository::ensureSyncActive,
                             onRequestSignOut = { showSignOutDialog = true },
                         )

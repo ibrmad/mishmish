@@ -16,13 +16,16 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import com.adamglin.PhosphorIcons
 import com.adamglin.phosphoricons.Bold
 import com.adamglin.phosphoricons.Regular
 import com.adamglin.phosphoricons.bold.ArrowBendUpLeft
 import com.adamglin.phosphoricons.bold.ArrowBendUpRight
+import com.adamglin.phosphoricons.bold.Checks
 import com.adamglin.phosphoricons.regular.Copy
 import com.adamglin.phosphoricons.regular.PencilSimple
 import com.adamglin.phosphoricons.regular.PushPin
@@ -31,6 +34,7 @@ import com.adamglin.phosphoricons.regular.Star
 import com.adamglin.phosphoricons.regular.Trash
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
@@ -45,6 +49,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chat.core.design.components.BlurBehindWindow
@@ -52,13 +57,21 @@ import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.IconMedallion
 import dev.chat.core.design.components.MishmishSheetDragHandle
 import dev.chat.core.design.components.MishmishSheetShape
+import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.rememberReducedMotion
+import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
+import dev.chat.core.rust.media.matrixAvatarRequest
 import dev.chat.core.rust.model.MediaAlbumItemUi
 import dev.chat.core.rust.model.MessageContentUi
+import dev.chat.core.rust.model.ReadReceiptUserUi
 import dev.chat.core.rust.model.TimelineRowUi
+import kotlinx.collections.immutable.ImmutableList
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private val QuickReactionEmojis = listOf("❤️", "👍", "😂", "😮", "😢", "🔥")
 
@@ -103,6 +116,7 @@ fun MessageActionSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 4.dp)
                 .padding(bottom = 16.dp),
@@ -163,6 +177,10 @@ fun MessageActionSheet(
                         }
                     }
                 }
+            }
+
+            if (row.readBy.isNotEmpty()) {
+                SeenByReadersCard(readers = row.readBy)
             }
 
             // Grouped Actions Card with warm-sand medallions
@@ -343,5 +361,92 @@ private fun ActionSheetRow(
             fontWeight = FontWeight.Medium,
             color = tint,
         )
+    }
+}
+
+@Composable
+private fun SeenByReadersCard(readers: ImmutableList<ReadReceiptUserUi>) {
+    val palette = LocalChatPalette.current
+    val maxVisible = 6
+    val visibleReaders = remember(readers) { readers.take(maxVisible) }
+    val remainingCount = (readers.size - visibleReaders.size).coerceAtLeast(0)
+    val headerLabel = if (readers.size == 1) "Seen by" else "Seen by ${readers.size}"
+
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = palette.cardSurface,
+        border = BorderStroke(1.dp, palette.cardBorder),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = PhosphorIcons.Bold.Checks,
+                    contentDescription = null,
+                    tint = palette.accentContent,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = headerLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.accentContent,
+                )
+            }
+            visibleReaders.forEach { reader ->
+                val timeText = remember(reader.timestampMs) {
+                    if (reader.timestampMs > 0L) {
+                        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(reader.timestampMs))
+                    } else {
+                        null
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TactileAvatar(
+                        seedKey = reader.userId,
+                        displayName = reader.displayName,
+                        avatarModel = matrixAvatarRequest(reader.avatarMxc, sizePx = 96),
+                        size = 30.dp,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = reader.displayName,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (timeText != null) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = timeText,
+                            style = MaterialTheme.typography.labelSmall.tabular(),
+                            color = palette.secondaryText,
+                        )
+                    }
+                }
+            }
+            if (remainingCount > 0) {
+                Text(
+                    text = "+$remainingCount more",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.secondaryText,
+                    modifier = Modifier.padding(start = 40.dp),
+                )
+            }
+        }
     }
 }

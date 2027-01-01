@@ -958,6 +958,7 @@ internal fun DeliveryStatusRow(
     isOwn: Boolean,
     sendState: SendStateUi,
     metaColor: Color,
+    groupReadCount: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalChatPalette.current
@@ -984,6 +985,14 @@ internal fun DeliveryStatusRow(
                 tint = tint,
                 modifier = Modifier.size(14.dp),
             )
+            if (sendState == SendStateUi.Read && groupReadCount > 0) {
+                Text(
+                    text = groupReadCount.toString(),
+                    style = MaterialTheme.typography.labelSmall.tabular(),
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFFFA8864),
+                )
+            }
         }
     }
 }

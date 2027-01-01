@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
@@ -13,6 +14,7 @@ import coil3.gif.AnimatedImageDecoder
 import coil3.memory.MemoryCache
 import coil3.request.crossfade
 import dev.chat.app.calls.OngoingCallService
+import dev.chat.app.navigation.DirectShareManager
 import dev.chat.app.notifications.MishmishNotificationManager
 import dev.chat.app.notifications.NotificationChannels
 import dev.chat.app.notifications.UnifiedPushController
@@ -25,12 +27,17 @@ import dev.chat.core.rust.model.PushNotificationKindUi
 import dev.chat.core.rust.model.PushNotificationUi
 import dev.chat.core.rust.repo.AuthState
 import dev.chat.core.rust.repo.ChatRepository
+import dev.chat.core.rust.security.SecureSessionStore
 import dev.chat.feature.calls.TelecomCallManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
@@ -54,8 +61,44 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
 
     private val startedActivities = AtomicInteger(0)
 
+    private val _isAppLocked = MutableStateFlow(false)
+    val isAppLocked: StateFlow<Boolean> = _isAppLocked.asStateFlow()
+
+    @Volatile
+    private var appBackgroundedAtElapsedMs: Long = 0L
+
     val isAppInForeground: Boolean
         get() = startedActivities.get() > 0
+
+    fun unlockApp() {
+        appBackgroundedAtElapsedMs = 0L
+        _isAppLocked.value = false
+    }
+
+    fun recordAppBackgrounded() {
+        if (repository.appLockEnabled.value &&
+            repository.authState.value !is AuthState.NeedsLogin &&
+            telecomCallManager.activeCall.value == null &&
+            telecomCallManager.incomingCall.value == null
+        ) {
+            appBackgroundedAtElapsedMs = SystemClock.elapsedRealtime()
+        }
+    }
+
+    fun evaluateBackgroundAppLock() {
+        val bgAt = appBackgroundedAtElapsedMs
+        if (bgAt <= 0L) return
+        appBackgroundedAtElapsedMs = 0L
+        val awayMs = SystemClock.elapsedRealtime() - bgAt
+        if (awayMs >= APP_LOCK_BACKGROUND_GRACE_MS &&
+            repository.appLockEnabled.value &&
+            repository.authState.value !is AuthState.NeedsLogin &&
+            telecomCallManager.activeCall.value == null &&
+            telecomCallManager.incomingCall.value == null
+        ) {
+            _isAppLocked.value = true
+        }
+    }
 
     fun ensureOngoingCallServiceIfActive() {
         if (telecomCallManager.activeCall.value != null && !ongoingCallServiceStarted) {
@@ -85,6 +128,8 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
             },
         )
         NotificationChannels.ensureCreated(this)
+        // Always start locked in a fresh process when App Lock is enabled (even if savedInstanceState != null)
+        _isAppLocked.value = SecureSessionStore.isAppLockEnabledFast(this)
         repository = ChatRepository(this)
         telecomCallManager = TelecomCallManager(this).apply {
             onSystemCallEnded = { roomId, callId ->
@@ -215,6 +260,7 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                             telecomCallManager.endCall(recordHistory = false)
                             telecomCallManager.clearCallKeyBuffers()
                             MishmishNotificationManager.cancelAll(this@ChatApplication)
+                            DirectShareManager.clearAllShortcuts(this@ChatApplication)
                             UnifiedPushController.unregisterOnSignOut(this@ChatApplication)
                         }
                     }
@@ -222,9 +268,47 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                 }
             }
         }
-        // Post native Android MessagingStyle notifications for live incoming messages while running
-        // (deduplicated by eventId with UnifiedPush so messages never double-notify).
+        // Clear process-scoped lock state whenever App Lock is disabled or user signs out
         appScope.launch {
+            combine(repository.appLockEnabled, repository.authState) { lockEnabled, auth ->
+                lockEnabled && auth !is AuthState.NeedsLogin
+            }.collect { shouldAllowLock ->
+                if (!shouldAllowLock) {
+                    appBackgroundedAtElapsedMs = 0L
+                    _isAppLocked.value = false
+                }
+            }
+        }
+        // Publish top recent joined rooms as Android Direct Share shortcuts off the main thread
+        // and clear/reset signature whenever auth leaves Live (covers sign-out, re-login, and restore failure).
+        pushScope.launch {
+            var lastSignature: String? = null
+            combine(repository.authState, repository.rooms) { auth, roomList ->
+                auth to roomList
+            }.collect { (auth, roomList) ->
+                if (auth !is AuthState.Live) {
+                    if (auth is AuthState.NeedsLogin) {
+                        lastSignature = null
+                        DirectShareManager.clearAllShortcuts(this@ChatApplication)
+                    }
+                    return@collect
+                }
+                val top = roomList.asSequence().filter { !it.isInvited }.take(6).toList()
+                val sig = "${auth.userId}|" + top.joinToString("|") {
+                    "${it.roomId}:${it.displayName}:${it.avatarMxc.orEmpty()}"
+                }
+                if (sig == lastSignature) return@collect
+                lastSignature = sig
+                DirectShareManager.syncDirectShareShortcuts(
+                    context = this@ChatApplication,
+                    rooms = top,
+                    resolveAvatarFile = { req -> repository.resolveMediaFile(req) },
+                )
+            }
+        }
+        // Post native Android MessagingStyle notifications off the main thread so Keystore token
+        // sealing never performs binder IPC or synchronous SharedPreferences commits on UI thread.
+        pushScope.launch {
             repository.liveNotifications.collect { notif ->
                 if (!repository.pushStatus.value.enabled) return@collect
                 MishmishNotificationManager.showNotification(
@@ -310,5 +394,9 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                 }
             }
             .build()
+    }
+
+    private companion object {
+        const val APP_LOCK_BACKGROUND_GRACE_MS = 5_000L
     }
 }
