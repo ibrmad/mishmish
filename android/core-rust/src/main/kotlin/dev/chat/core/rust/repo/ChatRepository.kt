@@ -16,9 +16,11 @@ import dev.chat.core.rust.mapper.toUi
 import dev.chat.core.rust.media.MatrixMediaRequest
 import dev.chat.core.rust.media.MediaTransferManager
 import dev.chat.core.rust.media.VideoThumbnailStore
+import dev.chat.core.rust.model.AccountDeviceUi
 import dev.chat.core.rust.model.ActiveVerificationUi
 import dev.chat.core.rust.model.CallHistoryDirection
 import dev.chat.core.rust.model.CallHistoryEntryUi
+import dev.chat.core.rust.model.DeleteDeviceOutcomeUi
 import dev.chat.core.rust.model.DirectoryUserUi
 import dev.chat.core.rust.model.FolderId
 import dev.chat.core.rust.model.FolderTabUi
@@ -34,6 +36,7 @@ import dev.chat.core.rust.model.OwnProfileUi
 import dev.chat.core.rust.model.PushNotificationKindUi
 import dev.chat.core.rust.model.PushNotificationUi
 import dev.chat.core.rust.model.PushStatusUi
+import dev.chat.core.rust.model.QrMatrixUi
 import dev.chat.core.rust.model.ReactionUi
 import dev.chat.core.rust.model.RemoteGifUi
 import dev.chat.core.rust.model.ReplyPreviewUi
@@ -53,6 +56,7 @@ import dev.chat.core.rust.model.ThemeMode
 import dev.chat.core.rust.model.TimelineRowUi
 import dev.chat.core.rust.model.VerificationEmojiUi
 import dev.chat.core.rust.model.VerificationStageUi
+import dev.chat.core.rust.security.SealedRoomOpenPayload
 import dev.chat.core.rust.security.SecureSessionStore
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
@@ -273,6 +277,16 @@ class ChatRepository(context: Context? = null) {
     private val _themeMode = MutableStateFlow(ThemeMode.System)
     val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
 
+    private val _appLockEnabled = MutableStateFlow(
+        appContext?.let { SecureSessionStore.isAppLockEnabledFast(it) } ?: false,
+    )
+    val appLockEnabled: StateFlow<Boolean> = _appLockEnabled.asStateFlow()
+
+    private val _screenSecurityEnabled = MutableStateFlow(
+        appContext?.let { SecureSessionStore.isScreenSecurityEnabledFast(it) } ?: false,
+    )
+    val screenSecurityEnabled: StateFlow<Boolean> = _screenSecurityEnabled.asStateFlow()
+
     private val _pushStatus = MutableStateFlow(PushStatusUi())
     val pushStatus: StateFlow<PushStatusUi> = _pushStatus.asStateFlow()
 
@@ -355,6 +369,8 @@ class ChatRepository(context: Context? = null) {
             store.loadThemeMode()?.let { saved ->
                 ThemeMode.entries.find { it.name == saved }?.let { _themeMode.value = it }
             }
+            _appLockEnabled.value = store.loadAppLockEnabled()
+            _screenSecurityEnabled.value = store.loadScreenSecurityEnabled()
             _mutedRoomIds.value = store.loadMutedRoomIds()
             val pushEnabled = store.loadPushEnabled()
             _pushStatus.update { it.copy(enabled = pushEnabled) }
@@ -615,6 +631,24 @@ class ChatRepository(context: Context? = null) {
         scope.launch { secureStore?.saveThemeMode(mode.name) }
     }
 
+    fun setAppLockEnabled(enabled: Boolean) {
+        _appLockEnabled.value = enabled
+        scope.launch { secureStore?.saveAppLockEnabled(enabled) }
+    }
+
+    fun setScreenSecurityEnabled(enabled: Boolean) {
+        _screenSecurityEnabled.value = enabled
+        scope.launch { secureStore?.saveScreenSecurityEnabled(enabled) }
+    }
+
+    fun sealNotificationRoomToken(roomId: String, accountUserId: String?): String? =
+        secureStore?.sealNotificationRoomToken(roomId, accountUserId)
+
+    suspend fun openNotificationRoomToken(token: String): SealedRoomOpenPayload? =
+        withContext(Dispatchers.IO) {
+            secureStore?.openNotificationRoomToken(token)
+        }
+
     fun setVisibleRoomId(roomId: String?) {
         activeVisibleRoomId = roomId
     }
@@ -798,25 +832,39 @@ class ChatRepository(context: Context? = null) {
         }
     }
 
-    private fun FfiVerificationUpdate.toUi(): ActiveVerificationUi = ActiveVerificationUi(
-        flowId = flowId,
-        otherUserId = otherUserId,
-        otherDisplayName = otherDisplayName,
-        isSelfVerification = isSelfVerification,
-        isIncoming = isIncoming,
-        stage = when (stage) {
-            FfiVerificationStage.REQUESTED -> VerificationStageUi.Requested
-            FfiVerificationStage.WAITING_FOR_OTHER -> VerificationStageUi.WaitingForOther
-            FfiVerificationStage.READY -> VerificationStageUi.Ready
-            FfiVerificationStage.SHOWING_EMOJIS -> VerificationStageUi.ShowingEmojis
-            FfiVerificationStage.CONFIRMED -> VerificationStageUi.Confirmed
-            FfiVerificationStage.DONE -> VerificationStageUi.Done
-            FfiVerificationStage.CANCELLED -> VerificationStageUi.Cancelled
-        },
-        emojis = emojis.map { VerificationEmojiUi(it.symbol, it.description) }.toImmutableList(),
-        decimals = decimals.map { it.toInt() }.toImmutableList(),
-        cancelReason = cancelReason,
-    )
+    private fun FfiVerificationUpdate.toUi(): ActiveVerificationUi {
+        val width = qrMatrixWidth.toInt()
+        val qrMatrix = if (width > 0 && qrMatrixModules.size == width * width) {
+            QrMatrixUi(
+                width = width,
+                darkModules = qrMatrixModules.map { it != 0.toByte() }.toImmutableList(),
+            )
+        } else {
+            null
+        }
+        return ActiveVerificationUi(
+            flowId = flowId,
+            otherUserId = otherUserId,
+            otherDisplayName = otherDisplayName,
+            isSelfVerification = isSelfVerification,
+            isIncoming = isIncoming,
+            stage = when (stage) {
+                FfiVerificationStage.REQUESTED -> VerificationStageUi.Requested
+                FfiVerificationStage.WAITING_FOR_OTHER -> VerificationStageUi.WaitingForOther
+                FfiVerificationStage.READY -> VerificationStageUi.Ready
+                FfiVerificationStage.QR_SCANNED_CONFIRM -> VerificationStageUi.QrScannedConfirm
+                FfiVerificationStage.SHOWING_EMOJIS -> VerificationStageUi.ShowingEmojis
+                FfiVerificationStage.CONFIRMED -> VerificationStageUi.Confirmed
+                FfiVerificationStage.DONE -> VerificationStageUi.Done
+                FfiVerificationStage.CANCELLED -> VerificationStageUi.Cancelled
+            },
+            emojis = emojis.map { VerificationEmojiUi(it.symbol, it.description) }.toImmutableList(),
+            decimals = decimals.map { it.toInt() }.toImmutableList(),
+            qrMatrix = qrMatrix,
+            canScanQr = canScanQr,
+            cancelReason = cancelReason,
+        )
+    }
 
     private fun FfiPushNotification.toUi(): PushNotificationUi = PushNotificationUi(
         roomId = roomId,
@@ -962,6 +1010,116 @@ class ChatRepository(context: Context? = null) {
     fun acceptVerification(flowId: String) {
         launchWithSession(noticeOnError = "Couldn't accept verification", logOp = "acceptVerification") { session ->
             session.acceptVerification(flowId)
+        }
+    }
+
+    fun startVerificationSas(flowId: String) {
+        launchWithSession(noticeOnError = "Couldn't start emoji comparison", logOp = "startVerificationSas") { session ->
+            session.startVerificationSas(flowId)
+        }
+    }
+
+    suspend fun scanVerificationQr(flowId: String, qrBytes: ByteArray): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val session = liveSession
+                ?: return@withContext Result.failure(IllegalStateException("Not signed in"))
+            try {
+                session.scanVerificationQr(flowId, qrBytes)
+                Result.success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "scanVerificationQr failed: ${e.message}")
+                Result.failure(IllegalStateException(sanitizeFfiErrorMessage(e, "That code doesn't match this verification")))
+            }
+        }
+
+    fun confirmQrVerification(flowId: String) {
+        launchWithSession(noticeOnError = "Couldn't confirm verification", logOp = "confirmQrVerification") { session ->
+            session.confirmQrVerification(flowId)
+        }
+    }
+
+    suspend fun listAccountDevices(): Result<ImmutableList<AccountDeviceUi>> =
+        withContext(Dispatchers.IO) {
+            val session = liveSession
+                ?: return@withContext Result.failure(IllegalStateException("Not signed in"))
+            try {
+                val devices = session.listDevices().map { it.toUi() }.toImmutableList()
+                Result.success(devices)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "listAccountDevices failed: ${e.message}")
+                Result.failure(IllegalStateException(sanitizeFfiErrorMessage(e, "Couldn't load devices")))
+            }
+        }
+
+    suspend fun renameAccountDevice(deviceId: String, displayName: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val session = liveSession
+                ?: return@withContext Result.failure(IllegalStateException("Not signed in"))
+            val clean = displayName.trim()
+            if (clean.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("Enter a device name"))
+            }
+            try {
+                session.renameDevice(deviceId, clean)
+                _notices.tryEmit("Device renamed")
+                Result.success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "renameAccountDevice failed: ${e.message}")
+                Result.failure(IllegalStateException(sanitizeFfiErrorMessage(e, "Couldn't rename device")))
+            }
+        }
+
+    suspend fun deleteAccountDevice(
+        deviceId: String,
+        password: String? = null,
+    ): Result<DeleteDeviceOutcomeUi> = withContext(Dispatchers.IO) {
+        val session = liveSession
+            ?: return@withContext Result.failure(IllegalStateException("Not signed in"))
+        try {
+            val outcome = session.deleteDevice(deviceId, password).toUi()
+            if (outcome == DeleteDeviceOutcomeUi.Deleted) {
+                _notices.tryEmit("Device signed out")
+            }
+            Result.success(outcome)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "deleteAccountDevice failed: ${e.message}")
+            Result.failure(IllegalStateException(sanitizeFfiErrorMessage(e, "Couldn't sign out device")))
+        }
+    }
+
+    private fun sanitizeFfiErrorMessage(error: Throwable, fallback: String): String {
+        val raw = error.message
+            .orEmpty()
+            .removePrefix("reason=")
+            .removePrefix("authentication failed: ")
+            .removePrefix("protocol error: ")
+            .removePrefix("network error: ")
+            .trim()
+        return when {
+            raw.isEmpty() -> fallback
+            raw.contains("Incorrect password", ignoreCase = true) -> "Incorrect password"
+            raw.contains("browser re-authentication", ignoreCase = true) ->
+                "Your server requires signing in through your browser to remove this device"
+            raw.contains("extra sign-in step", ignoreCase = true) ->
+                "Your server requires an extra sign-in step to remove this device"
+            raw.contains("Use Sign out in Settings", ignoreCase = true) ->
+                "Use Sign out in Settings to sign out this phone"
+            raw.contains("Device name cannot be empty", ignoreCase = true) ->
+                "Enter a device name"
+            raw.contains("http", ignoreCase = true) ||
+                raw.contains("dns", ignoreCase = true) ||
+                raw.contains("timed out", ignoreCase = true) ||
+                raw.contains("connection", ignoreCase = true) ->
+                "Couldn't reach your server. Check your connection and try again."
+            else -> fallback
         }
     }
 
@@ -1200,6 +1358,7 @@ class ChatRepository(context: Context? = null) {
         _linkPreviewsEnabled.value = false
         clearLinkPreviewCache()
         _mutedRoomIds.value = emptySet()
+        _appLockEnabled.value = false
         _stickerPacks.value = seedStickerPacks()
         _recentStickers.value = persistentListOf()
         _favoriteStickers.value = persistentListOf()

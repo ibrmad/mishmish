@@ -25,6 +25,7 @@ class SecureSessionStore(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val rng = SecureRandom()
+    private val cryptoLock = Any()
 
     val dataDir: File
         get() = File(appContext.filesDir, "matrix_core").apply { mkdirs() }
@@ -69,6 +70,64 @@ class SecureSessionStore(context: Context) {
     }
 
     fun loadThemeMode(): String? = prefs.getString(KEY_THEME_MODE, null)
+
+    fun saveAppLockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_APP_LOCK_ENABLED, enabled).commit()
+    }
+
+    fun loadAppLockEnabled(): Boolean = prefs.getBoolean(KEY_APP_LOCK_ENABLED, false)
+
+    fun saveScreenSecurityEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SCREEN_SECURITY_ENABLED, enabled).commit()
+    }
+
+    fun loadScreenSecurityEnabled(): Boolean = prefs.getBoolean(KEY_SCREEN_SECURITY_ENABLED, false)
+
+    fun sealNotificationRoomToken(
+        roomId: String,
+        accountUserId: String?,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String? {
+        val cleanRoom = roomId.trim()
+        if (cleanRoom.isEmpty()) return null
+        return try {
+            NotificationRoomTokenCodec.seal(
+                key = getOrCreateMasterKey(),
+                roomId = cleanRoom,
+                accountUserId = accountUserId,
+                epoch = getOrCreateNotificationTokenEpoch(),
+                nowMs = nowMs,
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun openNotificationRoomToken(
+        token: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): SealedRoomOpenPayload? {
+        val epoch = readDecrypted(KEY_NOTIF_TOKEN_EPOCH) ?: return null
+        return try {
+            NotificationRoomTokenCodec.open(
+                key = getOrCreateMasterKey(),
+                token = token,
+                expectedEpoch = epoch,
+                nowMs = nowMs,
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun getOrCreateNotificationTokenEpoch(): String = synchronized(cryptoLock) {
+        val existing = readDecrypted(KEY_NOTIF_TOKEN_EPOCH)
+        if (!existing.isNullOrBlank()) return existing
+        val bytes = ByteArray(16).also { rng.nextBytes(it) }
+        val epoch = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        writeEncrypted(KEY_NOTIF_TOKEN_EPOCH, epoch)
+        epoch
+    }
 
     fun savePushEndpoint(endpointUrl: String, gatewayUrl: String) {
         writeEncrypted(KEY_PUSH_ENDPOINT, endpointUrl)
@@ -150,6 +209,8 @@ class SecureSessionStore(context: Context) {
             .remove(KEY_GIF_SEARCH_PREFS)
             .remove(KEY_DRAFTS)
             .remove(KEY_LINK_PREVIEWS_ENABLED)
+            .remove(KEY_NOTIF_TOKEN_EPOCH)
+            .remove(KEY_APP_LOCK_ENABLED)
             .commit()
     }
 
@@ -167,6 +228,8 @@ class SecureSessionStore(context: Context) {
             .remove(KEY_GIF_SEARCH_PREFS)
             .remove(KEY_DRAFTS)
             .remove(KEY_LINK_PREVIEWS_ENABLED)
+            .remove(KEY_NOTIF_TOKEN_EPOCH)
+            .remove(KEY_APP_LOCK_ENABLED)
             .commit()
         File(appContext.filesDir, "matrix_core").deleteRecursively()
         SENSITIVE_CACHE_DIRS.forEach { dirName ->
@@ -220,7 +283,7 @@ class SecureSessionStore(context: Context) {
         }
     }
 
-    private fun getOrCreateMasterKey(): SecretKey {
+    private fun getOrCreateMasterKey(): SecretKey = synchronized(cryptoLock) {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
         if (existing != null) return existing
@@ -235,29 +298,45 @@ class SecureSessionStore(context: Context) {
             .setKeySize(256)
             .build()
         generator.init(spec)
-        return generator.generateKey()
+        generator.generateKey()
     }
 
-    private companion object {
-        const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        const val KEYSTORE_ALIAS = "dev_chat_master_aes256_gcm"
-        const val TRANSFORMATION = "AES/GCM/NoPadding"
-        const val FORMAT_V2_AAD_FLAG = 0x80
-        const val PREFS_NAME = "chat_secure_session"
-        const val KEY_DB_PASSPHRASE = "db_passphrase_v1"
-        const val KEY_SESSION_JSON = "matrix_session_v1"
-        const val KEY_RECOVERY_KEY = "matrix_e2ee_recovery_key_v1"
-        const val KEY_MUTED_ROOMS = "muted_room_ids_v1"
-        const val KEY_THEME_MODE = "ui_theme_mode_v1"
-        const val KEY_PUSH_ENDPOINT = "push_endpoint_v1"
-        const val KEY_PUSH_GATEWAY = "push_gateway_v1"
-        const val KEY_PUSH_ENABLED = "push_enabled_v1"
-        const val KEY_CALL_HISTORY = "call_history_v1"
-        const val KEY_EXPRESSION_LIBRARY = "expression_library_v1"
-        const val KEY_GIF_SEARCH_PREFS = "gif_search_prefs_v1"
-        const val KEY_DRAFTS = "room_drafts_v1"
-        const val KEY_LINK_PREVIEWS_ENABLED = "link_previews_enabled_v1"
-        val SENSITIVE_CACHE_DIRS = listOf(
+    companion object {
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val KEYSTORE_ALIAS = "dev_chat_master_aes256_gcm"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val FORMAT_V2_AAD_FLAG = 0x80
+        private const val PREFS_NAME = "chat_secure_session"
+        private const val KEY_DB_PASSPHRASE = "db_passphrase_v1"
+        private const val KEY_SESSION_JSON = "matrix_session_v1"
+        private const val KEY_RECOVERY_KEY = "matrix_e2ee_recovery_key_v1"
+        private const val KEY_MUTED_ROOMS = "muted_room_ids_v1"
+        private const val KEY_THEME_MODE = "ui_theme_mode_v1"
+        private const val KEY_PUSH_ENDPOINT = "push_endpoint_v1"
+        private const val KEY_PUSH_GATEWAY = "push_gateway_v1"
+        private const val KEY_PUSH_ENABLED = "push_enabled_v1"
+        private const val KEY_CALL_HISTORY = "call_history_v1"
+        private const val KEY_EXPRESSION_LIBRARY = "expression_library_v1"
+        private const val KEY_GIF_SEARCH_PREFS = "gif_search_prefs_v1"
+        private const val KEY_DRAFTS = "room_drafts_v1"
+        private const val KEY_LINK_PREVIEWS_ENABLED = "link_previews_enabled_v1"
+        private const val KEY_APP_LOCK_ENABLED = "security_app_lock_v1"
+        private const val KEY_SCREEN_SECURITY_ENABLED = "security_block_screenshots_v1"
+        private const val KEY_NOTIF_TOKEN_EPOCH = "notif_room_token_epoch_v1"
+
+        /** Fast non-Keystore read for cold-start `MainActivity.onCreate` before first frame. */
+        fun isAppLockEnabledFast(context: Context): Boolean =
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_APP_LOCK_ENABLED, false)
+
+        /** Fast non-Keystore read for cold-start `MainActivity.onCreate` (`FLAG_SECURE`) before first frame. */
+        fun isScreenSecurityEnabledFast(context: Context): Boolean =
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_SCREEN_SECURITY_ENABLED, false)
+
+        private val SENSITIVE_CACHE_DIRS = listOf(
             "video_thumbs",
             "coil_image_cache",
             "custom_stickers",

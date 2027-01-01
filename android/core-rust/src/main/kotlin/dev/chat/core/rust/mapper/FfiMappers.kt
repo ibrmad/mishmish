@@ -1,9 +1,12 @@
 package dev.chat.core.rust.mapper
 
+import dev.chat.core.rust.model.AccountDeviceUi
 import dev.chat.core.rust.model.AlbumSlotUi
+import dev.chat.core.rust.model.DeleteDeviceOutcomeUi
 import dev.chat.core.rust.model.MediaAlbumItemUi
 import dev.chat.core.rust.model.MessageContentUi
 import dev.chat.core.rust.model.ReactionUi
+import dev.chat.core.rust.model.ReadReceiptUserUi
 import dev.chat.core.rust.model.RemoteGifUi
 import dev.chat.core.rust.model.ReplyPreviewUi
 import dev.chat.core.rust.model.RoomSummaryUi
@@ -16,6 +19,8 @@ import dev.chat.core.rust.model.StyledSpanUi
 import dev.chat.core.rust.model.TimelineRowUi
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import uniffi.chat_ffi.FfiAccountDevice
+import uniffi.chat_ffi.FfiDeleteDeviceOutcome
 import uniffi.chat_ffi.FfiGifSearchItem
 import uniffi.chat_ffi.FfiMessageContent
 import uniffi.chat_ffi.FfiRoomSummary
@@ -181,8 +186,30 @@ internal fun FfiTimelineRow.toUi(): TimelineRowUi {
         showSenderHeader = showSenderHeader,
         replyTo = replyTo?.let { ReplyPreviewUi(it.eventId, it.senderName, it.bodyPreview) },
         reactions = reactions.map { ReactionUi(it.key, it.count.toInt(), it.includesMe) }.toImmutableList(),
+        readBy = readBy.map {
+            ReadReceiptUserUi(
+                userId = it.userId,
+                displayName = it.displayName,
+                avatarMxc = it.avatarMxc,
+                timestampMs = it.timestampMs ?: 0L,
+            )
+        }.toImmutableList(),
         content = uiContent,
     )
+}
+
+internal fun FfiAccountDevice.toUi(): AccountDeviceUi = AccountDeviceUi(
+    deviceId = deviceId,
+    displayName = displayName.trim().takeIf { it.isNotEmpty() },
+    lastSeenIp = lastSeenIp?.trim()?.takeIf { it.isNotEmpty() },
+    lastSeenTsMs = lastSeenTsMs,
+    isCurrent = isCurrent,
+    isVerified = isVerified,
+)
+
+internal fun FfiDeleteDeviceOutcome.toUi(): DeleteDeviceOutcomeUi = when (this) {
+    FfiDeleteDeviceOutcome.DELETED -> DeleteDeviceOutcomeUi.Deleted
+    FfiDeleteDeviceOutcome.NEEDS_PASSWORD_AUTH -> DeleteDeviceOutcomeUi.NeedsPasswordAuth
 }
 
 internal fun FfiStickerPack.toUi(): StickerPackUi = StickerPackUi(

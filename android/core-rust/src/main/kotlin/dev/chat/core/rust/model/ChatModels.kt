@@ -157,6 +157,14 @@ sealed interface MessageContentUi {
 }
 
 @Immutable
+data class ReadReceiptUserUi(
+    val userId: String,
+    val displayName: String,
+    val avatarMxc: String? = null,
+    val timestampMs: Long = 0L,
+)
+
+@Immutable
 data class TimelineRowUi(
     val stableId: String,
     val eventId: String? = null,
@@ -168,6 +176,7 @@ data class TimelineRowUi(
     val showSenderHeader: Boolean,
     val replyTo: ReplyPreviewUi? = null,
     val reactions: ImmutableList<ReactionUi> = persistentListOf(),
+    val readBy: ImmutableList<ReadReceiptUserUi> = persistentListOf(),
     val content: MessageContentUi,
 ) {
     val contentType: String
@@ -403,11 +412,18 @@ data class VerificationEmojiUi(
     val description: String,
 )
 
+@Immutable
+data class QrMatrixUi(
+    val width: Int,
+    val darkModules: ImmutableList<Boolean>,
+)
+
 enum class VerificationStageUi {
     Requested,
     WaitingForOther,
     Ready,
     ShowingEmojis,
+    QrScannedConfirm,
     Confirmed,
     Done,
     Cancelled,
@@ -423,5 +439,22 @@ data class ActiveVerificationUi(
     val stage: VerificationStageUi,
     val emojis: ImmutableList<VerificationEmojiUi> = persistentListOf(),
     val decimals: ImmutableList<Int> = persistentListOf(),
+    val qrMatrix: QrMatrixUi? = null,
+    val canScanQr: Boolean = false,
     val cancelReason: String? = null,
 )
+
+@Immutable
+data class AccountDeviceUi(
+    val deviceId: String,
+    val displayName: String? = null,
+    val lastSeenIp: String? = null,
+    val lastSeenTsMs: Long? = null,
+    val isCurrent: Boolean = false,
+    val isVerified: Boolean = false,
+)
+
+enum class DeleteDeviceOutcomeUi {
+    Deleted,
+    NeedsPasswordAuth,
+}
