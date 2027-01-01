@@ -1,7 +1,7 @@
 #[cfg(feature = "matrix-live")]
 use chat_core::matrix::{
     CallSignalEvent, CallSignalKind, LiveKitJoinInfo, PushNotificationEvent, PushNotificationKind,
-    SyncConnectionState,
+    SyncConnectionState, VerificationEmoji, VerificationStage, VerificationUpdate,
 };
 use chat_core::models::{
     AlbumLayoutSlot, DirectoryUser, FolderId, FolderSummary, HomeserverInfo, MediaAlbumItem,
@@ -588,6 +588,7 @@ pub struct FfiRoomMemberInfo {
     pub is_invited: bool,
     pub power_level: i64,
     pub is_self: bool,
+    pub is_verified: bool,
 }
 
 impl From<RoomMemberInfo> for FfiRoomMemberInfo {
@@ -599,6 +600,7 @@ impl From<RoomMemberInfo> for FfiRoomMemberInfo {
             is_invited: v.is_invited,
             power_level: v.power_level,
             is_self: v.is_self,
+            is_verified: v.is_verified,
         }
     }
 }
@@ -710,6 +712,78 @@ impl From<PushNotificationEvent> for FfiPushNotification {
             call_id: v.call_id,
             sframe_key: v.sframe_key,
             timestamp_ms: v.timestamp_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiVerificationEmoji {
+    pub symbol: String,
+    pub description: String,
+}
+
+#[cfg(feature = "matrix-live")]
+impl From<VerificationEmoji> for FfiVerificationEmoji {
+    fn from(v: VerificationEmoji) -> Self {
+        Self {
+            symbol: v.symbol,
+            description: v.description,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Enum)]
+pub enum FfiVerificationStage {
+    Requested,
+    WaitingForOther,
+    Ready,
+    ShowingEmojis,
+    Confirmed,
+    Done,
+    Cancelled,
+}
+
+#[cfg(feature = "matrix-live")]
+impl From<VerificationStage> for FfiVerificationStage {
+    fn from(v: VerificationStage) -> Self {
+        match v {
+            VerificationStage::Requested => Self::Requested,
+            VerificationStage::WaitingForOther => Self::WaitingForOther,
+            VerificationStage::Ready => Self::Ready,
+            VerificationStage::ShowingEmojis => Self::ShowingEmojis,
+            VerificationStage::Confirmed => Self::Confirmed,
+            VerificationStage::Done => Self::Done,
+            VerificationStage::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiVerificationUpdate {
+    pub flow_id: String,
+    pub other_user_id: String,
+    pub other_display_name: String,
+    pub is_self_verification: bool,
+    pub is_incoming: bool,
+    pub stage: FfiVerificationStage,
+    pub emojis: Vec<FfiVerificationEmoji>,
+    pub decimals: Vec<u16>,
+    pub cancel_reason: Option<String>,
+}
+
+#[cfg(feature = "matrix-live")]
+impl From<VerificationUpdate> for FfiVerificationUpdate {
+    fn from(v: VerificationUpdate) -> Self {
+        Self {
+            flow_id: v.flow_id,
+            other_user_id: v.other_user_id,
+            other_display_name: v.other_display_name,
+            is_self_verification: v.is_self_verification,
+            is_incoming: v.is_incoming,
+            stage: v.stage.into(),
+            emojis: v.emojis.into_iter().map(Into::into).collect(),
+            decimals: v.decimals,
+            cancel_reason: v.cancel_reason,
         }
     }
 }

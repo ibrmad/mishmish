@@ -193,6 +193,7 @@ data class RoomMemberUi(
     val isInvited: Boolean = false,
     val powerLevel: Long = 0L,
     val isSelf: Boolean = false,
+    val isVerified: Boolean = false,
 )
 
 @Immutable
@@ -278,4 +279,33 @@ data class PushStatusUi(
     val registered: Boolean = false,
     val distributorName: String? = null,
     val statusDetail: String = "Checking distributor",
+)
+
+@Immutable
+data class VerificationEmojiUi(
+    val symbol: String,
+    val description: String,
+)
+
+enum class VerificationStageUi {
+    Requested,
+    WaitingForOther,
+    Ready,
+    ShowingEmojis,
+    Confirmed,
+    Done,
+    Cancelled,
+}
+
+@Immutable
+data class ActiveVerificationUi(
+    val flowId: String,
+    val otherUserId: String,
+    val otherDisplayName: String,
+    val isSelfVerification: Boolean,
+    val isIncoming: Boolean,
+    val stage: VerificationStageUi,
+    val emojis: ImmutableList<VerificationEmojiUi> = persistentListOf(),
+    val decimals: ImmutableList<Int> = persistentListOf(),
+    val cancelReason: String? = null,
 )

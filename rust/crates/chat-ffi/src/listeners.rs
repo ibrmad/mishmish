@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use crate::types::{
     FfiCallSignalEvent, FfiPushNotification, FfiRoomSummary, FfiSyncState, FfiTimelineRow,
+    FfiVerificationUpdate,
 };
 
 /// Cancellable handle returned by real-time `UniFFI` stream subscriptions (`subscribe_room_list`, `subscribe_timeline`).
@@ -70,4 +71,10 @@ pub trait FfiTypingListener: Send + Sync {
 #[uniffi::export(with_foreign)]
 pub trait FfiNotificationListener: Send + Sync {
     fn on_notification(&self, notification: FfiPushNotification);
+}
+
+#[uniffi::export(with_foreign)]
+pub trait FfiVerificationListener: Send + Sync {
+    fn on_verification_update(&self, update: FfiVerificationUpdate);
+    fn on_device_verification_state_changed(&self, state: String);
 }

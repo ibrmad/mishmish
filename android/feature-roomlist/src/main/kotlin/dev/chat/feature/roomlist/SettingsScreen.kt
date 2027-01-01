@@ -48,6 +48,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.adamglin.PhosphorIcons
 import com.adamglin.phosphoricons.Fill
 import com.adamglin.phosphoricons.Regular
+import com.adamglin.phosphoricons.fill.Check
 import com.adamglin.phosphoricons.fill.Lock
 import com.adamglin.phosphoricons.regular.ArrowsClockwise
 import com.adamglin.phosphoricons.regular.Bell
@@ -90,6 +91,7 @@ internal fun SettingsDestinationContent(
     val scope = rememberCoroutineScope()
     val themeMode by repository.themeMode.collectAsStateWithLifecycle()
     val pushStatus by repository.pushStatus.collectAsStateWithLifecycle()
+    val deviceVerificationState by repository.deviceVerificationState.collectAsStateWithLifecycle()
 
     var cacheBytes by remember { mutableLongStateOf(0L) }
     var recoveryState by remember(authState) { mutableStateOf(repository.getE2eeRecoveryState()) }
@@ -100,6 +102,7 @@ internal fun SettingsDestinationContent(
     LaunchedEffect(Unit) {
         cacheBytes = repository.computeMediaCacheBytes()
         recoveryState = repository.getE2eeRecoveryState()
+        repository.refreshDeviceVerificationState()
     }
 
     val identityLabel = when (authState) {
@@ -368,11 +371,42 @@ internal fun SettingsDestinationContent(
             }
         }
 
-        // Privacy & Security Card (Real E2EE Key Backup & Recovery + RAM Search disclosure)
+        // Privacy & Security Card (Device Verification + Key Backup + RAM Search)
         item {
             SettingsSectionLabel("Privacy & Security")
             Spacer(Modifier.height(6.dp))
             TactileCard(modifier = Modifier.fillMaxWidth()) {
+                val isDeviceVerified = deviceVerificationState == "Verified"
+                val verifyBadge = when {
+                    authState !is AuthState.Live -> "Preview"
+                    isDeviceVerified -> "Verified"
+                    deviceVerificationState == "Unverified" -> "Verify"
+                    else -> "Check"
+                }
+                val verifySubtitle = when {
+                    authState !is AuthState.Live -> "Sign in to verify your devices"
+                    isDeviceVerified -> "This phone is trusted across your account"
+                    else -> "Match emojis with another signed-in device"
+                }
+                SettingsRowItem(
+                    icon = PhosphorIcons.Fill.Check,
+                    iconTint = if (isDeviceVerified) palette.onlineGreen else palette.accentContent,
+                    iconBg = if (isDeviceVerified) palette.onlineSoft else palette.accentSoft,
+                    title = "Device verification",
+                    subtitle = verifySubtitle,
+                    trailingLabel = verifyBadge,
+                    trailingColor = if (isDeviceVerified) palette.onlineGreen else palette.accentContent,
+                    onClick = if (authState is AuthState.Live && !isDeviceVerified) {
+                        { repository.startSelfVerification() }
+                    } else {
+                        null
+                    },
+                )
+                HorizontalDivider(
+                    color = palette.divider,
+                    thickness = 1.dp,
+                    modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                )
                 SettingsRowItem(
                     icon = PhosphorIcons.Fill.Lock,
                     iconTint = if (recoveryState == "Enabled") palette.onlineGreen else palette.accentContent,

@@ -51,12 +51,14 @@ import com.adamglin.phosphoricons.bold.ArrowLeft
 import com.adamglin.phosphoricons.bold.Plus
 import com.adamglin.phosphoricons.fill.Bell
 import com.adamglin.phosphoricons.fill.BellSlash
+import com.adamglin.phosphoricons.fill.Check
 import com.adamglin.phosphoricons.fill.Phone
 import com.adamglin.phosphoricons.fill.Play
 import com.adamglin.phosphoricons.fill.PushPin
 import com.adamglin.phosphoricons.fill.VideoCamera
 import com.adamglin.phosphoricons.regular.PencilSimple
 import com.adamglin.phosphoricons.regular.SignOut
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chat.core.design.components.IconMedallion
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.TactileCard
@@ -71,6 +73,7 @@ import dev.chat.core.rust.model.RoomDetailsUi
 import dev.chat.core.rust.model.RoomMemberUi
 import dev.chat.core.rust.model.RoomSummaryUi
 import dev.chat.core.rust.model.TimelineRowUi
+import dev.chat.core.rust.model.VerificationStageUi
 import dev.chat.core.rust.repo.ChatRepository
 
 /**
@@ -98,9 +101,16 @@ fun RoomInfoScreen(
 
     var details by remember(room.roomId) { mutableStateOf<RoomDetailsUi?>(null) }
     var reloadNonce by remember(room.roomId) { mutableIntStateOf(0) }
+    val activeVerification by repository.activeVerification.collectAsStateWithLifecycle()
     var showEditDialog by remember { mutableStateOf(false) }
     var showInviteDialog by remember { mutableStateOf(false) }
     var showLeaveDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(activeVerification?.stage) {
+        if (activeVerification?.stage == VerificationStageUi.Done) {
+            reloadNonce++
+        }
+    }
 
     LaunchedEffect(room.roomId, reloadNonce) {
         val loaded = repository.loadRoomDetails(room.roomId)
@@ -375,7 +385,14 @@ fun RoomInfoScreen(
                         }
 
                         members.forEachIndexed { idx, member ->
-                            MemberRowItem(member = member)
+                            MemberRowItem(
+                                member = member,
+                                onVerifyMember = if (!member.isSelf && !member.isInvited && !member.isVerified) {
+                                    { repository.startUserVerification(member.userId) }
+                                } else {
+                                    null
+                                },
+                            )
                             if (idx < members.lastIndex) {
                                 HorizontalDivider(
                                     color = palette.divider,
@@ -564,7 +581,10 @@ private fun SharedMediaThumb(
 }
 
 @Composable
-private fun MemberRowItem(member: RoomMemberUi) {
+private fun MemberRowItem(
+    member: RoomMemberUi,
+    onVerifyMember: (() -> Unit)? = null,
+) {
     val palette = LocalChatPalette.current
     Row(
         modifier = Modifier
@@ -579,13 +599,35 @@ private fun MemberRowItem(member: RoomMemberUi) {
         )
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = if (member.isSelf) "${member.displayName} (You)" else member.displayName,
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text(
+                    text = if (member.isSelf) "${member.displayName} (You)" else member.displayName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (member.isVerified && !member.isSelf) {
+                    Box(
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(CircleShape)
+                            .background(palette.onlineSoft),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = PhosphorIcons.Fill.Check,
+                            contentDescription = "Verified",
+                            tint = palette.onlineGreen,
+                            modifier = Modifier.size(10.dp),
+                        )
+                    }
+                }
+            }
             Text(
                 text = member.userId,
                 style = MaterialTheme.typography.bodySmall,
@@ -599,6 +641,34 @@ private fun MemberRowItem(member: RoomMemberUi) {
             member.powerLevel >= 100 -> "Admin"
             member.powerLevel >= 50 -> "Mod"
             else -> null
+        }
+        if (onVerifyMember != null) {
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .tactileClickable(
+                        onClick = onVerifyMember,
+                        feedback = TactileFeedback.Tap,
+                        pressedScale = 0.92f,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = palette.subtleSurface,
+                ) {
+                    Text(
+                        text = "Verify",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.accentContent,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+            }
+            if (roleLabel != null) {
+                Spacer(Modifier.width(6.dp))
+            }
         }
         if (roleLabel != null) {
             Surface(

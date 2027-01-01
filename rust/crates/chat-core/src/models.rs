@@ -254,6 +254,7 @@ pub struct RoomMemberInfo {
     pub is_invited: bool,
     pub power_level: i64,
     pub is_self: bool,
+    pub is_verified: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

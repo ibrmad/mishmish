@@ -12,6 +12,7 @@ import dev.chat.core.rust.mapper.toUi
 import dev.chat.core.rust.media.MatrixMediaRequest
 import dev.chat.core.rust.media.MediaTransferManager
 import dev.chat.core.rust.media.VideoThumbnailStore
+import dev.chat.core.rust.model.ActiveVerificationUi
 import dev.chat.core.rust.model.DirectoryUserUi
 import dev.chat.core.rust.model.FolderId
 import dev.chat.core.rust.model.FolderTabUi
@@ -36,6 +37,8 @@ import dev.chat.core.rust.model.StyledSpanUi
 import dev.chat.core.rust.model.SyncStatusUi
 import dev.chat.core.rust.model.ThemeMode
 import dev.chat.core.rust.model.TimelineRowUi
+import dev.chat.core.rust.model.VerificationEmojiUi
+import dev.chat.core.rust.model.VerificationStageUi
 import dev.chat.core.rust.security.SecureSessionStore
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
@@ -73,6 +76,9 @@ import uniffi.chat_ffi.FfiSyncStateListener
 import uniffi.chat_ffi.FfiTimelineListener
 import uniffi.chat_ffi.FfiTimelineRow
 import uniffi.chat_ffi.FfiTypingListener
+import uniffi.chat_ffi.FfiVerificationListener
+import uniffi.chat_ffi.FfiVerificationStage
+import uniffi.chat_ffi.FfiVerificationUpdate
 import uniffi.chat_ffi.ffiDiscoverHomeserver
 import java.io.File
 import java.util.Locale
@@ -122,10 +128,14 @@ class ChatRepository(context: Context? = null) {
     @Volatile
     private var notificationSubscription: FfiSubscription? = null
 
+    @Volatile
+    private var verificationSubscription: FfiSubscription? = null
+
     private val timelineSubscriptions = ConcurrentHashMap<String, FfiSubscription>()
     private val roomObserveJobs = ConcurrentHashMap<String, Job>()
     private val paginatingRooms = ConcurrentHashMap.newKeySet<String>()
     private val reachedStartRooms = ConcurrentHashMap.newKeySet<String>()
+    private val dismissedVerificationFlowIds = ConcurrentHashMap.newKeySet<String>()
 
     private val _authState = MutableStateFlow<AuthState>(AuthState.NeedsLogin)
     val authState: StateFlow<AuthState> = _authState.asStateFlow()
@@ -172,6 +182,12 @@ class ChatRepository(context: Context? = null) {
 
     private val _pushStatus = MutableStateFlow(PushStatusUi())
     val pushStatus: StateFlow<PushStatusUi> = _pushStatus.asStateFlow()
+
+    private val _deviceVerificationState = MutableStateFlow("Unknown")
+    val deviceVerificationState: StateFlow<String> = _deviceVerificationState.asStateFlow()
+
+    private val _activeVerification = MutableStateFlow<ActiveVerificationUi?>(null)
+    val activeVerification: StateFlow<ActiveVerificationUi?> = _activeVerification.asStateFlow()
 
     @Volatile
     private var activeVisibleRoomId: String? = null
@@ -485,6 +501,26 @@ class ChatRepository(context: Context? = null) {
         }
     }
 
+    private fun FfiVerificationUpdate.toUi(): ActiveVerificationUi = ActiveVerificationUi(
+        flowId = flowId,
+        otherUserId = otherUserId,
+        otherDisplayName = otherDisplayName,
+        isSelfVerification = isSelfVerification,
+        isIncoming = isIncoming,
+        stage = when (stage) {
+            FfiVerificationStage.REQUESTED -> VerificationStageUi.Requested
+            FfiVerificationStage.WAITING_FOR_OTHER -> VerificationStageUi.WaitingForOther
+            FfiVerificationStage.READY -> VerificationStageUi.Ready
+            FfiVerificationStage.SHOWING_EMOJIS -> VerificationStageUi.ShowingEmojis
+            FfiVerificationStage.CONFIRMED -> VerificationStageUi.Confirmed
+            FfiVerificationStage.DONE -> VerificationStageUi.Done
+            FfiVerificationStage.CANCELLED -> VerificationStageUi.Cancelled
+        },
+        emojis = emojis.map { VerificationEmojiUi(it.symbol, it.description) }.toImmutableList(),
+        decimals = decimals.map { it.toInt() }.toImmutableList(),
+        cancelReason = cancelReason,
+    )
+
     private fun FfiPushNotification.toUi(): PushNotificationUi = PushNotificationUi(
         roomId = roomId,
         eventId = eventId,
@@ -570,6 +606,71 @@ class ChatRepository(context: Context? = null) {
     fun getE2eeRecoveryState(): String =
         liveSession?.e2eeRecoveryState() ?: "Unavailable"
 
+    fun refreshDeviceVerificationState() {
+        _deviceVerificationState.value = liveSession?.deviceVerificationState() ?: "Unknown"
+    }
+
+    fun startSelfVerification() {
+        val current = _activeVerification.value
+        if (current != null &&
+            current.stage != VerificationStageUi.Done &&
+            current.stage != VerificationStageUi.Cancelled
+        ) {
+            return
+        }
+        launchWithSession(noticeOnError = "Couldn't start device verification", logOp = "startSelfVerification") { session ->
+            session.requestSelfVerification()
+        }
+    }
+
+    fun startUserVerification(userId: String) {
+        val clean = userId.trim()
+        if (!clean.startsWith("@") || !clean.contains(":")) return
+        val current = _activeVerification.value
+        if (current != null &&
+            current.stage != VerificationStageUi.Done &&
+            current.stage != VerificationStageUi.Cancelled
+        ) {
+            return
+        }
+        launchWithSession(noticeOnError = "Couldn't start verification", logOp = "startUserVerification") { session ->
+            session.requestUserVerification(clean)
+        }
+    }
+
+    fun acceptVerification(flowId: String) {
+        launchWithSession(noticeOnError = "Couldn't accept verification", logOp = "acceptVerification") { session ->
+            session.acceptVerification(flowId)
+        }
+    }
+
+    fun confirmVerificationEmojis(flowId: String) {
+        launchWithSession(noticeOnError = "Couldn't confirm verification", logOp = "confirmVerificationEmojis") { session ->
+            session.confirmVerificationEmojis(flowId)
+        }
+    }
+
+    fun mismatchVerificationEmojis(flowId: String) {
+        launchWithSession(logOp = "mismatchVerificationEmojis") { session ->
+            session.mismatchVerificationEmojis(flowId)
+        }
+    }
+
+    fun cancelVerification(flowId: String) {
+        dismissedVerificationFlowIds.add(flowId)
+        if (_activeVerification.value?.flowId == flowId) {
+            _activeVerification.value = null
+        }
+        launchWithSession(logOp = "cancelVerification") { session ->
+            session.cancelVerification(flowId)
+        }
+    }
+
+    fun dismissVerification() {
+        _activeVerification.value?.flowId?.let { dismissedVerificationFlowIds.add(it) }
+        _activeVerification.value = null
+    }
+
     suspend fun loadSavedRecoveryKey(): String? = withContext(Dispatchers.IO) {
         secureStore?.loadRecoveryKey()
     }
@@ -579,6 +680,7 @@ class ChatRepository(context: Context? = null) {
         try {
             val key = session.enableE2eeRecovery()
             secureStore?.saveRecoveryKey(key)
+            _deviceVerificationState.value = session.deviceVerificationState()
             Result.success(key)
         } catch (e: CancellationException) {
             throw e
@@ -594,6 +696,7 @@ class ChatRepository(context: Context? = null) {
         try {
             session.recoverE2ee(cleanKey)
             secureStore?.saveRecoveryKey(cleanKey)
+            _deviceVerificationState.value = session.deviceVerificationState()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -663,6 +766,11 @@ class ChatRepository(context: Context? = null) {
         typingSubscription = null
         notificationSubscription?.cancel()
         notificationSubscription = null
+        verificationSubscription?.cancel()
+        verificationSubscription = null
+        dismissedVerificationFlowIds.clear()
+        _activeVerification.value = null
+        _deviceVerificationState.value = "Unknown"
         roomObserveJobs.values.forEach { it.cancel() }
         roomObserveJobs.clear()
         timelineSubscriptions.values.forEach { it.cancel() }
@@ -725,6 +833,44 @@ class ChatRepository(context: Context? = null) {
 
     private fun activateLiveSession(session: FfiMatrixSession) {
         liveSession = session
+        dismissedVerificationFlowIds.clear()
+        _activeVerification.value = null
+        _deviceVerificationState.value = session.deviceVerificationState()
+
+        // Subscribe verification handlers BEFORE starting background sync so queued to-device
+        // verification requests from the first sync are never missed.
+        verificationSubscription?.cancel()
+        verificationSubscription = session.subscribeVerificationUpdates(
+            object : FfiVerificationListener {
+                override fun onVerificationUpdate(update: FfiVerificationUpdate) {
+                    if (liveSession !== session) return
+                    if (update.flowId in dismissedVerificationFlowIds) return
+                    val mapped = update.toUi()
+                    val current = _activeVerification.value
+                    val isCurrentActive = current != null &&
+                        current.stage != VerificationStageUi.Done &&
+                        current.stage != VerificationStageUi.Cancelled
+                    // Never let an unrelated/stale flow clobber an active emoji check
+                    if (isCurrentActive && current.flowId != mapped.flowId) return
+                    // Never pop up a dead terminal dialog if no dialog was open for this flow
+                    if (current == null &&
+                        (mapped.stage == VerificationStageUi.Done || mapped.stage == VerificationStageUi.Cancelled)
+                    ) {
+                        return
+                    }
+                    _activeVerification.value = mapped
+                    if (mapped.stage == VerificationStageUi.Done) {
+                        _deviceVerificationState.value = session.deviceVerificationState()
+                    }
+                }
+
+                override fun onDeviceVerificationStateChanged(state: String) {
+                    if (liveSession !== session) return
+                    _deviceVerificationState.value = state
+                }
+            },
+        )
+
         session.startBackgroundSync()
         val pendingEndpoint = pendingPushEndpoint
         if (!pendingEndpoint.isNullOrBlank()) {
@@ -802,6 +948,7 @@ class ChatRepository(context: Context? = null) {
         notificationSubscription = session.subscribeNotifications(
             object : FfiNotificationListener {
                 override fun onNotification(notification: FfiPushNotification) {
+                    if (liveSession !== session) return
                     if (activeVisibleRoomId == notification.roomId) return
                     if (notification.roomId in _mutedRoomIds.value) return
                     _liveNotifications.tryEmit(notification.toUi())
@@ -1220,6 +1367,7 @@ class ChatRepository(context: Context? = null) {
                             isInvited = m.isInvited,
                             powerLevel = m.powerLevel,
                             isSelf = m.isSelf,
+                            isVerified = m.isVerified,
                         )
                     }.toImmutableList(),
                 )

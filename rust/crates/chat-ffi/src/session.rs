@@ -5,7 +5,7 @@ use chat_core::matrix::LiveMatrixSession;
 
 use crate::listeners::{
     FfiCallSignalListener, FfiNotificationListener, FfiRoomListListener, FfiSubscription,
-    FfiSyncStateListener, FfiTimelineListener, FfiTypingListener,
+    FfiSyncStateListener, FfiTimelineListener, FfiTypingListener, FfiVerificationListener,
 };
 use crate::types::{
     FfiChatError, FfiDirectoryUser, FfiHomeserverInfo, FfiLiveKitJoinInfo, FfiPushNotification,
@@ -107,6 +107,76 @@ impl FfiMatrixSession {
 
     pub fn e2ee_recovery_state(&self) -> String {
         self.inner.e2ee_recovery_state()
+    }
+
+    pub fn device_verification_state(&self) -> String {
+        self.inner.device_verification_state()
+    }
+
+    pub async fn is_user_verified(&self, user_id: String) -> Result<bool, FfiChatError> {
+        self.inner
+            .is_user_verified(&user_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn request_self_verification(&self) -> Result<String, FfiChatError> {
+        self.inner
+            .request_self_verification()
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn request_user_verification(&self, user_id: String) -> Result<String, FfiChatError> {
+        self.inner
+            .request_user_verification(&user_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn accept_verification(&self, flow_id: String) -> Result<(), FfiChatError> {
+        self.inner
+            .accept_verification(&flow_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn confirm_verification_emojis(&self, flow_id: String) -> Result<(), FfiChatError> {
+        self.inner
+            .confirm_verification_emojis(&flow_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn mismatch_verification_emojis(&self, flow_id: String) -> Result<(), FfiChatError> {
+        self.inner
+            .mismatch_verification_emojis(&flow_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn cancel_verification(&self, flow_id: String) -> Result<(), FfiChatError> {
+        self.inner
+            .cancel_verification(&flow_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub fn subscribe_verification_updates(
+        &self,
+        listener: Arc<dyn FfiVerificationListener>,
+    ) -> Arc<FfiSubscription> {
+        let update_listener = Arc::clone(&listener);
+        let state_listener = listener;
+        let handle = self.inner.subscribe_verification_updates(
+            move |update| {
+                update_listener.on_verification_update(update.into());
+            },
+            move |state| {
+                state_listener.on_device_verification_state_changed(state);
+            },
+        );
+        FfiSubscription::new(handle)
     }
 
     pub async fn enable_e2ee_recovery(&self) -> Result<String, FfiChatError> {

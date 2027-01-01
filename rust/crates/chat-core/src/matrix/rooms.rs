@@ -172,36 +172,49 @@ impl LiveMatrixSession {
             .await
             .map_err(|e| ChatError::Protocol(e.to_string()))?;
 
-        let mut members: Vec<RoomMemberInfo> = raw_members
-            .into_iter()
-            .map(|m| {
-                let uid = m.user_id().to_string();
-                let name = m
-                    .display_name()
-                    .filter(|s| !s.trim().is_empty())
-                    .map_or_else(
-                        || {
-                            uid.strip_prefix('@')
-                                .and_then(|s| s.split(':').next())
-                                .unwrap_or(&uid)
-                                .to_string()
-                        },
-                        ToString::to_string,
-                    );
-                RoomMemberInfo {
-                    is_self: own_uid.as_deref() == Some(uid.as_str()),
-                    user_id: uid,
-                    display_name: name,
-                    avatar_mxc: m.avatar_url().map(ToString::to_string),
-                    is_invited: *m.membership() == MembershipState::Invite,
-                    power_level: match m.power_level() {
-                        UserPowerLevel::Infinite => 1000,
-                        UserPowerLevel::Int(v) => i64::from(v),
-                        _ => 0,
+        let check_identities = raw_members.len() <= 50;
+        let mut members: Vec<RoomMemberInfo> = Vec::with_capacity(raw_members.len());
+        for m in raw_members {
+            let uid = m.user_id().to_string();
+            let is_self = own_uid.as_deref() == Some(uid.as_str());
+            let is_invited = *m.membership() == MembershipState::Invite;
+            let name = m
+                .display_name()
+                .filter(|s| !s.trim().is_empty())
+                .map_or_else(
+                    || {
+                        uid.strip_prefix('@')
+                            .and_then(|s| s.split(':').next())
+                            .unwrap_or(&uid)
+                            .to_string()
                     },
-                }
-            })
-            .collect();
+                    ToString::to_string,
+                );
+            let is_verified = if check_identities && !is_self && !is_invited {
+                self.client
+                    .encryption()
+                    .get_user_identity(m.user_id())
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|id| id.is_verified())
+            } else {
+                false
+            };
+            members.push(RoomMemberInfo {
+                is_self,
+                user_id: uid,
+                display_name: name,
+                avatar_mxc: m.avatar_url().map(ToString::to_string),
+                is_invited,
+                power_level: match m.power_level() {
+                    UserPowerLevel::Infinite => 1000,
+                    UserPowerLevel::Int(v) => i64::from(v),
+                    _ => 0,
+                },
+                is_verified,
+            });
+        }
 
         // Sort: Admins/Mods first, then self, then alphabetical
         members.sort_by(|a, b| {

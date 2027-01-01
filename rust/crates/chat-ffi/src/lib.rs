@@ -9,8 +9,8 @@ mod tools;
 mod types;
 
 pub use listeners::{
-    FfiCallSignalListener, FfiRoomListListener, FfiSubscription, FfiSyncStateListener,
-    FfiTimelineListener, FfiTypingListener,
+    FfiCallSignalListener, FfiNotificationListener, FfiRoomListListener, FfiSubscription,
+    FfiSyncStateListener, FfiTimelineListener, FfiTypingListener, FfiVerificationListener,
 };
 #[cfg(feature = "matrix-live")]
 pub use session::{FfiMatrixSession, ffi_discover_homeserver};
@@ -24,4 +24,5 @@ pub use types::{
     FfiMediaInfo, FfiMessageContent, FfiPushNotification, FfiPushNotificationKind, FfiReactionBadge,
     FfiReplyPreview, FfiRoomDetails, FfiRoomMemberInfo, FfiRoomSummary, FfiSearchHit, FfiSendState, FfiSpanKind,
     FfiStickerFormat, FfiStickerItem, FfiStickerPack, FfiStyledSpan, FfiSyncState, FfiTimelineRow,
+    FfiVerificationEmoji, FfiVerificationStage, FfiVerificationUpdate,
 };

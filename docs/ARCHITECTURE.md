@@ -42,6 +42,6 @@ Mishmish splits protocol logic and UI cleanly across a shared Rust core (`rust/`
 ## Known Gaps & Roadmap
 
 - **Push Notifications:** UnifiedPush (`event_id_only` Matrix pushers + `NotificationClient` decryption + Android `MessagingStyle` quick-reply & `CallStyle` alerts) is implemented; FCM via Sygnal is on the roadmap.
-- **Call Key Rotation & Verification:** Per-participant MatrixRTC SFrame key rotation (currently exchanged via Megolm-encrypted room events) and interactive emoji/QR cross-signing verification.
+- **Verification & Call Key Rotation:** Interactive 7-emoji SAS verification (both self-verification across devices and user-to-user verification) and SSSS key backup/restore are implemented; QR code scanning and per-participant MatrixRTC SFrame key rotation are on the roadmap.
 - **Animated Vector Stickers:** Wiring a native Lottie/ThorVG renderer to the existing `.tgs` Rust decoder.
 - **iOS Client:** Native SwiftUI frontend reusing `chat-core` and `chat-ffi`.

@@ -114,6 +114,7 @@ fun ChatAppNavigation(
     val rooms by repository.rooms.collectAsStateWithLifecycle()
     val activeCall by callManager.activeCall.collectAsStateWithLifecycle()
     val incomingCall by callManager.incomingCall.collectAsStateWithLifecycle()
+    val activeVerification by repository.activeVerification.collectAsStateWithLifecycle()
 
     // Rotation & PiP-safe active room ID persisted via rememberSaveable
     var activeRoomId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -609,5 +610,17 @@ fun ChatAppNavigation(
                 .imePadding()
                 .padding(bottom = if (activeRoomId == null) FloatingDockHeight + 18.dp else 8.dp),
         )
+
+        val verification = activeVerification
+        if (verification != null && authState is AuthState.Live) {
+            VerificationDialog(
+                state = verification,
+                onAccept = { repository.acceptVerification(verification.flowId) },
+                onConfirmMatch = { repository.confirmVerificationEmojis(verification.flowId) },
+                onMismatch = { repository.mismatchVerificationEmojis(verification.flowId) },
+                onCancel = { repository.cancelVerification(verification.flowId) },
+                onDismiss = repository::dismissVerification,
+            )
+        }
     }
 }

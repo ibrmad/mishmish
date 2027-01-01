@@ -6,8 +6,9 @@ mod rooms;
 mod rtc;
 mod sync;
 mod timeline;
+mod verification;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,7 +26,7 @@ use matrix_sdk_ui::sync_service::SyncService;
 use matrix_sdk_ui::timeline::Timeline;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
-use tokio::sync::{OnceCell, mpsc, watch};
+use tokio::sync::{OnceCell, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use url::Url;
 
@@ -36,6 +37,7 @@ use crate::search::{IndexUpsert, LocalSearchIndex};
 pub use push::{PushNotificationEvent, PushNotificationKind};
 pub use rtc::{CallSignalEvent, CallSignalKind, LiveKitJoinInfo};
 pub use sync::SyncConnectionState;
+pub use verification::{VerificationEmoji, VerificationStage, VerificationUpdate};
 
 pub(super) type SearchDeltaBatch = (Vec<IndexUpsert>, Vec<String>);
 
@@ -64,6 +66,10 @@ pub struct LiveMatrixSession {
     sync_started: AtomicBool,
     sync_stop_requested: Arc<AtomicBool>,
     sync_supervisor_handle: Mutex<Option<JoinHandle<()>>>,
+    active_verifications: Arc<tokio::sync::Mutex<HashMap<String, verification::ActiveVerification>>>,
+    locally_cancelled_verifications: Arc<Mutex<HashSet<String>>>,
+    verification_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    verification_tx: broadcast::Sender<VerificationUpdate>,
 }
 
 impl Drop for LiveMatrixSession {
@@ -73,6 +79,11 @@ impl Drop for LiveMatrixSession {
             && let Some(handle) = guard.take()
         {
             handle.abort();
+        }
+        if let Ok(mut tasks) = self.verification_tasks.lock() {
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
         }
     }
 }
@@ -264,6 +275,8 @@ impl LiveMatrixSession {
             Arc::clone(&unread_tx),
         );
 
+        let (verification_tx, _) = broadcast::channel(32);
+
         Ok(Self {
             client,
             sync_service,
@@ -280,6 +293,10 @@ impl LiveMatrixSession {
             sync_started: AtomicBool::new(false),
             sync_stop_requested: Arc::new(AtomicBool::new(false)),
             sync_supervisor_handle: Mutex::new(None),
+            active_verifications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            locally_cancelled_verifications: Arc::new(Mutex::new(HashSet::new())),
+            verification_tasks: Arc::new(Mutex::new(Vec::new())),
+            verification_tx,
         })
     }
 
