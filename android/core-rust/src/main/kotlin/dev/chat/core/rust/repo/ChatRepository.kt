@@ -17,6 +17,7 @@ import dev.chat.core.rust.model.DirectoryUserUi
 import dev.chat.core.rust.model.FolderId
 import dev.chat.core.rust.model.FolderTabUi
 import dev.chat.core.rust.model.HomeserverProbeUi
+import dev.chat.core.rust.model.IncomingCallKeyUi
 import dev.chat.core.rust.model.IncomingCallSignalUi
 import dev.chat.core.rust.model.MessageContentUi
 import dev.chat.core.rust.model.MessageSearchHitUi
@@ -45,9 +46,11 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -60,6 +63,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import uniffi.chat_ffi.FfiCallKeyEvent
+import uniffi.chat_ffi.FfiCallKeyListener
 import uniffi.chat_ffi.FfiCallSignalEvent
 import uniffi.chat_ffi.FfiCallSignalKind
 import uniffi.chat_ffi.FfiCallSignalListener
@@ -123,6 +128,9 @@ class ChatRepository(context: Context? = null) {
     private var callSignalSubscription: FfiSubscription? = null
 
     @Volatile
+    private var callKeySubscription: FfiSubscription? = null
+
+    @Volatile
     private var typingSubscription: FfiSubscription? = null
 
     @Volatile
@@ -151,6 +159,9 @@ class ChatRepository(context: Context? = null) {
 
     private val _callSignals = MutableSharedFlow<IncomingCallSignalUi>(extraBufferCapacity = 16)
     val callSignals: SharedFlow<IncomingCallSignalUi> = _callSignals.asSharedFlow()
+
+    private val _callKeys = MutableSharedFlow<IncomingCallKeyUi>(extraBufferCapacity = 64)
+    val callKeys: SharedFlow<IncomingCallKeyUi> = _callKeys.asSharedFlow()
 
     private val _liveNotifications = MutableSharedFlow<PushNotificationUi>(extraBufferCapacity = 32)
     val liveNotifications: SharedFlow<PushNotificationUi> = _liveNotifications.asSharedFlow()
@@ -195,6 +206,11 @@ class ChatRepository(context: Context? = null) {
     @Volatile
     private var pendingPushEndpoint: String? = null
 
+    @Volatile
+    private var pendingSignOutJob: Job? = null
+
+    private val signOutGeneration = AtomicLong(0L)
+
     private val sessionRestoreLock = kotlinx.coroutines.sync.Mutex()
     private val pushRegistrationLock = kotlinx.coroutines.sync.Mutex()
 
@@ -219,8 +235,12 @@ class ChatRepository(context: Context? = null) {
             msg.contains("authentication failed")
     }
 
-    private suspend fun restoreSavedSessionLocked(clearOnUnrecoverableError: Boolean): Boolean =
-        sessionRestoreLock.withLock {
+    private suspend fun restoreSavedSessionLocked(clearOnUnrecoverableError: Boolean): Boolean {
+        val startGen = signOutGeneration.get()
+        pendingSignOutJob?.join()
+        if (signOutGeneration.get() != startGen) return false
+        return sessionRestoreLock.withLock {
+            if (signOutGeneration.get() != startGen) return@withLock false
             val store = secureStore ?: return@withLock false
             store.loadThemeMode()?.let { saved ->
                 ThemeMode.entries.find { it.name == saved }?.let { _themeMode.value = it }
@@ -241,13 +261,25 @@ class ChatRepository(context: Context? = null) {
                         passphrase = store.getOrCreateDbPassphrase(),
                     )
                 }
+                if (signOutGeneration.get() != startGen) {
+                    ignoreNonCancellation { session.stopBackgroundSync() }
+                    try {
+                        session.close()
+                    } catch (_: Exception) {
+                        // Best-effort FFI resource release
+                    }
+                    return@withLock false
+                }
                 activateLiveSession(session)
                 true
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Session restore failed: ${e.message}")
-                if (clearOnUnrecoverableError && isUnrecoverableSessionError(e)) {
+                if (clearOnUnrecoverableError &&
+                    signOutGeneration.get() == startGen &&
+                    isUnrecoverableSessionError(e)
+                ) {
                     // Wipe invalid/revoked session + local store so a different login cannot inherit old state
                     store.clearAllData()
                     _mutedRoomIds.value = emptySet()
@@ -258,6 +290,7 @@ class ChatRepository(context: Context? = null) {
                 false
             }
         }
+    }
 
     fun loginWithPassword(homeserverUrl: String, username: String, password: String) {
         if (appContext == null) {
@@ -267,6 +300,7 @@ class ChatRepository(context: Context? = null) {
         _authError.value = null
         _authState.value = AuthState.Authenticating
         scope.launch {
+            pendingSignOutJob?.join()
             sessionRestoreLock.withLock {
                 val store = secureStore ?: run {
                     enterOfflineDemo()
@@ -305,6 +339,7 @@ class ChatRepository(context: Context? = null) {
         _authError.value = null
         _authState.value = AuthState.Authenticating
         scope.launch {
+            pendingSignOutJob?.join()
             sessionRestoreLock.withLock {
                 val store = secureStore ?: run {
                     enterOfflineDemo()
@@ -537,14 +572,24 @@ class ChatRepository(context: Context? = null) {
             FfiPushNotificationKind.CALL_HANGUP -> PushNotificationKindUi.CallHangup
         },
         callId = callId,
-        sframeKey = sframeKey,
         timestampMs = timestampMs,
     )
 
-    suspend fun sendCallHangupFromNotification(roomId: String, callId: String) =
+    fun currentUserId(): String? =
+        (_authState.value as? AuthState.Live)?.userId ?: liveSession?.userId()
+
+    suspend fun sendCallHangupFromNotification(
+        roomId: String,
+        callId: String,
+        expectedUserId: String? = null,
+    ) =
         withContext(Dispatchers.IO) {
             if (!ensureSessionRestoredForBackground()) return@withContext
             val session = liveSession ?: return@withContext
+            if (!expectedUserId.isNullOrBlank() && session.userId() != expectedUserId) {
+                Log.w(TAG, "Ignoring notification hangup for non-active account")
+                return@withContext
+            }
             try {
                 session.sendCallHangup(roomId, callId)
             } catch (e: CancellationException) {
@@ -554,13 +599,20 @@ class ChatRepository(context: Context? = null) {
             }
         }
 
-    suspend fun sendQuickReply(roomId: String, body: String): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun sendQuickReply(
+        roomId: String,
+        body: String,
+        expectedUserId: String? = null,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         val trimmed = body.trim()
         if (trimmed.isEmpty()) return@withContext Result.failure(IllegalArgumentException("Empty reply"))
         if (!ensureSessionRestoredForBackground()) {
             return@withContext Result.failure(IllegalStateException("Not signed in"))
         }
         val session = liveSession ?: return@withContext Result.failure(IllegalStateException("Not signed in"))
+        if (!expectedUserId.isNullOrBlank() && session.userId() != expectedUserId) {
+            return@withContext Result.failure(IllegalStateException("Notification belongs to a different account"))
+        }
         try {
             session.sendText(roomId, trimmed, null)
             session.markRoomRead(roomId)
@@ -572,9 +624,16 @@ class ChatRepository(context: Context? = null) {
         }
     }
 
-    suspend fun markRoomReadFromNotification(roomId: String) = withContext(Dispatchers.IO) {
+    suspend fun markRoomReadFromNotification(
+        roomId: String,
+        expectedUserId: String? = null,
+    ) = withContext(Dispatchers.IO) {
         if (!ensureSessionRestoredForBackground()) return@withContext
         val session = liveSession ?: return@withContext
+        if (!expectedUserId.isNullOrBlank() && session.userId() != expectedUserId) {
+            Log.w(TAG, "Ignoring mark-read action for non-active account")
+            return@withContext
+        }
         try {
             session.markRoomRead(roomId)
         } catch (e: CancellationException) {
@@ -756,12 +815,17 @@ class ChatRepository(context: Context? = null) {
     }
 
     fun signOut() {
+        // Advance generation and publish pendingSignOutJob BEFORE mutating liveSession/_authState
+        // so concurrent background restores cannot race between state reset and teardown lock.
+        signOutGeneration.incrementAndGet()
         roomListSubscription?.cancel()
         roomListSubscription = null
         syncStateSubscription?.cancel()
         syncStateSubscription = null
         callSignalSubscription?.cancel()
         callSignalSubscription = null
+        callKeySubscription?.cancel()
+        callKeySubscription = null
         typingSubscription?.cancel()
         typingSubscription = null
         notificationSubscription?.cancel()
@@ -780,23 +844,11 @@ class ChatRepository(context: Context? = null) {
 
         val sessionToStop = liveSession
         val inMemoryPushEndpoint = pendingPushEndpoint
-        pendingPushEndpoint = null
-        liveSession = null
-        _rooms.value = persistentListOf()
-        _typingByRoom.value = emptyMap()
-        _mutedRoomIds.value = emptySet()
-        _pushStatus.update { it.copy(registered = false, statusDetail = "Signed out") }
-        recomputeFolders(emptyList())
-        timelines.clear()
-        _syncStatus.value = SyncStatusUi.Idle
-        _authError.value = null
-        _authState.value = AuthState.NeedsLogin
-
-        scope.launch {
+        val signOutJob = scope.launch(start = CoroutineStart.LAZY) {
             sessionRestoreLock.withLock {
                 val store = secureStore
                 val pushEndpointToRemove = store?.loadPushEndpoint() ?: inMemoryPushEndpoint
-                // Wipe stored session/recovery/push prefs immediately on IO before network teardown
+                // Wipe stored session immediately on IO before network teardown
                 store?.clearSession()
                 try {
                     if (!pushEndpointToRemove.isNullOrBlank()) {
@@ -823,12 +875,27 @@ class ChatRepository(context: Context? = null) {
                     } catch (_: Exception) {
                         // Best-effort FFI resource release
                     }
-                    if (liveSession == null && _authState.value is AuthState.NeedsLogin) {
-                        store?.clearAllData()
-                    }
+                    // Always wipe all persisted account data before any subsequent login/register can run
+                    // (loginWithPassword/registerWithToken/restore join pendingSignOutJob first).
+                    store?.clearAllData()
                 }
             }
         }
+        pendingSignOutJob = signOutJob
+
+        pendingPushEndpoint = null
+        liveSession = null
+        _rooms.value = persistentListOf()
+        _typingByRoom.value = emptyMap()
+        _mutedRoomIds.value = emptySet()
+        _stickerPacks.value = seedStickerPacks()
+        _pushStatus.update { it.copy(registered = false, statusDetail = "Signed out") }
+        recomputeFolders(emptyList())
+        timelines.clear()
+        _syncStatus.value = SyncStatusUi.Idle
+        _authError.value = null
+        _authState.value = AuthState.NeedsLogin
+        signOutJob.start()
     }
 
     private fun activateLiveSession(session: FfiMatrixSession) {
@@ -837,8 +904,28 @@ class ChatRepository(context: Context? = null) {
         _activeVerification.value = null
         _deviceVerificationState.value = session.deviceVerificationState()
 
-        // Subscribe verification handlers BEFORE starting background sync so queued to-device
-        // verification requests from the first sync are never missed.
+        // Subscribe verification and to-device SFrame call key handlers BEFORE starting background
+        // sync so queued Olm to-device events from the first sync are never missed.
+        callKeySubscription?.cancel()
+        callKeySubscription = session.subscribeCallKeys(
+            object : FfiCallKeyListener {
+                override fun onCallKey(event: FfiCallKeyEvent) {
+                    if (liveSession !== session) return
+                    _callKeys.tryEmit(
+                        IncomingCallKeyUi(
+                            roomId = event.roomId,
+                            callId = event.callId,
+                            senderId = event.senderId,
+                            participantId = event.participantId,
+                            keyIndex = event.keyIndex.toInt(),
+                            keyGeneration = event.keyGeneration.toLong(),
+                            keyBase64 = event.keyBase64,
+                        ),
+                    )
+                }
+            },
+        )
+
         verificationSubscription?.cancel()
         verificationSubscription = session.subscribeVerificationUpdates(
             object : FfiVerificationListener {
@@ -935,7 +1022,6 @@ class ChatRepository(context: Context? = null) {
                             callerId = event.callerId,
                             callerName = event.callerName,
                             isVideo = event.isVideo,
-                            sframeKey = event.sframeKey,
                             isRing = event.kind == FfiCallSignalKind.RING,
                             isDirect = event.isDirect,
                         ),
@@ -1017,9 +1103,7 @@ class ChatRepository(context: Context? = null) {
         roomObserveJobs.remove(roomId)?.cancel()
         val job = scope.launch {
             try {
-                // Only join invited rooms; already-joined rooms no-op immediately in Rust
-                ignoreNonCancellation { session.joinRoom(roomId) }
-                if (!isActive) return@launch
+                // Fail closed: never auto-join invited rooms when simply observing a timeline
                 val sub = session.subscribeTimeline(
                     roomId = roomId,
                     listener = object : FfiTimelineListener {
@@ -1041,6 +1125,17 @@ class ChatRepository(context: Context? = null) {
             }
         }
         roomObserveJobs[roomId] = job
+    }
+
+    /**
+     * Explicitly accepts a pending room invitation after user confirmation.
+     */
+    fun acceptRoomInvite(roomId: String, onJoined: () -> Unit = {}) {
+        launchWithSession(noticeOnError = "Couldn't join chat", logOp = "acceptRoomInvite") { session ->
+            session.joinRoom(roomId)
+            refreshRoomsSnapshot(session)
+            withContext(Dispatchers.Main) { onJoined() }
+        }
     }
 
     fun stopObservingRoom(roomId: String) {
@@ -1437,6 +1532,10 @@ class ChatRepository(context: Context? = null) {
     }
 
     fun leaveRoom(roomId: String, onLeft: () -> Unit = {}) {
+        stopObservingRoom(roomId)
+        timelines.remove(roomId)
+        paginatingRooms.remove(roomId)
+        reachedStartRooms.remove(roomId)
         if (liveSession == null) {
             _rooms.update { list -> list.filterNot { it.roomId == roomId }.toImmutableList() }
             recomputeFolders(_rooms.value)
@@ -1636,9 +1735,38 @@ class ChatRepository(context: Context? = null) {
             .toImmutableList()
     }
 
-    fun sendCallRing(roomId: String, callId: String, isVideo: Boolean, sframeKey: String) {
+    fun sendCallRing(roomId: String, callId: String, isVideo: Boolean) {
         launchWithSession(logOp = "sendCallRing") { session ->
-            session.sendCallRing(roomId, callId, isVideo, sframeKey)
+            session.sendCallRing(roomId, callId, isVideo)
+        }
+    }
+
+    suspend fun distributeCallKey(
+        roomId: String,
+        callId: String,
+        participantId: String,
+        keyIndex: Int,
+        keyGeneration: Long,
+        keyBase64: String,
+        targetParticipantIds: List<String>? = null,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val session = liveSession ?: return@withContext Result.failure(IllegalStateException("Not signed in"))
+        try {
+            val delivered = session.distributeCallKey(
+                roomId = roomId,
+                callId = callId,
+                participantId = participantId,
+                keyIndex = keyIndex.toUInt(),
+                keyGeneration = keyGeneration.toULong(),
+                keyBase64 = keyBase64,
+                targetParticipantIds = targetParticipantIds,
+            )
+            Result.success(delivered.toInt())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "distributeCallKey failed: ${e.message}")
+            Result.failure(e)
         }
     }
 

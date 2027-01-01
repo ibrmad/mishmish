@@ -28,6 +28,7 @@ data class RoomSummaryUi(
     val avatarMxc: String?,
     val isDirect: Boolean,
     val isEncrypted: Boolean,
+    val isInvited: Boolean = false,
     val isPinned: Boolean,
     val isMuted: Boolean,
     val unreadCount: Int,
@@ -231,10 +232,24 @@ data class IncomingCallSignalUi(
     val callerId: String,
     val callerName: String,
     val isVideo: Boolean,
-    val sframeKey: String,
     val isRing: Boolean,
     val isDirect: Boolean = true,
 )
+
+@Immutable
+data class IncomingCallKeyUi(
+    val roomId: String,
+    val callId: String,
+    val senderId: String,
+    val participantId: String,
+    val keyIndex: Int,
+    val keyGeneration: Long,
+    val keyBase64: String,
+) {
+    override fun toString(): String =
+        "IncomingCallKeyUi(roomId=$roomId, callId=$callId, senderId=$senderId, " +
+            "participantId=$participantId, keyIndex=$keyIndex, keyGeneration=$keyGeneration, keyBase64=[REDACTED])"
+}
 
 enum class ThemeMode(val label: String) {
     System("System"),
@@ -269,7 +284,6 @@ data class PushNotificationUi(
     val isDirect: Boolean,
     val kind: PushNotificationKindUi,
     val callId: String? = null,
-    val sframeKey: String? = null,
     val timestampMs: Long = 0L,
 )
 

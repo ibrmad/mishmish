@@ -32,8 +32,19 @@ data class PendingIncomingCallPayload(
     val callerName: String,
     val isVideo: Boolean,
     val isDirect: Boolean,
-    val sframeKey: String,
     val autoAnswer: Boolean,
+    val createdAtMs: Long,
+    val accountUserId: String? = null,
+)
+
+/**
+ * Trusted in-process room deep-link payload referenced only via a single-use random nonce on
+ * notification `PendingIntent`s so exported `MainActivity` intents cannot force room switches
+ * or cancel notifications from third-party apps.
+ */
+data class PendingRoomOpenPayload(
+    val roomId: String,
+    val accountUserId: String?,
     val createdAtMs: Long,
 )
 
@@ -43,6 +54,8 @@ data class PendingIncomingCallPayload(
  */
 object MishmishNotificationManager {
     const val EXTRA_OPEN_ROOM_ID = "sh.mishmi.app.EXTRA_OPEN_ROOM_ID"
+    const val EXTRA_OPEN_ROOM_NONCE = "sh.mishmi.app.EXTRA_OPEN_ROOM_NONCE"
+    const val EXTRA_ACCOUNT_USER_ID = "sh.mishmi.app.EXTRA_ACCOUNT_USER_ID"
     const val EXTRA_CALL_NONCE = "sh.mishmi.app.EXTRA_CALL_NONCE"
     const val EXTRA_CALL_ID = "sh.mishmi.app.EXTRA_CALL_ID"
     const val EXTRA_CALL_ROOM_ID = "sh.mishmi.app.EXTRA_CALL_ROOM_ID"
@@ -60,6 +73,8 @@ object MishmishNotificationManager {
     private const val CALL_NOTIFICATION_OFFSET = 100_000
     private const val MAX_MESSAGES_PER_ROOM = 6
     private const val PENDING_CALL_TTL_MS = 60_000L
+    private const val PENDING_ROOM_OPEN_TTL_MS = 24L * 60 * 60 * 1000L
+    private const val MAX_PENDING_ROOM_OPENS = 64
     private const val EVENT_DEDUPE_TTL_MS = 300_000L
     private const val MAX_DEDUPE_EVENTS = 256
 
@@ -73,6 +88,7 @@ object MishmishNotificationManager {
     private val secureRandom = SecureRandom()
     private val conversationHistory = ConcurrentHashMap<String, MutableList<CachedMessage>>()
     private val pendingCallPayloads = ConcurrentHashMap<String, PendingIncomingCallPayload>()
+    private val pendingRoomOpenPayloads = ConcurrentHashMap<String, PendingRoomOpenPayload>()
     private val recentNotifiedEvents = ConcurrentHashMap<String, Long>()
 
     fun hasNotificationPermission(context: Context): Boolean {
@@ -86,7 +102,11 @@ object MishmishNotificationManager {
         }
     }
 
-    fun showNotification(context: Context, payload: PushNotificationUi) {
+    fun showNotification(
+        context: Context,
+        payload: PushNotificationUi,
+        accountUserId: String? = null,
+    ) {
         if (payload.kind == PushNotificationKindUi.CallHangup) {
             payload.callId?.takeIf { it.isNotBlank() }?.let { cancelCallNotification(context, it) }
             return
@@ -101,9 +121,9 @@ object MishmishNotificationManager {
         NotificationChannels.ensureCreated(context)
         when (payload.kind) {
             PushNotificationKindUi.VoiceCall, PushNotificationKindUi.VideoCall ->
-                showIncomingCallNotification(context, payload)
+                showIncomingCallNotification(context, payload, accountUserId = accountUserId)
             PushNotificationKindUi.Message, PushNotificationKindUi.Invite ->
-                showMessageNotification(context, payload)
+                showMessageNotification(context, payload, accountUserId = accountUserId)
             PushNotificationKindUi.CallHangup -> Unit
         }
     }
@@ -112,6 +132,7 @@ object MishmishNotificationManager {
         context: Context,
         payload: PushNotificationUi,
         silent: Boolean = false,
+        accountUserId: String? = null,
     ) {
         if (!hasNotificationPermission(context)) return
         NotificationChannels.ensureCreated(context)
@@ -142,6 +163,7 @@ object MishmishNotificationManager {
             isDirect = payload.isDirect,
             messages = snapshot,
             silent = silent,
+            accountUserId = accountUserId,
         )
     }
 
@@ -155,6 +177,7 @@ object MishmishNotificationManager {
         roomId: String,
         roomName: String,
         isDirect: Boolean,
+        accountUserId: String? = null,
     ) {
         if (!hasNotificationPermission(context)) return
         val history = conversationHistory[roomId]
@@ -170,6 +193,7 @@ object MishmishNotificationManager {
             isDirect = isDirect,
             messages = snapshot,
             silent = true,
+            accountUserId = accountUserId,
         )
     }
 
@@ -180,6 +204,7 @@ object MishmishNotificationManager {
         isDirect: Boolean,
         messages: List<CachedMessage>,
         silent: Boolean = false,
+        accountUserId: String? = null,
     ) {
         val selfPerson = Person.Builder().setName("You").setKey("self").build()
         val style = NotificationCompat.MessagingStyle(selfPerson)
@@ -200,11 +225,18 @@ object MishmishNotificationManager {
 
         val notifId = roomNotificationId(roomId)
         val roomUri = Uri.parse("mishmish://room/${Uri.encode(roomId)}")
+        val openNonce = registerPendingRoomOpenPayload(
+            PendingRoomOpenPayload(
+                roomId = roomId,
+                accountUserId = accountUserId?.takeIf { it.isNotBlank() },
+                createdAtMs = System.currentTimeMillis(),
+            ),
+        )
 
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             data = roomUri
-            putExtra(EXTRA_OPEN_ROOM_ID, roomId)
+            putExtra(EXTRA_OPEN_ROOM_NONCE, openNonce)
         }
         val openPendingIntent = PendingIntent.getActivity(
             context,
@@ -222,6 +254,9 @@ object MishmishNotificationManager {
             putExtra(EXTRA_OPEN_ROOM_ID, roomId)
             putExtra(EXTRA_ROOM_NAME, roomName)
             putExtra(EXTRA_IS_DIRECT, isDirect)
+            if (!accountUserId.isNullOrBlank()) {
+                putExtra(EXTRA_ACCOUNT_USER_ID, accountUserId)
+            }
         }
         val replyPendingIntent = PendingIntent.getBroadcast(
             context,
@@ -243,6 +278,9 @@ object MishmishNotificationManager {
             action = ACTION_MARK_READ
             data = roomUri
             putExtra(EXTRA_OPEN_ROOM_ID, roomId)
+            if (!accountUserId.isNullOrBlank()) {
+                putExtra(EXTRA_ACCOUNT_USER_ID, accountUserId)
+            }
         }
         val markReadPendingIntent = PendingIntent.getBroadcast(
             context,
@@ -282,6 +320,7 @@ object MishmishNotificationManager {
         roomName: String,
         isDirect: Boolean,
         replyBody: String,
+        accountUserId: String? = null,
     ) {
         showMessageNotification(
             context = context,
@@ -297,13 +336,16 @@ object MishmishNotificationManager {
                 timestampMs = System.currentTimeMillis(),
             ),
             silent = true,
+            accountUserId = accountUserId,
         )
     }
 
-    fun showIncomingCallNotification(context: Context, payload: PushNotificationUi) {
+    fun showIncomingCallNotification(
+        context: Context,
+        payload: PushNotificationUi,
+        accountUserId: String? = null,
+    ) {
         if (!hasNotificationPermission(context)) return
-        val sframeKey = payload.sframeKey?.trim().orEmpty()
-        if (sframeKey.isEmpty()) return
         NotificationChannels.ensureCreated(context)
 
         val callId = payload.callId?.trim()?.takeIf { it.isNotEmpty() } ?: payload.eventId
@@ -327,9 +369,9 @@ object MishmishNotificationManager {
                 callerName = safeCallerName,
                 isVideo = isVideo,
                 isDirect = payload.isDirect,
-                sframeKey = sframeKey,
                 autoAnswer = false,
                 createdAtMs = System.currentTimeMillis(),
+                accountUserId = accountUserId?.takeIf { it.isNotBlank() },
             ),
         )
         val answerNonce = registerPendingCallPayload(
@@ -341,9 +383,9 @@ object MishmishNotificationManager {
                 callerName = safeCallerName,
                 isVideo = isVideo,
                 isDirect = payload.isDirect,
-                sframeKey = sframeKey,
                 autoAnswer = true,
                 createdAtMs = System.currentTimeMillis(),
+                accountUserId = accountUserId?.takeIf { it.isNotBlank() },
             ),
         )
 
@@ -383,6 +425,9 @@ object MishmishNotificationManager {
             data = Uri.parse("mishmish://call/$encodedCallId/decline")
             putExtra(EXTRA_CALL_ID, callId)
             putExtra(EXTRA_CALL_ROOM_ID, payload.roomId)
+            if (!accountUserId.isNullOrBlank()) {
+                putExtra(EXTRA_ACCOUNT_USER_ID, accountUserId)
+            }
         }
         val declinePendingIntent = PendingIntent.getBroadcast(
             context,
@@ -437,8 +482,36 @@ object MishmishNotificationManager {
         return payload
     }
 
+    internal fun registerPendingRoomOpenPayload(
+        payload: PendingRoomOpenPayload,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String {
+        pruneExpiredPendingRoomOpens(nowMs)
+        // Keep only the latest nonce per room so reposts don't bloat the map
+        pendingRoomOpenPayloads.entries.removeIf { it.value.roomId == payload.roomId }
+        if (pendingRoomOpenPayloads.size >= MAX_PENDING_ROOM_OPENS) {
+            val oldestKey = pendingRoomOpenPayloads.minByOrNull { it.value.createdAtMs }?.key
+            if (oldestKey != null) pendingRoomOpenPayloads.remove(oldestKey)
+        }
+        val nonce = generateCallNonce()
+        pendingRoomOpenPayloads[nonce] = payload
+        return nonce
+    }
+
+    fun consumePendingRoomOpenNonce(
+        nonce: String?,
+        nowMs: Long = System.currentTimeMillis(),
+    ): PendingRoomOpenPayload? {
+        pruneExpiredPendingRoomOpens(nowMs)
+        if (nonce.isNullOrBlank()) return null
+        val payload = pendingRoomOpenPayloads.remove(nonce) ?: return null
+        if (nowMs - payload.createdAtMs > PENDING_ROOM_OPEN_TTL_MS) return null
+        return payload
+    }
+
     fun cancelRoomNotifications(context: Context, roomId: String) {
         conversationHistory.remove(roomId)
+        pendingRoomOpenPayloads.entries.removeIf { it.value.roomId == roomId }
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.cancel(roomNotificationId(roomId))
     }
@@ -465,6 +538,7 @@ object MishmishNotificationManager {
     fun cancelAll(context: Context) {
         conversationHistory.clear()
         pendingCallPayloads.clear()
+        pendingRoomOpenPayloads.clear()
         recentNotifiedEvents.clear()
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.cancelAll()
@@ -503,6 +577,12 @@ object MishmishNotificationManager {
 
     private fun pruneExpiredPendingCalls(nowMs: Long) {
         pendingCallPayloads.entries.removeIf { nowMs - it.value.createdAtMs > PENDING_CALL_TTL_MS }
+    }
+
+    private fun pruneExpiredPendingRoomOpens(nowMs: Long) {
+        pendingRoomOpenPayloads.entries.removeIf {
+            nowMs - it.value.createdAtMs > PENDING_ROOM_OPEN_TTL_MS
+        }
     }
 
     private fun generateCallNonce(): String {

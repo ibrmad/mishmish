@@ -1,7 +1,8 @@
 #[cfg(feature = "matrix-live")]
 use chat_core::matrix::{
-    CallSignalEvent, CallSignalKind, LiveKitJoinInfo, PushNotificationEvent, PushNotificationKind,
-    SyncConnectionState, VerificationEmoji, VerificationStage, VerificationUpdate,
+    CallKeyEvent, CallSignalEvent, CallSignalKind, LiveKitJoinInfo, PushNotificationEvent,
+    PushNotificationKind, SyncConnectionState, VerificationEmoji, VerificationStage,
+    VerificationUpdate,
 };
 use chat_core::models::{
     AlbumLayoutSlot, DirectoryUser, FolderId, FolderSummary, HomeserverInfo, MediaAlbumItem,
@@ -412,6 +413,7 @@ pub struct FfiRoomSummary {
     pub avatar_mxc: Option<String>,
     pub is_direct: bool,
     pub is_encrypted: bool,
+    pub is_invited: bool,
     pub is_pinned: bool,
     pub is_muted: bool,
     pub unread_count: u32,
@@ -429,6 +431,7 @@ impl From<RoomSummary> for FfiRoomSummary {
             avatar_mxc: v.avatar_mxc,
             is_direct: v.is_direct,
             is_encrypted: v.is_encrypted,
+            is_invited: v.is_invited,
             is_pinned: v.is_pinned,
             is_muted: v.is_muted,
             unread_count: v.unread_count,
@@ -534,6 +537,7 @@ pub struct FfiLiveKitJoinInfo {
     pub livekit_url: String,
     pub jwt_token: String,
     pub room_id: String,
+    pub participant_id: String,
 }
 
 #[cfg(feature = "matrix-live")]
@@ -543,6 +547,7 @@ impl From<LiveKitJoinInfo> for FfiLiveKitJoinInfo {
             livekit_url: v.livekit_url,
             jwt_token: v.jwt_token,
             room_id: v.room_id,
+            participant_id: v.participant_id,
         }
     }
 }
@@ -639,7 +644,6 @@ pub struct FfiCallSignalEvent {
     pub caller_name: String,
     pub is_video: bool,
     pub is_direct: bool,
-    pub sframe_key: String,
     pub kind: FfiCallSignalKind,
 }
 
@@ -654,8 +658,47 @@ impl From<CallSignalEvent> for FfiCallSignalEvent {
             caller_name: v.caller_name,
             is_video: v.is_video,
             is_direct: v.is_direct,
-            sframe_key: v.sframe_key,
             kind: v.kind.into(),
+        }
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiCallKeyEvent {
+    pub room_id: String,
+    pub call_id: String,
+    pub sender_id: String,
+    pub participant_id: String,
+    pub key_index: u32,
+    pub key_generation: u64,
+    pub key_base64: String,
+}
+
+impl std::fmt::Debug for FfiCallKeyEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiCallKeyEvent")
+            .field("room_id", &self.room_id)
+            .field("call_id", &self.call_id)
+            .field("sender_id", &self.sender_id)
+            .field("participant_id", &self.participant_id)
+            .field("key_index", &self.key_index)
+            .field("key_generation", &self.key_generation)
+            .field("key_base64", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[cfg(feature = "matrix-live")]
+impl From<CallKeyEvent> for FfiCallKeyEvent {
+    fn from(v: CallKeyEvent) -> Self {
+        Self {
+            room_id: v.room_id,
+            call_id: v.call_id,
+            sender_id: v.sender_id,
+            participant_id: v.participant_id,
+            key_index: v.key_index,
+            key_generation: v.key_generation,
+            key_base64: v.key_base64,
         }
     }
 }
@@ -693,7 +736,6 @@ pub struct FfiPushNotification {
     pub is_direct: bool,
     pub kind: FfiPushNotificationKind,
     pub call_id: Option<String>,
-    pub sframe_key: Option<String>,
     pub timestamp_ms: i64,
 }
 
@@ -710,7 +752,6 @@ impl From<PushNotificationEvent> for FfiPushNotification {
             is_direct: v.is_direct,
             kind: v.kind.into(),
             call_id: v.call_id,
-            sframe_key: v.sframe_key,
             timestamp_ms: v.timestamp_ms,
         }
     }

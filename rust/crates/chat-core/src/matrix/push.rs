@@ -18,11 +18,12 @@ use url::Url;
 
 use crate::error::{ChatError, ChatResult};
 
-use super::{LiveMatrixSession, build_http_client, normalize_homeserver_url};
+use super::{LiveMatrixSession, build_http_client, normalize_homeserver_url, read_bounded_bytes};
 
 const CALL_SIGNAL_EVENT_TYPE: &str = "dev.chat.call.signal";
 const MAX_CALL_SIGNAL_AGE_MS: u64 = 60_000;
 const MAX_LIVE_NOTIFICATION_AGE_MS: u64 = 120_000;
+const MAX_UP_DISCOVERY_BODY_BYTES: usize = 64 * 1024;
 const DEFAULT_UNIFIEDPUSH_MATRIX_GATEWAY: &str =
     "https://matrix.gateway.unifiedpush.org/_matrix/push/v1/notify";
 
@@ -48,7 +49,6 @@ pub struct PushNotificationEvent {
     pub is_direct: bool,
     pub kind: PushNotificationKind,
     pub call_id: Option<String>,
-    pub sframe_key: Option<String>,
     pub timestamp_ms: i64,
 }
 
@@ -352,7 +352,6 @@ async fn build_live_notification_event(
         is_direct,
         kind: PushNotificationKind::Message,
         call_id: None,
-        sframe_key: None,
         timestamp_ms,
     }
 }
@@ -404,7 +403,7 @@ async fn discover_unifiedpush_gateway(endpoint: &Url) -> String {
 
     if let Ok(resp) = http.get(&candidate).send().await
         && resp.status().is_success()
-        && let Ok(bytes) = resp.bytes().await
+        && let Ok(bytes) = read_bounded_bytes(resp, MAX_UP_DISCOVERY_BODY_BYTES).await
         && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
         && json
             .get("unifiedpush")
@@ -463,7 +462,6 @@ fn map_notification_item(
 
     let mut kind = PushNotificationKind::Message;
     let mut call_id = None;
-    let mut sframe_key = None;
     let mut timestamp_ms: i64 = 0;
 
     let body = match &item.event {
@@ -486,7 +484,6 @@ fn map_notification_item(
                 now_ms,
                 &mut kind,
                 &mut call_id,
-                &mut sframe_key,
             )?
         }
     };
@@ -501,7 +498,6 @@ fn map_notification_item(
         is_direct: item.is_direct_message_room,
         kind,
         call_id,
-        sframe_key,
         timestamp_ms,
     })
 }
@@ -515,7 +511,6 @@ fn extract_timeline_notification_body(
     now_ms: u64,
     kind: &mut PushNotificationKind,
     call_id: &mut Option<String>,
-    sframe_key: &mut Option<String>,
 ) -> Option<String> {
     if let AnySyncTimelineEvent::MessageLike(msg_like) = ev {
         match msg_like {
@@ -539,7 +534,6 @@ fn extract_timeline_notification_body(
             CallSignalPush::Ring {
                 call_id: id,
                 is_video,
-                sframe_key: key,
             } => {
                 *kind = if is_video {
                     PushNotificationKind::VideoCall
@@ -547,7 +541,6 @@ fn extract_timeline_notification_body(
                     PushNotificationKind::VoiceCall
                 };
                 *call_id = Some(id);
-                *sframe_key = Some(key);
                 Some(if is_video {
                     "Incoming video call".to_string()
                 } else {
@@ -571,7 +564,6 @@ enum CallSignalPush {
     Ring {
         call_id: String,
         is_video: bool,
-        sframe_key: String,
     },
     Hangup {
         call_id: String,
@@ -614,14 +606,6 @@ fn classify_call_signal_push(
             else {
                 return CallSignalPush::Suppress;
             };
-            let Some(sframe_key) = content
-                .get("sframe_key")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return CallSignalPush::Suppress;
-            };
             let is_video = content
                 .get("is_video")
                 .and_then(serde_json::Value::as_bool)
@@ -629,7 +613,6 @@ fn classify_call_signal_push(
             CallSignalPush::Ring {
                 call_id: call_id.to_string(),
                 is_video,
-                sframe_key: sframe_key.to_string(),
             }
         }
         "hangup" => {
@@ -684,8 +667,7 @@ mod tests {
             "content": {
                 "kind": "ring",
                 "call_id": "call-42",
-                "is_video": true,
-                "sframe_key": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU="
+                "is_video": true
             }
         });
 
@@ -694,7 +676,6 @@ mod tests {
             CallSignalPush::Ring {
                 call_id: "call-42".to_string(),
                 is_video: true,
-                sframe_key: "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU=".to_string(),
             }
         );
 

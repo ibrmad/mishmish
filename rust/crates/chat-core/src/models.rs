@@ -27,6 +27,7 @@ pub struct RoomSummary {
     pub avatar_mxc: Option<String>,
     pub is_direct: bool,
     pub is_encrypted: bool,
+    pub is_invited: bool,
     pub is_pinned: bool,
     pub is_muted: bool,
     pub parent_space_ids: Vec<String>,

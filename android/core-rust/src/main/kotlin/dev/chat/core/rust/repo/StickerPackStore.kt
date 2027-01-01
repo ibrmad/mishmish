@@ -114,16 +114,22 @@ object StickerPackStore {
         val packsArr = root.optJSONArray("dev.chat.packs")
         if (packsArr != null && packsArr.length() > 0) {
             val result = mutableListOf<StickerPackUi>()
+            val seenPackIds = mutableSetOf<String>()
             for (i in 0 until packsArr.length()) {
                 val pObj = packsArr.optJSONObject(i) ?: continue
+                val packId = pObj.optString("pack_id", "custom_$i").ifBlank { "custom_$i" }
+                if (!seenPackIds.add(packId)) continue
                 val stickersArr = pObj.optJSONArray("stickers") ?: JSONArray()
                 val stickers = mutableListOf<StickerUi>()
+                val seenShortcodes = mutableSetOf<String>()
                 for (j in 0 until stickersArr.length()) {
                     val sObj = stickersArr.optJSONObject(j) ?: continue
                     val url = sObj.optString("url")
-                    if (url.isBlank()) continue
+                    if (!url.startsWith("mxc://")) continue
+                    val shortcode = sObj.optString("shortcode", "st_$j").ifBlank { "st_$j" }
+                    if (!seenShortcodes.add(shortcode)) continue
                     stickers += StickerUi(
-                        shortcode = sObj.optString("shortcode", "st_$j"),
+                        shortcode = shortcode,
                         emoji = sObj.optString("emoji", "⭐"),
                         label = sObj.optString("label", "Sticker"),
                         mxcUri = url,
@@ -132,7 +138,7 @@ object StickerPackStore {
                     )
                 }
                 result += StickerPackUi(
-                    packId = pObj.optString("pack_id", "custom_$i"),
+                    packId = packId,
                     displayName = pObj.optString("display_name", "My Stickers"),
                     iconEmoji = pObj.optString("icon_emoji", "✨"),
                     stickers = stickers.toImmutableList(),

@@ -10,7 +10,7 @@ mod verification;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -32,14 +32,15 @@ use url::Url;
 
 use crate::error::{ChatError, ChatResult};
 use crate::models::{HomeserverInfo, SearchHit};
-use crate::search::{IndexUpsert, LocalSearchIndex};
+use crate::search::{LocalSearchIndex, SearchCommand};
 
 pub use push::{PushNotificationEvent, PushNotificationKind};
-pub use rtc::{CallSignalEvent, CallSignalKind, LiveKitJoinInfo};
+pub use rtc::{CallKeyEvent, CallSignalEvent, CallSignalKind, LiveKitJoinInfo};
 pub use sync::SyncConnectionState;
 pub use verification::{VerificationEmoji, VerificationStage, VerificationUpdate};
 
-pub(super) type SearchDeltaBatch = (Vec<IndexUpsert>, Vec<String>);
+pub(super) const MAX_JSON_RESPONSE_BYTES: usize = 256 * 1024; // 256 KiB cap for discovery & RTC JSON
+const SEARCH_WRITER_QUEUE_CAPACITY: usize = 256;
 
 /// Serializable session payload persisted securely by the native OS (Android Keystore / iOS Keychain).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,9 +58,10 @@ pub struct LiveMatrixSession {
     http_client: matrix_sdk::reqwest::Client,
     media_cache_dir: PathBuf,
     search_index: Arc<Mutex<LocalSearchIndex>>,
-    search_writer_tx: mpsc::UnboundedSender<SearchDeltaBatch>,
+    search_writer_tx: mpsc::Sender<SearchCommand>,
     timelines: tokio::sync::Mutex<HashMap<String, Arc<Timeline>>>,
-    active_room_id: Arc<Mutex<Option<String>>>,
+    active_room_id: Arc<Mutex<Option<(String, u64)>>>,
+    active_room_gen: AtomicU64,
     live_unread_counts: Arc<Mutex<HashMap<String, u32>>>,
     unread_tx: Arc<watch::Sender<u64>>,
     rt_handle: Handle,
@@ -113,16 +115,16 @@ impl LiveMatrixSession {
         let well_known_url = format!("{base_url}/.well-known/matrix/client");
         if let Ok(resp) = http.get(&well_known_url).send().await
             && resp.status().is_success()
-            && let Ok(bytes) = resp.bytes().await
+            && let Ok(bytes) = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES).await
             && let Ok(wk) = serde_json::from_slice::<serde_json::Value>(&bytes)
         {
             if let Some(hs) = wk
                 .get("m.homeserver")
                 .and_then(|v| v.get("base_url"))
                 .and_then(serde_json::Value::as_str)
-                && normalize_homeserver_url(hs).is_ok()
+                && let Ok(resolved) = normalize_homeserver_url(hs)
             {
-                base_url = hs.trim_end_matches('/').to_string();
+                base_url = resolved.as_str().trim_end_matches('/').to_string();
             }
             oidc_issuer = wk
                 .get("org.matrix.msc2965.authentication")
@@ -158,10 +160,7 @@ impl LiveMatrixSession {
                 versions_resp.status()
             )));
         }
-        let versions_bytes = versions_resp
-            .bytes()
-            .await
-            .map_err(|e| ChatError::Network(e.to_string()))?;
+        let versions_bytes = read_bounded_bytes(versions_resp, MAX_JSON_RESPONSE_BYTES).await?;
         let versions_json: serde_json::Value = serde_json::from_slice(&versions_bytes)
             .map_err(|e| ChatError::Protocol(format!("invalid versions JSON: {e}")))?;
 
@@ -245,22 +244,35 @@ impl LiveMatrixSession {
             let _ = tokio::fs::remove_file(&legacy).await;
         }
         let search_index = Arc::new(Mutex::new(LocalSearchIndex::open_in_memory()?));
-        let (search_writer_tx, mut search_writer_rx) = mpsc::unbounded_channel::<SearchDeltaBatch>();
+        let (search_writer_tx, mut search_writer_rx) =
+            mpsc::channel::<SearchCommand>(SEARCH_WRITER_QUEUE_CAPACITY);
         let rt_handle = Handle::current();
         {
             let writer_index = Arc::clone(&search_index);
             rt_handle.spawn_blocking(move || {
-                while let Some((upserts, removals)) = search_writer_rx.blocking_recv() {
+                while let Some(cmd) = search_writer_rx.blocking_recv() {
                     if let Ok(mut guard) = writer_index.lock() {
-                        let _ = guard.apply_batch(&upserts, &removals);
+                        let res = match cmd {
+                            SearchCommand::Batch { upserts, removals } => {
+                                guard.apply_batch(&upserts, &removals)
+                            }
+                            SearchCommand::RemoveRoom(room_id) => guard.remove_room(&room_id),
+                        };
+                        if let Err(err) = res {
+                            tracing::warn!("in-memory FTS update failed: {err}");
+                        }
                     }
                 }
             });
         }
 
-        let http_client = build_http_client(Duration::from_secs(10), Some(Duration::from_secs(15)))?;
+        // Dedicated non-redirecting client for MatrixRTC OpenID token exchange (/sfu/get)
+        let http_client = build_http_client_no_redirects(
+            Duration::from_secs(10),
+            Some(Duration::from_secs(15)),
+        )?;
 
-        let active_room_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let active_room_id: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
         let live_unread_counts: Arc<Mutex<HashMap<String, u32>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (unread_tx_raw, _) = watch::channel(0_u64);
@@ -287,6 +299,7 @@ impl LiveMatrixSession {
             search_writer_tx,
             timelines: tokio::sync::Mutex::new(HashMap::new()),
             active_room_id,
+            active_room_gen: AtomicU64::new(0),
             live_unread_counts,
             unread_tx,
             rt_handle,
@@ -368,7 +381,7 @@ pub(super) async fn resolve_homeserver_url(raw_server: &str) -> ChatResult<Url> 
         );
         if let Ok(resp) = http.get(&wk_url).send().await
             && resp.status().is_success()
-            && let Ok(bytes) = resp.bytes().await
+            && let Ok(bytes) = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES).await
             && let Ok(wk) = serde_json::from_slice::<serde_json::Value>(&bytes)
             && let Some(hs) = wk
                 .get("m.homeserver")
@@ -417,23 +430,99 @@ pub(super) async fn build_client(
 /// Builds a `reqwest::Client` backed by `rustls-webpki` and Mozilla's compiled-in root CA
 /// bundle (`webpki-root-certs`). Avoids Android's `PKIXRevocationChecker` false-positive
 /// revocation errors when cleartext HTTP CRL/OCSP fetches are blocked by `network_security_config`.
+///
+/// Transport security invariants:
+/// - In release builds (`!cfg!(debug_assertions)`), enforces `https_only(true)`.
+/// - Redirects are capped at 3 hops and never allow an `https://` origin to downgrade to `http://`.
 pub(super) fn build_http_client(
     connect_timeout: Duration,
     request_timeout: Option<Duration>,
 ) -> ChatResult<matrix_sdk::reqwest::Client> {
+    build_http_client_inner(connect_timeout, request_timeout, true)
+}
+
+/// Builds a hardened `reqwest::Client` that refuses all HTTP redirects (used for `OpenID` token
+/// POST requests to `lk-jwt-service` so credentials are never redirected to another host/scheme).
+pub(super) fn build_http_client_no_redirects(
+    connect_timeout: Duration,
+    request_timeout: Option<Duration>,
+) -> ChatResult<matrix_sdk::reqwest::Client> {
+    build_http_client_inner(connect_timeout, request_timeout, false)
+}
+
+fn build_http_client_inner(
+    connect_timeout: Duration,
+    request_timeout: Option<Duration>,
+    allow_redirects: bool,
+) -> ChatResult<matrix_sdk::reqwest::Client> {
+    use matrix_sdk::reqwest::redirect::Policy;
+
     let root_certs: Vec<matrix_sdk::reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()
         .filter_map(|der| matrix_sdk::reqwest::Certificate::from_der(der.as_ref()).ok())
         .collect();
+    let redirect_policy = if allow_redirects {
+        Policy::custom(|attempt| {
+            if attempt.previous().len() >= 3 {
+                return attempt.error("too many HTTP redirects");
+            }
+            let target_scheme = attempt.url().scheme();
+            let came_from_https = attempt.previous().iter().any(|u| u.scheme() == "https");
+            if (!cfg!(debug_assertions) || came_from_https) && target_scheme != "https" {
+                return attempt.error("refusing redirect to non-HTTPS URL");
+            }
+            attempt.follow()
+        })
+    } else {
+        Policy::none()
+    };
+
     let mut builder = matrix_sdk::reqwest::Client::builder()
         .connect_timeout(connect_timeout)
-        .tls_certs_only(root_certs);
+        .tls_certs_only(root_certs)
+        .redirect(redirect_policy);
+    if !cfg!(debug_assertions) {
+        builder = builder.https_only(true);
+    }
     if let Some(timeout) = request_timeout {
         builder = builder.timeout(timeout);
     }
     builder
         .build()
         .map_err(|e| ChatError::Network(format_error_chain(&e)))
+}
+
+/// Streams an HTTP response body into memory while enforcing a hard `max_bytes` ceiling so
+/// untrusted discovery or RTC endpoints cannot exhaust client memory.
+pub(super) async fn read_bounded_bytes(
+    mut resp: matrix_sdk::reqwest::Response,
+    max_bytes: usize,
+) -> ChatResult<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(ChatError::Protocol(format!(
+            "HTTP response too large ({len} bytes > {max_bytes} byte limit)"
+        )));
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .map_or(0, |l| l.min(max_bytes));
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ChatError::Network(format_error_chain(&e)))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ChatError::Protocol(format!(
+                "HTTP response exceeded {max_bytes} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 fn format_error_chain(err: &dyn std::error::Error) -> String {
@@ -448,7 +537,7 @@ fn format_error_chain(err: &dyn std::error::Error) -> String {
 
 fn install_live_unread_trackers(
     client: &Client,
-    active_room_id: Arc<Mutex<Option<String>>>,
+    active_room_id: Arc<Mutex<Option<(String, u64)>>>,
     live_unread_counts: Arc<Mutex<HashMap<String, u32>>>,
     unread_tx: Arc<watch::Sender<u64>>,
 ) {
@@ -500,7 +589,7 @@ fn record_live_unread(
     sender: &str,
     ev_ms: u64,
     room_id: &str,
-    active_room_id: &Mutex<Option<String>>,
+    active_room_id: &Mutex<Option<(String, u64)>>,
     live_unread_counts: &Mutex<HashMap<String, u32>>,
     unread_tx: &watch::Sender<u64>,
 ) {
@@ -515,7 +604,7 @@ fn record_live_unread(
     }
     let is_open = active_room_id
         .lock()
-        .is_ok_and(|g| g.as_deref() == Some(room_id));
+        .is_ok_and(|g| g.as_ref().is_some_and(|(rid, _)| rid == room_id));
     if !is_open {
         if let Ok(mut map) = live_unread_counts.lock() {
             *map.entry(room_id.to_string()).or_insert(0) += 1;

@@ -48,6 +48,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -122,9 +123,9 @@ fun TimelineScreen(
         }
     }
 
-    DisposableEffect(room.roomId) {
+    LifecycleStartEffect(room.roomId) {
         repository.startObservingRoom(room.roomId)
-        onDispose {
+        onStopOrDispose {
             recorderController.finish(send = false)
             playbackController.stop()
             repository.setTyping(room.roomId, false)

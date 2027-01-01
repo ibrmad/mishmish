@@ -84,4 +84,37 @@ class StickerPackStoreTest {
         val afterRemove = StickerPackStore.removeSticker(withSticker, "p1", "s1")
         assertTrue(afterRemove.first().stickers.isEmpty())
     }
+
+    @Test
+    fun customPacksRejectNonMxcUrlsAndDuplicateIds() {
+        val maliciousJson = """
+            {
+              "dev.chat.packs": [
+                {
+                  "pack_id": "p1",
+                  "display_name": "Custom",
+                  "stickers": [
+                    { "shortcode": "ok", "url": "mxc://mishmi.sh/good1" },
+                    { "shortcode": "ok", "url": "mxc://mishmi.sh/dup" },
+                    { "shortcode": "local_file", "url": "file:///data/data/sh.mishmi.app/secret.png" },
+                    { "shortcode": "provider", "url": "content://com.example/secret" },
+                    { "shortcode": "http_url", "url": "https://evil.example/a.png" }
+                  ]
+                },
+                {
+                  "pack_id": "p1",
+                  "display_name": "Duplicate Pack",
+                  "stickers": [
+                    { "shortcode": "x", "url": "mxc://mishmi.sh/ignored" }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val decoded = StickerPackStore.parseCustomPacksJson(maliciousJson)
+        assertEquals(1, decoded.size)
+        assertEquals(1, decoded.first().stickers.size)
+        assertEquals("mxc://mishmi.sh/good1", decoded.first().stickers.first().mxcUri)
+    }
 }

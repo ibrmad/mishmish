@@ -1,5 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use matrix_sdk::room::edit::EditedContent;
@@ -22,11 +24,49 @@ use crate::models::{
     MediaInfo, MessageContent, RawTimelineMessage, ReactionBadge, ReplyPreview, SendState,
     SpanKind, StyledSpan, TimelineRow,
 };
-use crate::search::IndexUpsert;
+use crate::search::{IndexUpsert, SearchCommand};
 use crate::stickers::classify_sticker_format;
 
-use super::{LiveMatrixSession, SearchDeltaBatch};
+use super::LiveMatrixSession;
 use super::media::{extract_media_source, extract_sticker_source};
+
+const MAX_TIMELINE_PAGE_LIMIT: u16 = 200;
+const DIFF_COALESCE_WINDOW: Duration = Duration::from_millis(16);
+const MAX_COALESCED_DIFF_BATCHES: usize = 8;
+
+struct ActiveRoomGuard {
+    active: Arc<Mutex<Option<(String, u64)>>>,
+    room_id: String,
+    generation: u64,
+}
+
+impl Drop for ActiveRoomGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.active.lock()
+            && g.as_ref().is_some_and(|(rid, generation)| {
+                rid == &self.room_id && *generation == self.generation
+            })
+        {
+            *g = None;
+        }
+    }
+}
+
+/// Pointer-keyed cache of mapped `TimelineItem`s so unchanged items across persistent
+/// `eyeball_im::Vector<Arc<TimelineItem>>` diffs never re-run HTML parsing or field mapping.
+struct TimelineProjectionCache {
+    is_encrypted_room: bool,
+    entries: HashMap<usize, (Arc<TimelineItem>, Option<RawTimelineMessage>)>,
+}
+
+impl TimelineProjectionCache {
+    fn new(is_encrypted_room: bool) -> Self {
+        Self {
+            is_encrypted_room,
+            entries: HashMap::new(),
+        }
+    }
+}
 
 impl LiveMatrixSession {
     /// Subscribes to a room's live `Timeline` stream with real-time local echoes, remote messages,
@@ -46,6 +86,7 @@ impl LiveMatrixSession {
                 .await;
         }
 
+        let room = self.get_joined_room(room_id_str)?;
         let timeline = self.get_or_create_timeline(room_id_str).await?;
         let (mut items, mut diff_stream) = timeline.subscribe().await;
 
@@ -53,22 +94,37 @@ impl LiveMatrixSession {
         let search_writer_tx = self.search_writer_tx.clone();
         let room_id_owned = room_id_str.to_string();
         let mut indexed_bodies: HashMap<String, String> = HashMap::new();
+        let mut emitted_removals: HashSet<String> = HashSet::new();
+        let mut proj_cache = TimelineProjectionCache::new(room.encryption_state().is_encrypted());
 
         // Emit cached items immediately (<50ms) before any network pagination
         let (initial_rows, upserts, removals) = project_timeline_items(
             &items,
             own_user_id.as_deref(),
             &room_id_owned,
+            room.encryption_state().is_encrypted(),
             &mut indexed_bodies,
+            &mut emitted_removals,
+            &mut proj_cache,
         );
         let mut last_read_event_id = initial_rows.first().and_then(|r| r.event_id.clone());
-        flush_search_deltas(&search_writer_tx, upserts, removals);
+        flush_search_deltas(&search_writer_tx, upserts, removals).await;
         on_update(initial_rows);
 
-        // Mark room active & clear live unread count immediately
-        if let Ok(mut active) = self.active_room_id.lock() {
-            *active = Some(room_id_owned.clone());
-        }
+        // Mark room active with a unique generation token while holding the mutex, and construct
+        // ActiveRoomGuard BEFORE spawning so even a pre-poll abort drops and cleans up active_room_id.
+        let active_gen = if let Ok(mut active) = self.active_room_id.lock() {
+            let next_gen = self.active_room_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            *active = Some((room_id_owned.clone(), next_gen));
+            next_gen
+        } else {
+            self.active_room_gen.fetch_add(1, Ordering::Relaxed) + 1
+        };
+        let active_guard = ActiveRoomGuard {
+            active: Arc::clone(&self.active_room_id),
+            room_id: room_id_owned.clone(),
+            generation: active_gen,
+        };
         if let Ok(mut counts) = self.live_unread_counts.lock() {
             counts.remove(&room_id_owned);
         }
@@ -91,38 +147,34 @@ impl LiveMatrixSession {
         }
 
         let tl_live = Arc::clone(&timeline);
-        let active_guard_ref = Arc::clone(&self.active_room_id);
-        let guard_room_id = room_id_owned.clone();
         let handle = self.rt_handle.spawn(async move {
-            struct ActiveRoomGuard {
-                active: Arc<Mutex<Option<String>>>,
-                room_id: String,
-            }
-            impl Drop for ActiveRoomGuard {
-                fn drop(&mut self) {
-                    if let Ok(mut g) = self.active.lock()
-                        && g.as_deref() == Some(self.room_id.as_str())
-                    {
-                        *g = None;
-                    }
-                }
-            }
-            let _guard = ActiveRoomGuard {
-                active: active_guard_ref,
-                room_id: guard_room_id,
-            };
+            let _guard = active_guard;
 
             while let Some(diffs) = diff_stream.next().await {
                 for diff in diffs {
                     diff.apply(&mut items);
                 }
+                // Coalesce rapid diff bursts (<=16ms / 1 frame) to avoid redundant FFI projections
+                for _ in 0..MAX_COALESCED_DIFF_BATCHES {
+                    match tokio::time::timeout(DIFF_COALESCE_WINDOW, diff_stream.next()).await {
+                        Ok(Some(more_diffs)) => {
+                            for diff in more_diffs {
+                                diff.apply(&mut items);
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
                 let (rows, upserts, removals) = project_timeline_items(
                     &items,
                     own_user_id.as_deref(),
                     &room_id_owned,
+                    room.encryption_state().is_encrypted(),
                     &mut indexed_bodies,
+                    &mut emitted_removals,
+                    &mut proj_cache,
                 );
-                flush_search_deltas(&search_writer_tx, upserts, removals);
+                flush_search_deltas(&search_writer_tx, upserts, removals).await;
                 let newest_event_id = rows.first().and_then(|r| r.event_id.clone());
                 on_update(rows);
                 // Only send a read receipt when a genuinely new remote event arrives
@@ -138,30 +190,45 @@ impl LiveMatrixSession {
 
     /// Requests older messages in a room; the active `subscribe_timeline` listener receives them automatically.
     pub async fn paginate_room_backwards(&self, room_id_str: &str, limit: u16) -> ChatResult<bool> {
+        let clamped_limit = limit.clamp(1, MAX_TIMELINE_PAGE_LIMIT);
         let timeline = self.get_or_create_timeline(room_id_str).await?;
         timeline
-            .paginate_backwards(limit)
+            .paginate_backwards(clamped_limit)
             .await
             .map_err(|e| ChatError::Network(e.to_string()))
     }
 
     /// One-shot timeline snapshot (used primarily by tests; live UI should use `subscribe_timeline`).
     pub async fn load_room_timeline(&self, room_id_str: &str, limit: u16) -> ChatResult<Vec<TimelineRow>> {
+        let clamped_limit = limit.clamp(1, MAX_TIMELINE_PAGE_LIMIT);
         let timeline = self.get_or_create_timeline(room_id_str).await?;
         let (mut items, _) = timeline.subscribe().await;
 
-        if items.len() < usize::from(limit) {
-            let _ = timeline.paginate_backwards(limit).await;
+        if items.len() < usize::from(clamped_limit) {
+            let _ = timeline.paginate_backwards(clamped_limit).await;
             let (refreshed, _) = timeline.subscribe().await;
             items = refreshed;
         }
 
+        let room = self.get_joined_room(room_id_str)?;
+        let is_encrypted_room = room.encryption_state().is_encrypted();
         let own_user_id = self.client.user_id().map(ToString::to_string);
         let mut indexed = HashMap::new();
-        let (rows, upserts, removals) =
-            project_timeline_items(&items, own_user_id.as_deref(), room_id_str, &mut indexed);
-        if let Ok(mut guard) = self.search_index.lock() {
-            let _ = guard.apply_batch(&upserts, &removals);
+        let mut emitted_removals = HashSet::new();
+        let mut proj_cache = TimelineProjectionCache::new(is_encrypted_room);
+        let (rows, upserts, removals) = project_timeline_items(
+            &items,
+            own_user_id.as_deref(),
+            room_id_str,
+            is_encrypted_room,
+            &mut indexed,
+            &mut emitted_removals,
+            &mut proj_cache,
+        );
+        if let Ok(mut guard) = self.search_index.lock()
+            && let Err(err) = guard.apply_batch(&upserts, &removals)
+        {
+            tracing::warn!("in-memory FTS snapshot update failed: {err}");
         }
         Ok(rows)
     }
@@ -290,55 +357,62 @@ impl LiveMatrixSession {
     }
 }
 
-fn flush_search_deltas(
-    search_writer_tx: &mpsc::UnboundedSender<SearchDeltaBatch>,
+async fn flush_search_deltas(
+    search_writer_tx: &mpsc::Sender<SearchCommand>,
     upserts: Vec<IndexUpsert>,
     removals: Vec<String>,
 ) {
     if upserts.is_empty() && removals.is_empty() {
         return;
     }
-    let _ = search_writer_tx.send((upserts, removals));
+    if search_writer_tx
+        .send(SearchCommand::Batch { upserts, removals })
+        .await
+        .is_err()
+    {
+        tracing::warn!("in-memory FTS writer channel closed; search delta not applied");
+    }
 }
 
 fn project_timeline_items(
     items: &matrix_sdk_ui::eyeball_im::Vector<Arc<TimelineItem>>,
     own_user_id: Option<&str>,
     room_id: &str,
+    is_encrypted_room: bool,
     indexed_bodies: &mut HashMap<String, String>,
+    emitted_removals: &mut HashSet<String>,
+    cache: &mut TimelineProjectionCache,
 ) -> (Vec<TimelineRow>, Vec<IndexUpsert>, Vec<String>) {
+    if cache.is_encrypted_room != is_encrypted_room {
+        cache.is_encrypted_room = is_encrypted_room;
+        cache.entries.clear();
+    }
+
     let mut raw_messages = Vec::with_capacity(items.len());
     let mut upserts = Vec::new();
     let mut removals = Vec::new();
+    let mut next_cache = HashMap::with_capacity(items.len());
 
     for item in items {
-        if let Some(raw) = map_timeline_item(item, own_user_id) {
-            if let Some(event_id) = raw.event_id.as_ref() {
-                match &raw.content {
-                    MessageContent::Text { plain_body, .. } => {
-                        let needs_upsert = indexed_bodies
-                            .get(event_id)
-                            .is_none_or(|prev| prev != plain_body);
-                        if needs_upsert {
-                            indexed_bodies.insert(event_id.clone(), plain_body.clone());
-                            upserts.push(IndexUpsert {
-                                room_id: room_id.to_string(),
-                                event_id: event_id.clone(),
-                                sender_name: raw.sender_name.clone(),
-                                timestamp_ms: raw.timestamp_ms,
-                                body: plain_body.clone(),
-                            });
-                        }
-                    }
-                    MessageContent::Redacted if indexed_bodies.remove(event_id).is_some() => {
-                        removals.push(event_id.clone());
-                    }
-                    _ => {}
-                }
-            }
-            raw_messages.push(raw);
+        let ptr_key = Arc::as_ptr(item) as usize;
+        let mapped = match cache.entries.get(&ptr_key) {
+            Some((cached_arc, cached_val)) if Arc::ptr_eq(cached_arc, item) => cached_val.clone(),
+            _ => map_timeline_item(item, own_user_id, is_encrypted_room),
+        };
+        if let Some(ref raw) = mapped {
+            record_search_delta(
+                raw,
+                room_id,
+                indexed_bodies,
+                emitted_removals,
+                &mut upserts,
+                &mut removals,
+            );
+            raw_messages.push(raw.clone());
         }
+        next_cache.insert(ptr_key, (Arc::clone(item), mapped));
     }
+    cache.entries = next_cache;
 
     let mut rows = reduce_timeline(&raw_messages);
     // Reverse so index 0 is newest for Android LazyColumn(reverseLayout = true)
@@ -346,10 +420,51 @@ fn project_timeline_items(
     (rows, upserts, removals)
 }
 
+fn record_search_delta(
+    raw: &RawTimelineMessage,
+    room_id: &str,
+    indexed_bodies: &mut HashMap<String, String>,
+    emitted_removals: &mut HashSet<String>,
+    upserts: &mut Vec<IndexUpsert>,
+    removals: &mut Vec<String>,
+) {
+    let Some(event_id) = raw.event_id.as_ref() else {
+        return;
+    };
+    match &raw.content {
+        MessageContent::Text { plain_body, .. } => {
+            emitted_removals.remove(event_id);
+            let needs_upsert = indexed_bodies
+                .get(event_id)
+                .is_none_or(|prev| prev != plain_body);
+            if needs_upsert {
+                indexed_bodies.insert(event_id.clone(), plain_body.clone());
+                upserts.push(IndexUpsert {
+                    room_id: room_id.to_string(),
+                    event_id: event_id.clone(),
+                    sender_name: raw.sender_name.clone(),
+                    timestamp_ms: raw.timestamp_ms,
+                    body: plain_body.clone(),
+                });
+            }
+        }
+        MessageContent::Redacted => {
+            // Always emit a removal on first sight per subscription so redactions arriving after
+            // unsubscribe/resubscribe still purge rows indexed by an earlier subscription.
+            indexed_bodies.remove(event_id);
+            if emitted_removals.insert(event_id.clone()) {
+                removals.push(event_id.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn map_timeline_item(
     item: &TimelineItem,
     own_user_id: Option<&str>,
+    is_encrypted_room: bool,
 ) -> Option<RawTimelineMessage> {
     let event = item.as_event()?;
 
@@ -410,32 +525,39 @@ fn map_timeline_item(
                 }
             });
 
+            let require_encrypted_media = is_encrypted_room && event.event_id().is_some();
             let mapped = match &msg_like.kind {
-                MsgLikeKind::Message(msg) => map_message_type(msg.msgtype(), msg.is_edited()),
+                MsgLikeKind::Message(msg) => {
+                    map_message_type(msg.msgtype(), msg.is_edited(), require_encrypted_media)
+                }
                 MsgLikeKind::Sticker(sticker) => {
                     let s = sticker.content();
                     let (mxc_uri, encrypted_file_json) = extract_sticker_source(&s.source);
-                    let mime = s
-                        .info
-                        .mimetype
-                        .clone()
-                        .unwrap_or_else(|| "image/webp".to_string());
-                    let format = classify_sticker_format(&mime);
-                    MessageContent::Sticker {
-                        body: s.body.clone(),
-                        media: MediaInfo {
-                            mxc_uri,
-                            encrypted_file_json,
-                            mime_type: mime,
-                            width: s.info.width.and_then(|u| u32::try_from(u).ok()),
-                            height: s.info.height.and_then(|u| u32::try_from(u).ok()),
-                            size_bytes: s.info.size.map(u64::from),
-                            blurhash: s.info.blurhash.clone(),
-                            thumbnail_mxc: None,
-                            duration_ms: None,
-                        },
-                        format,
-                        pack_room_id: None,
+                    if require_encrypted_media && encrypted_file_json.is_none() {
+                        blocked_unencrypted_media_placeholder()
+                    } else {
+                        let mime = s
+                            .info
+                            .mimetype
+                            .clone()
+                            .unwrap_or_else(|| "image/webp".to_string());
+                        let format = classify_sticker_format(&mime);
+                        MessageContent::Sticker {
+                            body: s.body.clone(),
+                            media: MediaInfo {
+                                mxc_uri,
+                                encrypted_file_json,
+                                mime_type: mime,
+                                width: s.info.width.and_then(|u| u32::try_from(u).ok()),
+                                height: s.info.height.and_then(|u| u32::try_from(u).ok()),
+                                size_bytes: s.info.size.map(u64::from),
+                                blurhash: s.info.blurhash.clone(),
+                                thumbnail_mxc: None,
+                                duration_ms: None,
+                            },
+                            format,
+                            pack_room_id: None,
+                        }
                     }
                 }
                 MsgLikeKind::Redacted => MessageContent::Redacted,
@@ -471,8 +593,25 @@ fn map_timeline_item(
     })
 }
 
+fn blocked_unencrypted_media_placeholder() -> MessageContent {
+    let text = "Unencrypted media blocked in this private chat".to_string();
+    MessageContent::Text {
+        plain_body: text.clone(),
+        spans: vec![StyledSpan {
+            text,
+            kind: SpanKind::Plain,
+            href: None,
+        }],
+        is_edited: false,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
-fn map_message_type(msgtype: &MessageType, is_edited: bool) -> MessageContent {
+fn map_message_type(
+    msgtype: &MessageType,
+    is_edited: bool,
+    require_encrypted_media: bool,
+) -> MessageContent {
     match msgtype {
         MessageType::Text(t) => {
             let spans = t.formatted.as_ref().map_or_else(
@@ -502,6 +641,9 @@ fn map_message_type(msgtype: &MessageType, is_edited: bool) -> MessageContent {
         },
         MessageType::Image(img) => {
             let (mxc_uri, encrypted_file_json) = extract_media_source(&img.source);
+            if require_encrypted_media && encrypted_file_json.is_none() {
+                return blocked_unencrypted_media_placeholder();
+            }
             MessageContent::Image {
                 media: MediaInfo {
                     mxc_uri,
@@ -531,6 +673,9 @@ fn map_message_type(msgtype: &MessageType, is_edited: bool) -> MessageContent {
         }
         MessageType::Video(vid) => {
             let (mxc_uri, encrypted_file_json) = extract_media_source(&vid.source);
+            if require_encrypted_media && encrypted_file_json.is_none() {
+                return blocked_unencrypted_media_placeholder();
+            }
             MessageContent::Video {
                 media: MediaInfo {
                     mxc_uri,
@@ -564,6 +709,9 @@ fn map_message_type(msgtype: &MessageType, is_edited: bool) -> MessageContent {
         }
         MessageType::Audio(aud) => {
             let (mxc_uri, encrypted_file_json) = extract_media_source(&aud.source);
+            if require_encrypted_media && encrypted_file_json.is_none() {
+                return blocked_unencrypted_media_placeholder();
+            }
             let duration_ms = aud
                 .info
                 .as_ref()
@@ -610,6 +758,9 @@ fn map_message_type(msgtype: &MessageType, is_edited: bool) -> MessageContent {
         }
         MessageType::File(file) => {
             let (mxc_uri, encrypted_file_json) = extract_media_source(&file.source);
+            if require_encrypted_media && encrypted_file_json.is_none() {
+                return blocked_unencrypted_media_placeholder();
+            }
             MessageContent::File {
                 filename: file.body.clone(),
                 media: MediaInfo {
@@ -638,5 +789,102 @@ fn map_message_type(msgtype: &MessageType, is_edited: bool) -> MessageContent {
             }],
             is_edited,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::LocalSearchIndex;
+    use matrix_sdk::ruma::events::room::message::ImageMessageEventContent;
+    use matrix_sdk::ruma::OwnedMxcUri;
+
+    fn sample_raw(event_id: &str, content: MessageContent) -> RawTimelineMessage {
+        RawTimelineMessage {
+            stable_id: event_id.to_string(),
+            event_id: Some(event_id.to_string()),
+            sender_id: "@alice:mishmi.sh".to_string(),
+            sender_name: "Alice".to_string(),
+            sender_avatar_mxc: None,
+            is_own: false,
+            timestamp_ms: 1_000,
+            send_state: SendState::Sent,
+            reply_to: None,
+            reactions: vec![],
+            album_group_id: None,
+            content,
+        }
+    }
+
+    #[test]
+    fn redaction_after_resubscribe_purges_previously_indexed_message() {
+        let mut idx = LocalSearchIndex::open_in_memory().unwrap();
+
+        // Subscription 1 indexes the message
+        let mut sub1_bodies = HashMap::new();
+        let mut sub1_removals = HashSet::new();
+        let mut upserts = Vec::new();
+        let mut removals = Vec::new();
+        let msg = sample_raw(
+            "$e1",
+            MessageContent::Text {
+                plain_body: "secret meeting passphrase".to_string(),
+                spans: vec![],
+                is_edited: false,
+            },
+        );
+        record_search_delta(
+            &msg,
+            "!room:mishmi.sh",
+            &mut sub1_bodies,
+            &mut sub1_removals,
+            &mut upserts,
+            &mut removals,
+        );
+        idx.apply_batch(&upserts, &removals).unwrap();
+        assert_eq!(idx.search("passphrase", None, 10).unwrap().len(), 1);
+
+        // Subscription 2 starts with fresh maps and sees the event redacted
+        let mut sub2_bodies = HashMap::new();
+        let mut sub2_removals = HashSet::new();
+        let mut upserts2 = Vec::new();
+        let mut removals2 = Vec::new();
+        let redacted = sample_raw("$e1", MessageContent::Redacted);
+        record_search_delta(
+            &redacted,
+            "!room:mishmi.sh",
+            &mut sub2_bodies,
+            &mut sub2_removals,
+            &mut upserts2,
+            &mut removals2,
+        );
+        assert_eq!(removals2, vec!["$e1".to_string()]);
+        idx.apply_batch(&upserts2, &removals2).unwrap();
+        assert!(idx.search("passphrase", None, 10).unwrap().is_empty());
+
+        // Subsequent diffs in the same subscription do not repeatedly emit redundant removals
+        let mut removals3 = Vec::new();
+        record_search_delta(
+            &redacted,
+            "!room:mishmi.sh",
+            &mut sub2_bodies,
+            &mut sub2_removals,
+            &mut upserts2,
+            &mut removals3,
+        );
+        assert!(removals3.is_empty());
+    }
+
+    #[test]
+    fn encrypted_room_blocks_plain_media_source() {
+        let plain_img = MessageType::Image(ImageMessageEventContent::plain(
+            "photo.jpg".to_string(),
+            OwnedMxcUri::from("mxc://mishmi.sh/plain123"),
+        ));
+        let blocked = map_message_type(&plain_img, false, true);
+        assert!(matches!(blocked, MessageContent::Text { .. }));
+
+        let allowed_in_plain_room = map_message_type(&plain_img, false, false);
+        assert!(matches!(allowed_in_plain_room, MessageContent::Image { .. }));
     }
 }

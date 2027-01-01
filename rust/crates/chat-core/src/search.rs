@@ -3,6 +3,9 @@ use rusqlite::{Connection, params};
 use crate::error::{ChatError, ChatResult};
 use crate::models::SearchHit;
 
+/// Maximum number of decrypted message rows retained in the volatile RAM FTS5 index.
+pub const MAX_SEARCH_DOCS: i64 = 10_000;
+
 /// Batch upsert payload for incremental FTS5 synchronization.
 #[derive(Debug, Clone)]
 pub struct IndexUpsert {
@@ -11,6 +14,16 @@ pub struct IndexUpsert {
     pub sender_name: String,
     pub timestamp_ms: i64,
     pub body: String,
+}
+
+/// Ordered mutations processed sequentially by the session's blocking RAM FTS5 writer.
+#[derive(Debug, Clone)]
+pub enum SearchCommand {
+    Batch {
+        upserts: Vec<IndexUpsert>,
+        removals: Vec<String>,
+    },
+    RemoveRoom(String),
 }
 
 /// Volatile in-memory SQLite FTS5 search index for instant search inside E2EE Matrix rooms.
@@ -39,6 +52,8 @@ impl LocalSearchIndex {
                 timestamp_ms INTEGER NOT NULL,
                 body TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_search_docs_room_id ON search_docs(room_id);
+            CREATE INDEX IF NOT EXISTS idx_search_docs_ts_id ON search_docs(timestamp_ms, id);
             CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
                 body,
                 sender_name,
@@ -88,10 +103,12 @@ impl LocalSearchIndex {
                 params![room_id, event_id, sender_name, timestamp_ms, body],
             )
             .map_err(|e| ChatError::Search(e.to_string()))?;
+        prune_excess_docs(&self.conn, MAX_SEARCH_DOCS)?;
         Ok(())
     }
 
-    /// Applies incremental upserts and redaction removals inside a single SQLite transaction.
+    /// Applies incremental upserts and redaction removals inside a single SQLite transaction,
+    /// enforcing the RAM document retention cap.
     pub fn apply_batch(&mut self, upserts: &[IndexUpsert], removals: &[String]) -> ChatResult<()> {
         if upserts.is_empty() && removals.is_empty() {
             return Ok(());
@@ -132,6 +149,10 @@ impl LocalSearchIndex {
                     .execute(params![event_id])
                     .map_err(|e| ChatError::Search(e.to_string()))?;
             }
+
+            if !upserts.is_empty() {
+                prune_excess_docs(&tx, MAX_SEARCH_DOCS)?;
+            }
         }
         tx.commit().map_err(|e| ChatError::Search(e.to_string()))?;
         Ok(())
@@ -140,6 +161,14 @@ impl LocalSearchIndex {
     pub fn remove_event(&self, event_id: &str) -> ChatResult<()> {
         self.conn
             .execute("DELETE FROM search_docs WHERE event_id = ?1", params![event_id])
+            .map_err(|e| ChatError::Search(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Removes all indexed messages for a room (e.g., after leaving the room).
+    pub fn remove_room(&self, room_id: &str) -> ChatResult<()> {
+        self.conn
+            .execute("DELETE FROM search_docs WHERE room_id = ?1", params![room_id])
             .map_err(|e| ChatError::Search(e.to_string()))?;
         Ok(())
     }
@@ -204,6 +233,23 @@ impl LocalSearchIndex {
 
         Ok(hits)
     }
+}
+
+fn prune_excess_docs(conn: &Connection, max_docs: i64) -> ChatResult<()> {
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM search_docs", [], |row| row.get(0))
+        .map_err(|e| ChatError::Search(e.to_string()))?;
+    let excess = count - max_docs;
+    if excess > 0 {
+        conn.execute(
+            "DELETE FROM search_docs WHERE id IN (
+                 SELECT id FROM search_docs ORDER BY timestamp_ms ASC, id ASC LIMIT ?1
+             )",
+            params![excess],
+        )
+        .map_err(|e| ChatError::Search(e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn map_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
@@ -280,5 +326,33 @@ mod tests {
         // Redaction removes event completely from search
         idx.apply_batch(&[], &["$e1".to_string()]).unwrap();
         assert!(idx.search("beta", None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_room_purges_only_target_room_and_pruning_enforces_cap() {
+        let idx = LocalSearchIndex::open_in_memory().unwrap();
+        idx.index_message("!left:ex", "$e1", "Alice", 1_000, "secret room alpha")
+            .unwrap();
+        idx.index_message("!stay:ex", "$e2", "Bob", 2_000, "kept room alpha")
+            .unwrap();
+
+        idx.remove_room("!left:ex").unwrap();
+        let hits = idx.search("alpha", None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].room_id, "!stay:ex");
+
+        // Verify pruning drops oldest rows first
+        for i in 0..5_i64 {
+            idx.index_message("!cap:ex", &format!("$c{i}"), "Carl", 10_000 + i, "bounded doc")
+                .unwrap();
+        }
+        prune_excess_docs(&idx.conn, 3).unwrap();
+        let remaining: i64 = idx
+            .conn
+            .query_row("SELECT COUNT(*) FROM search_docs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 3);
+        // Oldest doc (!stay:ex at ts=2000) should have been evicted first
+        assert!(idx.search("kept", None, 10).unwrap().is_empty());
     }
 }

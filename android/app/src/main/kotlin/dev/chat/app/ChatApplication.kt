@@ -83,13 +83,31 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
             onSystemCallEnded = { roomId, callId ->
                 repository.sendCallHangup(roomId, callId)
             }
-            try {
-                registerAppWithTelecom()
-            } catch (_: SecurityException) {
-                // Telecom registration may require runtime permissions on some OEM builds
-            } catch (_: UnsupportedOperationException) {
-                // Emulator images without telecom feature
+            onDistributeCallKey = { roomId, callId, participantId, keyIndex, keyGeneration, keyBase64, targetParticipantIds ->
+                repository.distributeCallKey(
+                    roomId = roomId,
+                    callId = callId,
+                    participantId = participantId,
+                    keyIndex = keyIndex,
+                    keyGeneration = keyGeneration,
+                    keyBase64 = keyBase64,
+                    targetParticipantIds = targetParticipantIds,
+                )
             }
+        }
+        // Subscribe to Olm-encrypted per-participant SFrame keys immediately before Telecom IPC
+        // so queued cold-start keys from initial sync are never missed.
+        appScope.launch {
+            repository.callKeys.collect { keyEvent ->
+                telecomCallManager.onRemoteCallKey(keyEvent)
+            }
+        }
+        try {
+            telecomCallManager.registerAppWithTelecom()
+        } catch (_: SecurityException) {
+            // Telecom registration may require runtime permissions on some OEM builds
+        } catch (_: UnsupportedOperationException) {
+            // Emulator images without telecom feature
         }
         // Keep OngoingCallService synchronized with active VoIP call lifecycle
         appScope.launch {
@@ -116,6 +134,7 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                             wasLive = false
                             telecomCallManager.dismissIncomingCall()
                             telecomCallManager.endCall()
+                            telecomCallManager.clearCallKeyBuffers()
                             MishmishNotificationManager.cancelAll(this@ChatApplication)
                             UnifiedPushController.unregisterOnSignOut(this@ChatApplication)
                         }
@@ -129,7 +148,11 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
         appScope.launch {
             repository.liveNotifications.collect { notif ->
                 if (!repository.pushStatus.value.enabled) return@collect
-                MishmishNotificationManager.showNotification(this@ChatApplication, notif)
+                MishmishNotificationManager.showNotification(
+                    this@ChatApplication,
+                    notif,
+                    accountUserId = repository.currentUserId(),
+                )
             }
         }
         // Route real-time Megolm-encrypted incoming Matrix call signals directly to TelecomCallManager
@@ -161,9 +184,9 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                                 isDirect = signal.isDirect,
                                 kind = if (signal.isVideo) PushNotificationKindUi.VideoCall else PushNotificationKindUi.VoiceCall,
                                 callId = signal.callId,
-                                sframeKey = signal.sframeKey,
                                 timestampMs = System.currentTimeMillis(),
                             ),
+                            accountUserId = repository.currentUserId(),
                         )
                         // CHANNEL_CALLS notification plays the ringtone; don't double-ring in TelecomCallManager
                         telecomCallManager.onIncomingCallSignal(signal, playRingtone = false)

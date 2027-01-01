@@ -17,12 +17,14 @@ import androidx.core.telecom.CallAttributesCompat
 import androidx.core.telecom.CallControlScope
 import androidx.core.telecom.CallEndpointCompat
 import androidx.core.telecom.CallsManager
+import dev.chat.core.rust.model.IncomingCallKeyUi
 import dev.chat.core.rust.model.IncomingCallSignalUi
 import io.livekit.android.AudioOptions
 import io.livekit.android.LiveKit
 import io.livekit.android.LiveKitOverrides
 import io.livekit.android.RoomOptions
 import io.livekit.android.audio.NoAudioHandler
+import io.livekit.android.e2ee.BaseKeyProvider
 import io.livekit.android.e2ee.E2EEOptions
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
@@ -46,6 +48,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -75,7 +79,6 @@ data class IncomingCallUiState(
     val roomTitle: String,
     val callerName: String,
     val isVideo: Boolean,
-    val sframeKey: String,
     val isDirect: Boolean = true,
 )
 
@@ -107,9 +110,27 @@ class TelecomCallManager(context: Context) {
      */
     var onSystemCallEnded: ((roomId: String, callId: String) -> Unit)? = null
 
+    /**
+     * Distributes this participant's ephemeral SFrame media key over Olm-encrypted Matrix to-device
+     * events (`sh.mishmi.call.sframe_key`). Never writes keys to room history.
+     */
+    var onDistributeCallKey: (suspend (
+        roomId: String,
+        callId: String,
+        participantId: String,
+        keyIndex: Int,
+        keyGeneration: Long,
+        keyBase64: String,
+        targetParticipantIds: List<String>?,
+    ) -> Result<Int>)? = null
+
     private var liveKitRoom: Room? = null
+    private var activeKeyProvider: BaseKeyProvider? = null
+    private val keyRingState = CallKeyRingState()
+    private val keyRotationLock = Mutex()
     private var connectJob: Job? = null
     private var eventJob: Job? = null
+    private var keyRotationJob: Job? = null
     private var ringTimeoutJob: Job? = null
     private var activeCallControlScope: CallControlScope? = null
     private var telecomDisconnectSignal: CompletableDeferred<TelecomDisconnectRequest>? = null
@@ -117,6 +138,7 @@ class TelecomCallManager(context: Context) {
     private var activeRingtone: Ringtone? = null
     private var hadRemotePeer: Boolean = false
     private val recentRingsByRoom = java.util.concurrent.ConcurrentHashMap<String, Pair<IncomingCallUiState, Long>>()
+    private val pendingRemoteKeys = java.util.concurrent.ConcurrentHashMap<String, Pair<IncomingCallKeyUi, Long>>()
 
     private val _roomState = MutableStateFlow<Room?>(null)
     val roomState: StateFlow<Room?> = _roomState.asStateFlow()
@@ -148,17 +170,12 @@ class TelecomCallManager(context: Context) {
         recentRingsByRoom.entries.removeIf { (_, pair) -> now - pair.second > RECENT_RING_TTL_MS }
 
         if (signal.isRing) {
-            if (signal.sframeKey.isBlank()) {
-                Log.w(TAG, "Ignoring incoming call ring without SFrame key")
-                return
-            }
             val state = IncomingCallUiState(
                 callId = signal.callId,
                 roomId = signal.roomId,
                 roomTitle = signal.roomName,
                 callerName = signal.callerName,
                 isVideo = signal.isVideo,
-                sframeKey = signal.sframeKey,
                 isDirect = signal.isDirect,
             )
             recentRingsByRoom[signal.roomId] = state to now
@@ -178,8 +195,9 @@ class TelecomCallManager(context: Context) {
             }
         } else {
             recentRingsByRoom.remove(signal.roomId)
-            // Peer hung up or declined — stop ringing; only auto-end an active call for 1:1 DMs
-            if (_incomingCall.value?.callId == signal.callId || _incomingCall.value?.roomId == signal.roomId) {
+            // Peer hung up or declined — stop ringing only for the matching callId;
+            // auto-end an active call only for 1:1 DMs
+            if (_incomingCall.value?.callId == signal.callId) {
                 ringTimeoutJob?.cancel()
                 stopRingtone()
                 _incomingCall.value = null
@@ -195,8 +213,48 @@ class TelecomCallManager(context: Context) {
     }
 
     /**
+     * Applies or buffers an Olm-verified per-participant SFrame key received over Matrix to-device.
+     * Keys are matched to the active call by Matrix `roomId` (matching LiveKit's room scope) so
+     * group late-joiners, manual Call taps, and glare still interoperate, while epoch-monotonic
+     * `keyGeneration` prevents stale keys from earlier calls from downgrading active media.
+     */
+    fun onRemoteCallKey(key: IncomingCallKeyUi) {
+        val now = System.currentTimeMillis()
+        pendingRemoteKeys.entries.removeIf { (_, pair) ->
+            now - pair.second > CallKeyRingLogic.REMOTE_KEY_BUFFER_TTL_MS
+        }
+        val cacheKey = "${key.roomId}|${key.participantId}"
+        val existing = pendingRemoteKeys[cacheKey]?.first
+        if (existing != null) {
+            if (key.keyGeneration < existing.keyGeneration) return
+            if (key.keyGeneration == existing.keyGeneration && key.keyBase64 != existing.keyBase64) return
+        }
+        if (pendingRemoteKeys.size >= CallKeyRingLogic.MAX_BUFFERED_REMOTE_KEYS &&
+            !pendingRemoteKeys.containsKey(cacheKey)
+        ) {
+            val oldest = pendingRemoteKeys.minByOrNull { it.value.second }?.key
+            if (oldest != null) pendingRemoteKeys.remove(oldest)
+        }
+        pendingRemoteKeys[cacheKey] = key to now
+
+        scope.launch {
+            val active = _activeCall.value ?: return@launch
+            val provider = activeKeyProvider ?: return@launch
+            if (active.roomId == key.roomId) {
+                applyRemoteKeyIfAccepted(key, provider)
+            }
+        }
+    }
+
+    /** Clears buffered ephemeral SFrame keys (e.g. on sign-out). */
+    fun clearCallKeyBuffers() {
+        pendingRemoteKeys.clear()
+        recentRingsByRoom.clear()
+    }
+
+    /**
      * Returns a recent (< 90s) incoming call ring for [roomId] so tapping Call manually
-     * joins the peer's existing call with the exact same `callId` and `sframeKey`.
+     * joins the peer's existing call with the exact same `callId`.
      */
     fun peekRecentIncomingForRoom(roomId: String): IncomingCallUiState? {
         val (ring, ts) = recentRingsByRoom[roomId] ?: return null
@@ -229,7 +287,8 @@ class TelecomCallManager(context: Context) {
         stopRingtone()
         ringTimeoutJob?.cancel()
         ringTimeoutJob = null
-        cleanupLiveKit()
+        val previousRoomId = _activeCall.value?.roomId?.takeIf { it != roomId }
+        cleanupLiveKit(clearPendingRoomId = previousRoomId)
         _incomingCall.value = null
         _activeCall.value = ActiveCallUiState(
             callId = callId,
@@ -467,7 +526,7 @@ class TelecomCallManager(context: Context) {
     private fun cleanupAfterSystemDisconnect(ended: ActiveCallUiState) {
         recentRingsByRoom.remove(ended.roomId)
         stopRingtone()
-        cleanupLiveKit()
+        cleanupLiveKit(clearPendingRoomId = ended.roomId)
         if (usingFallbackAudio) {
             usingFallbackAudio = false
             applyFallbackSpeakerphone(false)
@@ -480,28 +539,46 @@ class TelecomCallManager(context: Context) {
 
     fun connectToLiveKit(
         callId: String,
+        roomId: String,
         livekitUrl: String,
         jwtToken: String,
-        sframeKey: String? = null,
+        participantId: String,
     ) {
         connectJob?.cancel()
         connectJob = scope.launch {
             var createdRoom: Room? = null
             try {
                 if (_activeCall.value?.callId != callId) return@launch
-                cleanupLiveKit(cancelConnect = false)
+                // Preserve buffered remote keys for this room so keys that arrived while ringing
+                // are applied immediately once BaseKeyProvider is initialized below.
+                cleanupLiveKit(cancelConnect = false, clearPendingRoomId = null)
                 updateStatus("Connecting…")
                 LiveKit.init(appContext)
                 // Fail-closed: never silently downgrade an encrypted call to plaintext
-                val key = sframeKey?.takeIf { it.isNotBlank() }
-                    ?: run {
-                        Log.e(TAG, "Missing SFrame E2EE key; aborting call")
-                        updateStatus("Couldn't start secure call")
-                        endCall(disconnectCauseCode = DisconnectCause.ERROR)
-                        return@launch
-                    }
+                val cleanParticipantId = participantId.trim()
+                if (cleanParticipantId.isEmpty()) {
+                    Log.e(TAG, "Missing LiveKit participant identity; aborting call")
+                    updateStatus("Couldn't start secure call")
+                    endCall(disconnectCauseCode = DisconnectCause.ERROR)
+                    return@launch
+                }
+                val keyProvider: BaseKeyProvider
+                val initialLocalKey: LocalSFrameKey
                 val room = try {
-                    val options = RoomOptions(e2eeOptions = E2EEOptions(sharedKey = key))
+                    keyProvider = BaseKeyProvider(
+                        enableSharedKey = false,
+                        ratchetWindowSize = 0,
+                        discardFrameWhenCryptorNotReady = true,
+                    )
+                    initialLocalKey = keyRingState.initializeLocal(cleanParticipantId)
+                    keyProvider.setKey(
+                        key = initialLocalKey.keyBase64,
+                        participantId = initialLocalKey.participantId,
+                        keyIndex = initialLocalKey.keyIndex,
+                    )
+                    applyBufferedRemoteKeys(roomId, keyProvider)
+
+                    val options = RoomOptions(e2eeOptions = E2EEOptions(keyProvider = keyProvider))
                     if (telecomRegistered && !usingFallbackAudio) {
                         // Let Android Core Telecom own OS audio focus & Bluetooth/speaker routing
                         val overrides = LiveKitOverrides(
@@ -512,7 +589,8 @@ class TelecomCallManager(context: Context) {
                         LiveKit.create(appContext = appContext, options = options)
                     }
                 } catch (t: Throwable) {
-                    Log.e(TAG, "SFrame E2EE initialization failed; refusing unencrypted fallback", t)
+                    Log.e(TAG, "Per-participant SFrame E2EE initialization failed; refusing unencrypted fallback", t)
+                    keyRingState.clear()
                     updateStatus("Couldn't start call")
                     endCall(disconnectCauseCode = DisconnectCause.ERROR)
                     return@launch
@@ -520,31 +598,72 @@ class TelecomCallManager(context: Context) {
                 createdRoom = room
                 if (_activeCall.value?.callId != callId) {
                     room.release()
+                    keyRingState.clear()
                     return@launch
                 }
                 liveKitRoom = room
+                activeKeyProvider = keyProvider
                 _roomState.value = room
                 hadRemotePeer = false
                 _activeCall.value = _activeCall.value?.copy(e2eeSFrameActive = true)
+
+                // Distribute our ephemeral SFrame key immediately via Olm to-device (never room history)
+                launch {
+                    shareCurrentKeyWithRetry(
+                        callId = callId,
+                        roomId = roomId,
+                        targetParticipantIds = null,
+                        expectedBroadcastGeneration = initialLocalKey.keyGeneration,
+                    )
+                }
 
                 eventJob = launch {
                     room.events.collect { event ->
                         if (_activeCall.value?.callId != callId) return@collect
                         when (event) {
                             is RoomEvent.ParticipantConnected -> {
-                                Log.d(TAG, "Peer joined: ${event.participant.identity}")
+                                val peerIdentity = event.participant.identity?.value
+                                Log.d(TAG, "Peer joined: $peerIdentity")
                                 hadRemotePeer = true
                                 refreshRemoteState(room)
+                                // Share our active key with the newly connected peer (serialized with rotation)
+                                val targets = peerIdentity?.takeIf { it.isNotBlank() }?.let { listOf(it) }
+                                if (targets != null) {
+                                    launch {
+                                        shareCurrentKeyWithRetry(
+                                            callId = callId,
+                                            roomId = roomId,
+                                            targetParticipantIds = targets,
+                                        )
+                                    }
+                                }
                             }
 
                             is RoomEvent.ParticipantDisconnected -> {
-                                Log.d(TAG, "Peer left: ${event.participant.identity}")
+                                val peerIdentity = event.participant.identity?.value
+                                Log.d(TAG, "Peer left: $peerIdentity")
+                                if (!peerIdentity.isNullOrBlank()) {
+                                    keyRingState.removeRemoteParticipant(peerIdentity)
+                                    pendingRemoteKeys.remove("$roomId|$peerIdentity")
+                                }
                                 val isDirectCall = _activeCall.value?.isDirect == true
                                 if (isDirectCall && hadRemotePeer && room.remoteParticipants.isEmpty()) {
                                     endCall(disconnectCauseCode = DisconnectCause.REMOTE)
                                 } else {
                                     refreshRemoteState(room)
+                                    // Leave forward secrecy: always rotate key in group calls even if
+                                    // the last remote peer just left, so future joiners get a fresh key.
+                                    launch {
+                                        rotateLocalKey(callId, roomId, room, reason = "peer_left")
+                                    }
                                 }
+                            }
+
+                            is RoomEvent.TrackE2EEStateEvent -> {
+                                Log.d(
+                                    TAG,
+                                    "Track E2EE state=${event.state} participant=${event.participant.identity?.value}",
+                                )
                             }
 
                             is RoomEvent.TrackSubscribed -> {
@@ -582,15 +701,49 @@ class TelecomCallManager(context: Context) {
                     }
                 }
 
-                Log.d(TAG, "Connecting LiveKit room=$livekitUrl sframe=true")
+                Log.d(TAG, "Connecting LiveKit room=$livekitUrl sframe=per-participant")
                 room.connect(livekitUrl, jwtToken)
 
                 // Re-verify call is still active after network connect so a quick hangup never leaves
                 // an orphaned room capturing mic/camera in the background.
                 val liveState = _activeCall.value
                 if (liveState == null || liveState.callId != callId) {
-                    cleanupLiveKit(cancelConnect = false)
+                    cleanupLiveKit(cancelConnect = false, clearPendingRoomId = roomId)
                     return@launch
+                }
+
+                // Reconcile participant identity if LiveKit server normalized it differently from JWT sub
+                val connectedIdentity = room.localParticipant.identity?.value?.takeIf { it.isNotBlank() }
+                if (connectedIdentity != null) {
+                    val rebound = keyRotationLock.withLock {
+                        val current = keyRingState.currentLocalKey()
+                        if (current != null && connectedIdentity != current.participantId) {
+                            keyRingState.rebindLocalParticipant(connectedIdentity)?.also { updated ->
+                                keyProvider.setKey(updated.keyBase64, updated.participantId, updated.keyIndex)
+                            }
+                        } else {
+                            null
+                        }
+                    }
+                    if (rebound != null) {
+                        val reboundTargets = activeRemoteParticipantIds(room)
+                        launch {
+                            shareCurrentKeyWithRetry(
+                                callId = callId,
+                                roomId = roomId,
+                                targetParticipantIds = reboundTargets,
+                                expectedBroadcastGeneration = if (reboundTargets == null) rebound.keyGeneration else null,
+                            )
+                        }
+                    }
+                }
+
+                // Ensure any peers already inside the SFU room receive our active SFrame key
+                val existingTargets = activeRemoteParticipantIds(room)
+                if (existingTargets != null) {
+                    launch {
+                        shareCurrentKeyWithRetry(callId, roomId, targetParticipantIds = existingTargets)
+                    }
                 }
 
                 val shouldEnableMic = !liveState.isMuted && !liveState.isOnHold
@@ -601,9 +754,21 @@ class TelecomCallManager(context: Context) {
                         room.localParticipant.getTrackPublication(Track.Source.CAMERA)?.track as? VideoTrack
                 }
                 refreshRemoteState(room)
+
+                // Periodic SFrame key rotation for forward secrecy during long calls
+                keyRotationJob?.cancel()
+                keyRotationJob = launch {
+                    while (_activeCall.value?.callId == callId) {
+                        delay(CallKeyRingLogic.PERIODIC_ROTATION_INTERVAL_MS)
+                        if (_activeCall.value?.callId != callId) break
+                        if (room.remoteParticipants.isNotEmpty()) {
+                            rotateLocalKey(callId, roomId, room, reason = "periodic")
+                        }
+                    }
+                }
             } catch (e: CancellationException) {
                 if (createdRoom != null && liveKitRoom === createdRoom) {
-                    cleanupLiveKit(cancelConnect = false)
+                    cleanupLiveKit(cancelConnect = false, clearPendingRoomId = null)
                 }
                 throw e
             } catch (e: Exception) {
@@ -613,6 +778,190 @@ class TelecomCallManager(context: Context) {
                 }
             }
         }
+    }
+
+    private fun applyBufferedRemoteKeys(
+        roomId: String,
+        provider: BaseKeyProvider,
+    ) {
+        val now = System.currentTimeMillis()
+        for ((_, pair) in pendingRemoteKeys) {
+            val (key, ts) = pair
+            if (now - ts <= CallKeyRingLogic.REMOTE_KEY_BUFFER_TTL_MS &&
+                key.roomId == roomId
+            ) {
+                applyRemoteKeyIfAccepted(key, provider)
+            }
+        }
+    }
+
+    private fun applyRemoteKeyIfAccepted(
+        key: IncomingCallKeyUi,
+        provider: BaseKeyProvider,
+    ) {
+        when (
+            keyRingState.evaluateRemoteKey(
+                participantId = key.participantId,
+                keyIndex = key.keyIndex,
+                keyGeneration = key.keyGeneration,
+                keyBase64 = key.keyBase64,
+            )
+        ) {
+            RemoteKeyDecision.Apply -> {
+                try {
+                    provider.setKey(
+                        key = key.keyBase64,
+                        participantId = key.participantId,
+                        keyIndex = key.keyIndex,
+                    )
+                    keyRingState.recordRemoteKeyApplied(
+                        participantId = key.participantId,
+                        keyGeneration = key.keyGeneration,
+                        keyBase64 = key.keyBase64,
+                    )
+                    Log.d(
+                        TAG,
+                        "Installed remote SFrame key for ${key.participantId} gen=${key.keyGeneration} idx=${key.keyIndex}",
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to install remote SFrame key for ${key.participantId}: ${e.message}")
+                }
+            }
+            RemoteKeyDecision.Duplicate, RemoteKeyDecision.RejectStaleOrSelf -> Unit
+        }
+    }
+
+    private suspend fun distributeKeyOnce(
+        callId: String,
+        roomId: String,
+        key: LocalSFrameKey,
+        targetParticipantIds: List<String>?,
+    ): Boolean {
+        val distributor = onDistributeCallKey ?: return false
+        if (_activeCall.value?.callId != callId) return false
+        val result = distributor(
+            roomId,
+            callId,
+            key.participantId,
+            key.keyIndex,
+            key.keyGeneration,
+            key.keyBase64,
+            targetParticipantIds,
+        )
+        return result.getOrDefault(0) > 0
+    }
+
+    /**
+     * Shares the current local SFrame key under [keyRotationLock] with bounded backoff retry so
+     * transient network or OTK-claim hiccups do not leave a newly joined peer unable to decrypt,
+     * while strictly preserving leave forward secrecy:
+     * - Broadcast shares (`targetParticipantIds == null`) abort if the local key generation has
+     *   already rotated past [expectedBroadcastGeneration] so a post-departure key is never
+     *   broadcast to a departed peer.
+     * - Targeted shares re-filter [targetParticipantIds] against live `room.remoteParticipants`
+     *   inside [keyRotationLock] so departed peers never receive a newly rotated key.
+     */
+    private suspend fun shareCurrentKeyWithRetry(
+        callId: String,
+        roomId: String,
+        targetParticipantIds: List<String>?,
+        expectedBroadcastGeneration: Long? = null,
+    ) {
+        val retryDelaysMs = longArrayOf(0L, 400L, 1_200L)
+        for (attemptDelay in retryDelaysMs) {
+            if (attemptDelay > 0L) delay(attemptDelay)
+            if (_activeCall.value?.callId != callId) return
+            val delivered = keyRotationLock.withLock {
+                if (_activeCall.value?.callId != callId) return@withLock true
+                val current = keyRingState.currentLocalKey() ?: return@withLock true
+                val resolvedTargets = if (targetParticipantIds != null) {
+                    val livePeers = liveKitRoom?.remoteParticipants?.values
+                        ?.mapNotNull { it.identity?.value?.takeIf { id -> id.isNotBlank() } }
+                        ?.toSet()
+                        ?: emptySet()
+                    val activeTargets = targetParticipantIds.filter { it in livePeers }
+                    if (activeTargets.isEmpty()) return@withLock true
+                    activeTargets
+                } else {
+                    if (expectedBroadcastGeneration != null &&
+                        current.keyGeneration != expectedBroadcastGeneration
+                    ) {
+                        return@withLock true
+                    }
+                    null
+                }
+                distributeKeyOnce(
+                    callId = callId,
+                    roomId = roomId,
+                    key = current,
+                    targetParticipantIds = resolvedTargets,
+                )
+            }
+            if (delivered) return
+        }
+        Log.w(TAG, "Exhausted retries sharing SFrame key for room=$roomId")
+    }
+
+    private suspend fun rotateLocalKey(
+        callId: String,
+        roomId: String,
+        room: Room,
+        reason: String,
+    ) {
+        keyRotationLock.withLock {
+            if (_activeCall.value?.callId != callId) return
+            val provider = activeKeyProvider ?: return
+            val candidate = keyRingState.prepareRotation() ?: return
+            val targets = activeRemoteParticipantIds(room)
+            if (targets != null) {
+                val distributed = distributeKeyOnce(
+                    callId = callId,
+                    roomId = roomId,
+                    key = candidate,
+                    targetParticipantIds = targets,
+                )
+                if (!distributed) {
+                    Log.w(TAG, "Skipped SFrame key rotation ($reason): to-device delivery failed")
+                    return
+                }
+            }
+            if (_activeCall.value?.callId != callId || activeKeyProvider !== provider) return
+            try {
+                provider.setKey(
+                    key = candidate.keyBase64,
+                    participantId = candidate.participantId,
+                    keyIndex = candidate.keyIndex,
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed applying rotated SFrame key: ${e.message}")
+                return
+            }
+            if (!keyRingState.commitRotation(candidate)) return
+            Log.d(
+                TAG,
+                "Rotated local SFrame key ($reason) gen=${candidate.keyGeneration} idx=${candidate.keyIndex}",
+            )
+            // Catch any peer that connected while the rotation /sendToDevice was in flight
+            val targetSet = targets?.toSet().orEmpty()
+            val joinedDuringRotation = activeRemoteParticipantIds(room)
+                ?.filter { it !in targetSet }
+                .orEmpty()
+            if (joinedDuringRotation.isNotEmpty()) {
+                distributeKeyOnce(
+                    callId = callId,
+                    roomId = roomId,
+                    key = candidate,
+                    targetParticipantIds = joinedDuringRotation,
+                )
+            }
+        }
+    }
+
+    private fun activeRemoteParticipantIds(room: Room): List<String>? {
+        val ids = room.remoteParticipants.values
+            .mapNotNull { it.identity?.value?.takeIf { id -> id.isNotBlank() } }
+            .distinct()
+        return ids.takeIf { it.isNotEmpty() }
     }
 
     private fun refreshRemoteState(room: Room) {
@@ -791,7 +1140,7 @@ class TelecomCallManager(context: Context) {
         val ended = _activeCall.value
         ended?.roomId?.let { recentRingsByRoom.remove(it) }
         stopRingtone()
-        cleanupLiveKit()
+        cleanupLiveKit(clearPendingRoomId = ended?.roomId)
         signalTelecomDisconnect(disconnectCauseCode, initiatedBySystem = false)
         if (usingFallbackAudio) {
             usingFallbackAudio = false
@@ -839,14 +1188,24 @@ class TelecomCallManager(context: Context) {
         activeRingtone = null
     }
 
-    private fun cleanupLiveKit(cancelConnect: Boolean = true) {
+    private fun cleanupLiveKit(
+        cancelConnect: Boolean = true,
+        clearPendingRoomId: String? = null,
+    ) {
         if (cancelConnect) {
             connectJob?.cancel()
             connectJob = null
         }
+        keyRotationJob?.cancel()
+        keyRotationJob = null
         eventJob?.cancel()
         eventJob = null
         hadRemotePeer = false
+        if (!clearPendingRoomId.isNullOrBlank()) {
+            pendingRemoteKeys.entries.removeIf { (_, pair) -> pair.first.roomId == clearPendingRoomId }
+        }
+        activeKeyProvider = null
+        keyRingState.clear()
         _remoteVideoTrack.value = null
         _localVideoTrack.value = null
         _roomState.value = null

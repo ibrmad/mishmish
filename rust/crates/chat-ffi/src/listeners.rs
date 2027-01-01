@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use crate::types::{
-    FfiCallSignalEvent, FfiPushNotification, FfiRoomSummary, FfiSyncState, FfiTimelineRow,
-    FfiVerificationUpdate,
+    FfiCallKeyEvent, FfiCallSignalEvent, FfiPushNotification, FfiRoomSummary, FfiSyncState,
+    FfiTimelineRow, FfiVerificationUpdate,
 };
 
 /// Cancellable handle returned by real-time `UniFFI` stream subscriptions (`subscribe_room_list`, `subscribe_timeline`).
@@ -61,6 +61,11 @@ pub trait FfiSyncStateListener: Send + Sync {
 #[uniffi::export(with_foreign)]
 pub trait FfiCallSignalListener: Send + Sync {
     fn on_call_signal(&self, event: FfiCallSignalEvent);
+}
+
+#[uniffi::export(with_foreign)]
+pub trait FfiCallKeyListener: Send + Sync {
+    fn on_call_key(&self, event: FfiCallKeyEvent);
 }
 
 #[uniffi::export(with_foreign)]

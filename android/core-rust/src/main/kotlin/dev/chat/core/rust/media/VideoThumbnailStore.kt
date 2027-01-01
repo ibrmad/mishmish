@@ -7,6 +7,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Disk-cached JPEG first-frame thumbnail store for Matrix videos with collision-resistant
@@ -40,13 +41,27 @@ class VideoThumbnailStore(
                     MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
                 ) ?: return@withContext null
                 try {
-                    val tmp = File(thumbDir, "vthumb_$key.tmp")
-                    FileOutputStream(tmp).use { out ->
-                        frame.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
-                    }
-                    if (!tmp.renameTo(cached)) {
+                    val seq = TMP_FILE_COUNTER.incrementAndGet()
+                    val tmp = File(thumbDir, "vthumb_${key}_$seq.tmp")
+                    try {
+                        val ok = FileOutputStream(tmp).use { out ->
+                            frame.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+                        }
+                        if (!ok || tmp.length() == 0L) {
+                            tmp.delete()
+                            return@withContext null
+                        }
+                        if (!tmp.renameTo(cached)) {
+                            tmp.delete()
+                            // If a concurrent extractor already finished writing `cached`, reuse it
+                            if (cached.exists() && cached.length() > 0L) {
+                                return@withContext cached
+                            }
+                            return@withContext null
+                        }
+                    } catch (e: Throwable) {
                         tmp.delete()
-                        return@withContext null
+                        throw e
                     }
                     pruneLru(thumbDir)
                     cached
@@ -65,7 +80,7 @@ class VideoThumbnailStore(
     }
 
     private fun pruneLru(dir: File) {
-        val files = dir.listFiles()?.filter { it.isFile } ?: return
+        val files = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".jpg") } ?: return
         var totalBytes = files.sumOf { it.length() }
         if (totalBytes <= maxCacheBytes) return
         val targetBytes = (maxCacheBytes * 8) / 10
@@ -83,6 +98,7 @@ class VideoThumbnailStore(
         const val THUMB_DIR_NAME = "video_thumbs"
         const val JPEG_QUALITY = 82
         const val DEFAULT_MAX_CACHE_BYTES = 50L * 1024L * 1024L
+        val TMP_FILE_COUNTER = AtomicLong(0L)
 
         fun sha256Hex(input: String): String {
             val digest = MessageDigest.getInstance("SHA-256")

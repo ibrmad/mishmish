@@ -72,7 +72,21 @@ impl FfiSearchEngine {
     }
 }
 
+#[cfg(debug_assertions)]
+const BUILD_PROFILE_VERSION: &str = concat!(
+    "mishmish-core/",
+    env!("CARGO_PKG_VERSION"),
+    " [MISHMISH_PROFILE=debug]"
+);
+
+#[cfg(not(debug_assertions))]
+const BUILD_PROFILE_VERSION: &str = concat!(
+    "mishmish-core/",
+    env!("CARGO_PKG_VERSION"),
+    " [MISHMISH_PROFILE=release]"
+);
+
 #[uniffi::export]
 pub fn ffi_engine_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
+    BUILD_PROFILE_VERSION.to_string()
 }

@@ -72,7 +72,11 @@ class MishmishPushService : PushService() {
                             }
                         }
                     } else {
-                        MishmishNotificationManager.showNotification(appContext, resolved)
+                        MishmishNotificationManager.showNotification(
+                            appContext,
+                            resolved,
+                            accountUserId = app.repository.currentUserId(),
+                        )
                     }
                 }
             } catch (_: TimeoutCancellationException) {

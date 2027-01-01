@@ -41,6 +41,7 @@ internal fun FfiRoomSummary.toUi(): RoomSummaryUi = RoomSummaryUi(
     avatarMxc = avatarMxc,
     isDirect = isDirect,
     isEncrypted = isEncrypted,
+    isInvited = isInvited,
     isPinned = isPinned,
     isMuted = isMuted,
     unreadCount = unreadCount.toInt(),

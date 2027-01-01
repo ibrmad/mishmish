@@ -15,63 +15,65 @@ pub fn parse_matrix_html(html: &str) -> Vec<StyledSpan> {
 
     let bytes = html.as_bytes();
     let mut idx = 0;
+    let mut no_more_gt = false;
 
     while idx < bytes.len() {
-        if bytes[idx] == b'<'
-            && let Some(close_rel) = html[idx..].find('>')
-        {
-            let raw_tag = &html[idx + 1..idx + close_rel];
-            let trimmed = raw_tag.trim();
-            idx += close_rel + 1;
+        if bytes[idx] == b'<' && !no_more_gt {
+            if let Some(close_rel) = html[idx..].find('>') {
+                let raw_tag = &html[idx + 1..idx + close_rel];
+                let trimmed = raw_tag.trim();
+                idx += close_rel + 1;
 
-            if trimmed.is_empty() || trimmed.starts_with('!') {
-                continue;
-            }
-
-            let is_closing = trimmed.starts_with('/');
-            let is_self_closing = trimmed.ends_with('/');
-            let tag_body = trimmed.trim_start_matches('/').trim_end_matches('/').trim();
-            let tag_name = tag_body
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-
-            if matches!(tag_name.as_str(), "script" | "style" | "iframe" | "object") {
-                if is_closing {
-                    skip_depth = skip_depth.saturating_sub(1);
-                } else if !is_self_closing {
-                    skip_depth = skip_depth.saturating_add(1);
+                if trimmed.is_empty() || trimmed.starts_with('!') {
+                    continue;
                 }
-                continue;
-            }
 
-            if skip_depth > 0 {
-                continue;
-            }
+                let is_closing = trimmed.starts_with('/');
+                let is_self_closing = trimmed.ends_with('/');
+                let tag_body = trimmed.trim_start_matches('/').trim_end_matches('/').trim();
+                let tag_name = tag_body
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
 
-            if tag_name == "br" {
-                current_text.push('\n');
-                continue;
-            }
+                if matches!(tag_name.as_str(), "script" | "style" | "iframe" | "object") {
+                    if is_closing {
+                        skip_depth = skip_depth.saturating_sub(1);
+                    } else if !is_self_closing {
+                        skip_depth = skip_depth.saturating_add(1);
+                    }
+                    continue;
+                }
 
-            if tag_name == "p" && is_closing {
-                if !current_text.ends_with('\n') && !current_text.is_empty() {
+                if skip_depth > 0 {
+                    continue;
+                }
+
+                if tag_name == "br" {
                     current_text.push('\n');
+                    continue;
+                }
+
+                if tag_name == "p" && is_closing {
+                    if !current_text.ends_with('\n') && !current_text.is_empty() {
+                        current_text.push('\n');
+                    }
+                    continue;
+                }
+
+                if is_closing {
+                    flush_span(&mut out, &mut current_text, &style_stack);
+                    style_stack.pop();
+                } else if !is_self_closing
+                    && let Some((kind, href)) = classify_open_tag(&tag_name, tag_body)
+                {
+                    flush_span(&mut out, &mut current_text, &style_stack);
+                    style_stack.push((kind, href));
                 }
                 continue;
             }
-
-            if is_closing {
-                flush_span(&mut out, &mut current_text, &style_stack);
-                style_stack.pop();
-            } else if !is_self_closing
-                && let Some((kind, href)) = classify_open_tag(&tag_name, tag_body)
-            {
-                flush_span(&mut out, &mut current_text, &style_stack);
-                style_stack.push((kind, href));
-            }
-            continue;
+            no_more_gt = true;
         }
 
         if skip_depth > 0 {
@@ -222,5 +224,19 @@ mod tests {
         let link = spans.iter().find(|s| s.text == "click");
         assert!(link.is_some());
         assert_eq!(link.and_then(|s| s.href.as_deref()), None);
+    }
+
+    #[test]
+    fn handles_many_unmatched_open_brackets_in_linear_time() {
+        let adversarial = "<".repeat(50_000);
+        let start = std::time::Instant::now();
+        let spans = parse_matrix_html(&adversarial);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "HTML parser took too long on unmatched '<' input: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].text.len(), 50_000);
     }
 }

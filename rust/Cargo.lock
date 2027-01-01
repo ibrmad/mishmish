@@ -508,6 +508,7 @@ dependencies = [
  "futures-util",
  "hex",
  "matrix-sdk",
+ "matrix-sdk-base",
  "matrix-sdk-ui",
  "rusqlite",
  "serde",

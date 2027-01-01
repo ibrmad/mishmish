@@ -32,6 +32,7 @@ expect_used = "deny"
 chat-core = { path = "crates/chat-core" }
 matrix-sdk = { version = "0.21", features = [
     "e2e-encryption",
+    "experimental-send-custom-to-device",
     "sqlite",
     "bundled-sqlite",
     "automatic-room-key-forwarding",
@@ -39,6 +40,9 @@ matrix-sdk = { version = "0.21", features = [
     "qrcode",
     "unstable-msc3814",
     "unstable-msc4354",
+] }
+matrix-sdk-base = { version = "0.21", default-features = false, features = [
+    "e2e-encryption",
 ] }
 matrix-sdk-ui = { version = "0.21", features = [
     "unstable-msc4354",

@@ -1,8 +1,13 @@
 package dev.chat.feature.roomlist
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PersistableBundle
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -75,8 +80,35 @@ internal fun KeyBackupDialog(
     }
 
     fun copyKey(key: String) {
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("Mishmish Recovery Key", key))
+        val appCtx = context.applicationContext
+        val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clipLabel = "Mishmish Recovery Key"
+        val clip = ClipData.newPlainText(clipLabel, key).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                description.extras = PersistableBundle().apply {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+            }
+        }
+        cm.setPrimaryClip(clip)
+        val copiedTimestamp = cm.primaryClipDescription?.timestamp ?: 0L
+        Handler(Looper.getMainLooper()).postDelayed(
+            {
+                try {
+                    // Inspect only primaryClipDescription (never primaryClip) so we never
+                    // trigger Android 12+ "pasted from clipboard" toasts.
+                    val desc = cm.primaryClipDescription ?: return@postDelayed
+                    val sameLabel = desc.label?.toString() == clipLabel
+                    val sameTime = copiedTimestamp == 0L || desc.timestamp == copiedTimestamp
+                    if (sameLabel && sameTime) {
+                        cm.clearPrimaryClip()
+                    }
+                } catch (_: Exception) {
+                    // Best-effort auto-clear while app has focus
+                }
+            },
+            60_000L,
+        )
         repository.emitNoticeMessage("Recovery key copied")
     }
 

@@ -15,6 +15,7 @@ import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chat.app.navigation.ChatAppNavigation
 import dev.chat.app.navigation.DeepLinkCallIntent
+import dev.chat.app.navigation.DeepLinkRoomIntent
 import dev.chat.app.notifications.MishmishNotificationManager
 import dev.chat.core.design.theme.ChatTheme
 import dev.chat.core.rust.model.ThemeMode
@@ -22,7 +23,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
 
-    private val pendingOpenRoomId = MutableStateFlow<String?>(null)
+    private val pendingOpenRoom = MutableStateFlow<DeepLinkRoomIntent?>(null)
     private val pendingIncomingCall = MutableStateFlow<DeepLinkCallIntent?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -39,7 +40,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val themeMode by repository.themeMode.collectAsStateWithLifecycle()
-            val openRoomId by pendingOpenRoomId.collectAsStateWithLifecycle()
+            val openRoom by pendingOpenRoom.collectAsStateWithLifecycle()
             val deepLinkCall by pendingIncomingCall.collectAsStateWithLifecycle()
             val darkTheme = when (themeMode) {
                 ThemeMode.System -> isSystemInDarkTheme()
@@ -50,8 +51,8 @@ class MainActivity : ComponentActivity() {
                 ChatAppNavigation(
                     repository = repository,
                     callManager = callManager,
-                    deepLinkRoomId = openRoomId,
-                    onConsumeDeepLinkRoom = { pendingOpenRoomId.value = null },
+                    deepLinkRoom = openRoom,
+                    onConsumeDeepLinkRoom = { pendingOpenRoom.value = null },
                     deepLinkCall = deepLinkCall,
                     onConsumeDeepLinkCall = { pendingIncomingCall.value = null },
                 )
@@ -87,12 +88,20 @@ class MainActivity : ComponentActivity() {
         intent ?: return
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
 
+        val activeUserId = (application as? ChatApplication)?.repository?.currentUserId()
+
         // Call deep links are verified exclusively via single-use in-process random nonces
         // so exported MainActivity intents cannot forge call answers or inject SFrame keys.
         val callNonce = intent.getStringExtra(MishmishNotificationManager.EXTRA_CALL_NONCE)
         if (!callNonce.isNullOrBlank()) {
             intent.removeExtra(MishmishNotificationManager.EXTRA_CALL_NONCE)
             val payload = MishmishNotificationManager.consumePendingCallNonce(callNonce) ?: return
+            if (!payload.accountUserId.isNullOrBlank() &&
+                !activeUserId.isNullOrBlank() &&
+                payload.accountUserId != activeUserId
+            ) {
+                return
+            }
             pendingIncomingCall.value = DeepLinkCallIntent(
                 callId = payload.callId,
                 roomId = payload.roomId,
@@ -101,16 +110,31 @@ class MainActivity : ComponentActivity() {
                 callerName = payload.callerName,
                 isVideo = payload.isVideo,
                 isDirect = payload.isDirect,
-                sframeKey = payload.sframeKey,
                 autoAnswer = payload.autoAnswer,
+                accountUserId = payload.accountUserId,
             )
             return
         }
 
-        val roomId = intent.getStringExtra(MishmishNotificationManager.EXTRA_OPEN_ROOM_ID)
-        if (!roomId.isNullOrBlank() && roomId != "mishmish_test_notification") {
-            intent.removeExtra(MishmishNotificationManager.EXTRA_OPEN_ROOM_ID)
-            pendingOpenRoomId.value = roomId
+        // Room deep links also require a trusted in-process nonce so third-party apps cannot
+        // force room navigation, dismiss notifications, or trigger room opens on exported MainActivity.
+        val roomNonce = intent.getStringExtra(MishmishNotificationManager.EXTRA_OPEN_ROOM_NONCE)
+        if (!roomNonce.isNullOrBlank()) {
+            intent.removeExtra(MishmishNotificationManager.EXTRA_OPEN_ROOM_NONCE)
+            val payload = MishmishNotificationManager.consumePendingRoomOpenNonce(roomNonce) ?: return
+            if (!payload.accountUserId.isNullOrBlank() &&
+                !activeUserId.isNullOrBlank() &&
+                payload.accountUserId != activeUserId
+            ) {
+                return
+            }
+            val roomId = payload.roomId
+            if (roomId.isNotBlank() && roomId != "mishmish_test_notification") {
+                pendingOpenRoom.value = DeepLinkRoomIntent(
+                    roomId = roomId,
+                    accountUserId = payload.accountUserId,
+                )
+            }
         }
     }
 }

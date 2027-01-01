@@ -10,10 +10,11 @@ workspace = true
 
 [features]
 default = ["matrix-live"]
-matrix-live = ["dep:matrix-sdk", "dep:matrix-sdk-ui", "dep:webpki-root-certs"]
+matrix-live = ["dep:matrix-sdk", "dep:matrix-sdk-base", "dep:matrix-sdk-ui", "dep:webpki-root-certs"]
 
 [dependencies]
 matrix-sdk = { workspace = true, optional = true }
+matrix-sdk-base = { workspace = true, optional = true }
 matrix-sdk-ui = { workspace = true, optional = true }
 webpki-root-certs = { workspace = true, optional = true }
 tokio.workspace = true

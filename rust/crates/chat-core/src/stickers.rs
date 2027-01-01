@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 
 use flate2::read::GzDecoder;
@@ -7,15 +7,19 @@ use serde::Deserialize;
 use crate::error::{ChatError, ChatResult};
 use crate::models::{StickerFormat, StickerItem, StickerPack};
 
-/// Hard safety limit for decompressed `.tgs` (gzipped Lottie JSON) payloads to prevent gzip bombs.
-pub const MAX_TGS_DECOMPRESSED_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+/// Hard safety limits for `.tgs` and `MSC2545` sticker pack parsing to prevent decompression
+/// bombs and memory exhaustion on untrusted inputs.
+pub const MAX_TGS_COMPRESSED_BYTES: usize = 512 * 1024; // 512 KiB compressed input cap
+pub const MAX_TGS_DECOMPRESSED_BYTES: usize = 2 * 1024 * 1024; // 2 MiB decompressed cap
+pub const MAX_MSC2545_JSON_BYTES: usize = 256 * 1024; // 256 KiB pack JSON cap
+pub const MAX_MSC2545_STICKERS: usize = 200;
 
 #[derive(Debug, Deserialize)]
 struct RawPoniesPackEvent {
     #[serde(default)]
     pack: RawPackMeta,
     #[serde(default)]
-    images: HashMap<String, RawPackImage>,
+    images: BTreeMap<String, RawPackImage>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -50,6 +54,11 @@ pub fn parse_msc2545_pack(
     source_room_id: Option<String>,
     json_str: &str,
 ) -> ChatResult<StickerPack> {
+    if json_str.len() > MAX_MSC2545_JSON_BYTES {
+        return Err(ChatError::InvalidSticker(
+            "MSC2545 pack JSON exceeds 256 KiB limit".to_string(),
+        ));
+    }
     let raw: RawPoniesPackEvent = serde_json::from_str(json_str)
         .map_err(|e| ChatError::InvalidSticker(format!("invalid MSC2545 JSON: {e}")))?;
 
@@ -63,6 +72,7 @@ pub fn parse_msc2545_pack(
         .images
         .into_iter()
         .filter(|(_, img)| img.url.starts_with("mxc://"))
+        .take(MAX_MSC2545_STICKERS)
         .map(|(shortcode, img)| {
             let usage = if img.usage.is_empty() {
                 &default_usage
@@ -124,6 +134,12 @@ pub fn decode_tgs_to_lottie_json(bytes: &[u8]) -> ChatResult<String> {
         }
         return String::from_utf8(bytes.to_vec())
             .map_err(|e| ChatError::InvalidSticker(format!("invalid UTF-8 Lottie JSON: {e}")));
+    }
+
+    if bytes.len() > MAX_TGS_COMPRESSED_BYTES {
+        return Err(ChatError::InvalidSticker(
+            "compressed TGS payload exceeds 512 KiB limit".to_string(),
+        ));
     }
 
     let decoder = GzDecoder::new(bytes);
@@ -229,5 +245,26 @@ mod tests {
         bomb.write_all(b"}").unwrap();
         let bomb_bytes = bomb.finish().unwrap();
         assert!(decode_tgs_to_lottie_json(&bomb_bytes).is_err());
+
+        // Compressed input cap check (> 512 KiB)
+        let oversized_compressed = vec![0x1f; MAX_TGS_COMPRESSED_BYTES + 1];
+        assert!(decode_tgs_to_lottie_json(&oversized_compressed).is_err());
+    }
+
+    #[test]
+    fn enforces_msc2545_json_size_and_sticker_count_caps() {
+        let oversized_json = " ".repeat(MAX_MSC2545_JSON_BYTES + 1);
+        assert!(parse_msc2545_pack("huge", None, &oversized_json).is_err());
+
+        let mut images = serde_json::Map::new();
+        for i in 0..(MAX_MSC2545_STICKERS + 25) {
+            images.insert(
+                format!("st_{i:04}"),
+                serde_json::json!({ "url": format!("mxc://mishmi.sh/s{i}") }),
+            );
+        }
+        let payload = serde_json::json!({ "images": images }).to_string();
+        let pack = parse_msc2545_pack("many", None, &payload).unwrap();
+        assert_eq!(pack.stickers.len(), MAX_MSC2545_STICKERS);
     }
 }

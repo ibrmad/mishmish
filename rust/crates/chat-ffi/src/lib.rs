@@ -9,8 +9,9 @@ mod tools;
 mod types;
 
 pub use listeners::{
-    FfiCallSignalListener, FfiNotificationListener, FfiRoomListListener, FfiSubscription,
-    FfiSyncStateListener, FfiTimelineListener, FfiTypingListener, FfiVerificationListener,
+    FfiCallKeyListener, FfiCallSignalListener, FfiNotificationListener, FfiRoomListListener,
+    FfiSubscription, FfiSyncStateListener, FfiTimelineListener, FfiTypingListener,
+    FfiVerificationListener,
 };
 #[cfg(feature = "matrix-live")]
 pub use session::{FfiMatrixSession, ffi_discover_homeserver};
@@ -19,10 +20,11 @@ pub use tools::{
     ffi_parse_sticker_pack,
 };
 pub use types::{
-    FfiAlbumLayoutSlot, FfiCallSignalEvent, FfiCallSignalKind, FfiChatError, FfiDirectoryUser,
-    FfiFolderId, FfiFolderSummary, FfiHomeserverInfo, FfiLiveKitJoinInfo, FfiMediaAlbumItem,
-    FfiMediaInfo, FfiMessageContent, FfiPushNotification, FfiPushNotificationKind, FfiReactionBadge,
-    FfiReplyPreview, FfiRoomDetails, FfiRoomMemberInfo, FfiRoomSummary, FfiSearchHit, FfiSendState, FfiSpanKind,
-    FfiStickerFormat, FfiStickerItem, FfiStickerPack, FfiStyledSpan, FfiSyncState, FfiTimelineRow,
-    FfiVerificationEmoji, FfiVerificationStage, FfiVerificationUpdate,
+    FfiAlbumLayoutSlot, FfiCallKeyEvent, FfiCallSignalEvent, FfiCallSignalKind, FfiChatError,
+    FfiDirectoryUser, FfiFolderId, FfiFolderSummary, FfiHomeserverInfo, FfiLiveKitJoinInfo,
+    FfiMediaAlbumItem, FfiMediaInfo, FfiMessageContent, FfiPushNotification,
+    FfiPushNotificationKind, FfiReactionBadge, FfiReplyPreview, FfiRoomDetails, FfiRoomMemberInfo,
+    FfiRoomSummary, FfiSearchHit, FfiSendState, FfiSpanKind, FfiStickerFormat, FfiStickerItem,
+    FfiStickerPack, FfiStyledSpan, FfiSyncState, FfiTimelineRow, FfiVerificationEmoji,
+    FfiVerificationStage, FfiVerificationUpdate,
 };

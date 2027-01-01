@@ -3,7 +3,6 @@ package dev.chat.app.navigation
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
-import android.util.Base64
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -33,10 +32,13 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.ui.unit.dp
 import dev.chat.core.design.components.FloatingDockHeight
 import dev.chat.core.design.components.GlassSnackbarHost
@@ -65,7 +67,6 @@ import dev.chat.feature.calls.TelecomCallManager
 import dev.chat.feature.roomlist.RoomListScreen
 import dev.chat.feature.timeline.TimelineScreen
 import kotlinx.coroutines.launch
-import java.security.SecureRandom
 import java.util.UUID
 
 private data class PendingCallRequest(
@@ -74,15 +75,13 @@ private data class PendingCallRequest(
     val roomTitle: String,
     val isVideo: Boolean,
     val isDirect: Boolean,
-    val sframeKey: String,
     val isOutgoing: Boolean,
 )
 
-private fun generateSFrameKeyBase64(): String {
-    val bytes = ByteArray(32)
-    SecureRandom().nextBytes(bytes)
-    return Base64.encodeToString(bytes, Base64.NO_WRAP)
-}
+data class DeepLinkRoomIntent(
+    val roomId: String,
+    val accountUserId: String? = null,
+)
 
 data class DeepLinkCallIntent(
     val callId: String,
@@ -92,8 +91,8 @@ data class DeepLinkCallIntent(
     val callerName: String,
     val isVideo: Boolean,
     val isDirect: Boolean,
-    val sframeKey: String,
     val autoAnswer: Boolean,
+    val accountUserId: String? = null,
 )
 
 @Composable
@@ -101,7 +100,7 @@ fun ChatAppNavigation(
     repository: ChatRepository,
     callManager: TelecomCallManager,
     modifier: Modifier = Modifier,
-    deepLinkRoomId: String? = null,
+    deepLinkRoom: DeepLinkRoomIntent? = null,
     onConsumeDeepLinkRoom: () -> Unit = {},
     deepLinkCall: DeepLinkCallIntent? = null,
     onConsumeDeepLinkCall: () -> Unit = {},
@@ -168,16 +167,26 @@ fun ChatAppNavigation(
         }
     }
 
-    LaunchedEffect(deepLinkRoomId, rooms, authState) {
-        val target = deepLinkRoomId ?: return@LaunchedEffect
-        if (authState !is AuthState.Live) return@LaunchedEffect
-        val matched = rooms.find { it.roomId == target }
-        if (matched != null) {
-            fallbackActiveRoom = matched
+    var pendingInviteRoom by remember { mutableStateOf<RoomSummaryUi?>(null) }
+
+    LaunchedEffect(deepLinkRoom, rooms, authState) {
+        val target = deepLinkRoom ?: return@LaunchedEffect
+        val liveAuth = authState as? AuthState.Live ?: return@LaunchedEffect
+        if (!target.accountUserId.isNullOrBlank() && target.accountUserId != liveAuth.userId) {
+            onConsumeDeepLinkRoom()
+            return@LaunchedEffect
         }
-        activeRoomId = target
+        val matched = rooms.find { it.roomId == target.roomId } ?: return@LaunchedEffect
+        if (matched.isInvited) {
+            // Require explicit confirmation before joining an invited room
+            pendingInviteRoom = matched
+            onConsumeDeepLinkRoom()
+            return@LaunchedEffect
+        }
+        fallbackActiveRoom = matched
+        activeRoomId = target.roomId
         highlightEventId = null
-        MishmishNotificationManager.cancelRoomNotifications(context, target)
+        MishmishNotificationManager.cancelRoomNotifications(context, target.roomId)
         onConsumeDeepLinkRoom()
     }
 
@@ -193,10 +202,21 @@ fun ChatAppNavigation(
         }
     }
 
+    fun handleRoomSelection(selected: RoomSummaryUi) {
+        if (selected.isInvited) {
+            pendingInviteRoom = selected
+            return
+        }
+        fallbackActiveRoom = selected
+        highlightEventId = null
+        activeRoomId = selected.roomId
+    }
+
     LaunchedEffect(authState) {
         if (authState is AuthState.NeedsLogin) {
             activeRoomId = null
             fallbackActiveRoom = null
+            pendingInviteRoom = null
         }
     }
 
@@ -208,10 +228,10 @@ fun ChatAppNavigation(
             isVideo = req.isVideo,
             isDirect = req.isDirect,
             isOutgoing = req.isOutgoing,
-            sframeEnabled = req.sframeKey.isNotBlank(),
+            sframeEnabled = true,
         )
         if (req.isOutgoing) {
-            repository.sendCallRing(req.roomId, req.callId, req.isVideo, req.sframeKey)
+            repository.sendCallRing(req.roomId, req.callId, req.isVideo)
         }
         scope.launch {
             val lkInfo = repository.fetchLiveKitJoinInfo(req.roomId)
@@ -220,9 +240,10 @@ fun ChatAppNavigation(
             if (lkInfo != null) {
                 callManager.connectToLiveKit(
                     callId = req.callId,
+                    roomId = req.roomId,
                     livekitUrl = lkInfo.livekitUrl,
                     jwtToken = lkInfo.jwtToken,
-                    sframeKey = req.sframeKey,
+                    participantId = lkInfo.participantId,
                 )
             } else {
                 callManager.updateStatus("Couldn't connect to call server")
@@ -309,9 +330,13 @@ fun ChatAppNavigation(
 
     LaunchedEffect(deepLinkCall, authState) {
         val incoming = deepLinkCall ?: return@LaunchedEffect
-        if (authState !is AuthState.Live) return@LaunchedEffect
+        val liveAuth = authState as? AuthState.Live ?: return@LaunchedEffect
+        if (!incoming.accountUserId.isNullOrBlank() && incoming.accountUserId != liveAuth.userId) {
+            onConsumeDeepLinkCall()
+            return@LaunchedEffect
+        }
         MishmishNotificationManager.cancelCallNotification(context, incoming.callId)
-        if (incoming.autoAnswer && incoming.sframeKey.isNotBlank()) {
+        if (incoming.autoAnswer) {
             requestPermissionsAndConnect(
                 PendingCallRequest(
                     callId = incoming.callId,
@@ -319,11 +344,10 @@ fun ChatAppNavigation(
                     roomTitle = incoming.roomName,
                     isVideo = incoming.isVideo,
                     isDirect = incoming.isDirect,
-                    sframeKey = incoming.sframeKey,
                     isOutgoing = false,
                 ),
             )
-        } else if (incoming.sframeKey.isNotBlank()) {
+        } else {
             callManager.onIncomingCallSignal(
                 dev.chat.core.rust.model.IncomingCallSignalUi(
                     callId = incoming.callId,
@@ -332,7 +356,6 @@ fun ChatAppNavigation(
                     callerId = incoming.callerId,
                     callerName = incoming.callerName,
                     isVideo = incoming.isVideo,
-                    sframeKey = incoming.sframeKey,
                     isRing = true,
                     isDirect = incoming.isDirect,
                 ),
@@ -344,7 +367,7 @@ fun ChatAppNavigation(
     fun launchOutgoingCall(room: RoomSummaryUi, isVideo: Boolean) {
         val recentIncoming = callManager.peekRecentIncomingForRoom(room.roomId)
         val req = if (recentIncoming != null) {
-            // Peer already rang this room — join their exact call & shared SFrame key!
+            // Peer already rang this room — join their exact call!
             callManager.dismissIncomingCall()
             PendingCallRequest(
                 callId = recentIncoming.callId,
@@ -352,7 +375,6 @@ fun ChatAppNavigation(
                 roomTitle = room.displayName,
                 isVideo = isVideo || recentIncoming.isVideo,
                 isDirect = room.isDirect,
-                sframeKey = recentIncoming.sframeKey,
                 isOutgoing = false,
             )
         } else {
@@ -362,7 +384,6 @@ fun ChatAppNavigation(
                 roomTitle = room.displayName,
                 isVideo = isVideo,
                 isDirect = room.isDirect,
-                sframeKey = generateSFrameKeyBase64(),
                 isOutgoing = true,
             )
         }
@@ -404,7 +425,6 @@ fun ChatAppNavigation(
                                 roomTitle = accepted.roomTitle,
                                 isVideo = accepted.isVideo,
                                 isDirect = accepted.isDirect,
-                                sframeKey = accepted.sframeKey,
                                 isOutgoing = false,
                             ),
                         )
@@ -459,11 +479,7 @@ fun ChatAppNavigation(
                             ) {
                                 RoomListScreen(
                                     repository = repository,
-                                    onRoomClick = { selected ->
-                                        fallbackActiveRoom = selected
-                                        highlightEventId = null
-                                        activeRoomId = selected.roomId
-                                    },
+                                    onRoomClick = ::handleRoomSelection,
                                     onSearchHitClick = { selected, eventId ->
                                         fallbackActiveRoom = selected
                                         highlightEventId = eventId
@@ -564,11 +580,7 @@ fun ChatAppNavigation(
                                         if (compactRoom == null) {
                                             RoomListScreen(
                                                 repository = repository,
-                                                onRoomClick = { selected ->
-                                                    fallbackActiveRoom = selected
-                                                    highlightEventId = null
-                                                    activeRoomId = selected.roomId
-                                                },
+                                                onRoomClick = ::handleRoomSelection,
                                                 onSearchHitClick = { selected, eventId ->
                                                     fallbackActiveRoom = selected
                                                     highlightEventId = eventId
@@ -610,6 +622,35 @@ fun ChatAppNavigation(
                 .imePadding()
                 .padding(bottom = if (activeRoomId == null) FloatingDockHeight + 18.dp else 8.dp),
         )
+
+        val inviteToConfirm = pendingInviteRoom
+        if (inviteToConfirm != null && authState is AuthState.Live) {
+            AlertDialog(
+                onDismissRequest = { pendingInviteRoom = null },
+                title = { Text("Join ${inviteToConfirm.displayName}?") },
+                text = { Text("Accept this invitation to join the chat and start receiving messages.") },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            val target = inviteToConfirm
+                            pendingInviteRoom = null
+                            repository.acceptRoomInvite(target.roomId) {
+                                fallbackActiveRoom = target.copy(isInvited = false, lastMessagePreview = "")
+                                highlightEventId = null
+                                activeRoomId = target.roomId
+                            }
+                        },
+                    ) {
+                        Text("Join")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingInviteRoom = null }) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
 
         val verification = activeVerification
         if (verification != null && authState is AuthState.Live) {

@@ -28,6 +28,10 @@ class NotificationActionReceiver : BroadcastReceiver() {
         app.pushScope.launch {
             try {
                 withTimeout(ACTION_TIMEOUT_MS) {
+                    val expectedUserId = intent
+                        .getStringExtra(MishmishNotificationManager.EXTRA_ACCOUNT_USER_ID)
+                        ?.takeIf { it.isNotBlank() }
+
                     when (intent.action) {
                         MishmishNotificationManager.ACTION_QUICK_REPLY -> {
                             val roomId = intent.getStringExtra(MishmishNotificationManager.EXTRA_OPEN_ROOM_ID)
@@ -46,6 +50,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                                     roomId = roomId,
                                     roomName = roomName,
                                     isDirect = isDirect,
+                                    accountUserId = expectedUserId,
                                 )
                                 return@withTimeout
                             }
@@ -61,7 +66,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                                 return@withTimeout
                             }
 
-                            val res = repository.sendQuickReply(roomId, replyText)
+                            val res = repository.sendQuickReply(roomId, replyText, expectedUserId)
                             if (res.isSuccess) {
                                 MishmishNotificationManager.appendLocalReplyToNotification(
                                     context = appContext,
@@ -69,6 +74,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                                     roomName = roomName.ifBlank { "Chat" },
                                     isDirect = isDirect,
                                     replyBody = replyText,
+                                    accountUserId = expectedUserId,
                                 )
                             } else {
                                 // Clear Android's inline RemoteInput progress spinner on failure
@@ -77,6 +83,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                                     roomId = roomId,
                                     roomName = roomName,
                                     isDirect = isDirect,
+                                    accountUserId = expectedUserId,
                                 )
                             }
                         }
@@ -85,7 +92,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                             val roomId = intent.getStringExtra(MishmishNotificationManager.EXTRA_OPEN_ROOM_ID)
                                 ?: return@withTimeout
                             if (roomId != "mishmish_test_notification") {
-                                repository.markRoomReadFromNotification(roomId)
+                                repository.markRoomReadFromNotification(roomId, expectedUserId)
                             }
                             MishmishNotificationManager.cancelRoomNotifications(appContext, roomId)
                         }
@@ -101,7 +108,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                             }
                             MishmishNotificationManager.cancelCallNotification(appContext, callId)
                             if (!roomId.isNullOrBlank()) {
-                                repository.sendCallHangupFromNotification(roomId, callId)
+                                repository.sendCallHangupFromNotification(roomId, callId, expectedUserId)
                             }
                         }
 
@@ -126,6 +133,9 @@ class NotificationActionReceiver : BroadcastReceiver() {
                             roomId = roomId,
                             roomName = intent.getStringExtra(MishmishNotificationManager.EXTRA_ROOM_NAME).orEmpty(),
                             isDirect = intent.getBooleanExtra(MishmishNotificationManager.EXTRA_IS_DIRECT, true),
+                            accountUserId = intent
+                                .getStringExtra(MishmishNotificationManager.EXTRA_ACCOUNT_USER_ID)
+                                ?.takeIf { it.isNotBlank() },
                         )
                     }
                 }

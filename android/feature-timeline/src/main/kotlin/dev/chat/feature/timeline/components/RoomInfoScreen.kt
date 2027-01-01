@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
@@ -336,12 +337,12 @@ fun RoomInfoScreen(
 
             val members = details?.members.orEmpty()
             if (members.isNotEmpty() || !room.isDirect) {
-                item(key = "members_card") {
+                item(key = "members_header") {
                     TactileCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp)) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 8.dp),
+                                .padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
@@ -383,8 +384,25 @@ fun RoomInfoScreen(
                                 }
                             }
                         }
+                    }
+                }
 
-                        members.forEachIndexed { idx, member ->
+                itemsIndexed(
+                    items = members,
+                    key = { _, member -> "member_${member.userId}" },
+                ) { idx, member ->
+                    val rowShape = when {
+                        members.size == 1 -> RoundedCornerShape(20.dp)
+                        idx == 0 -> RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 4.dp, bottomEnd = 4.dp)
+                        idx == members.lastIndex -> RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp, bottomStart = 20.dp, bottomEnd = 20.dp)
+                        else -> RoundedCornerShape(4.dp)
+                    }
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = rowShape,
+                        color = palette.cardSurface,
+                    ) {
+                        Column {
                             MemberRowItem(
                                 member = member,
                                 onVerifyMember = if (!member.isSelf && !member.isInvited && !member.isVerified) {

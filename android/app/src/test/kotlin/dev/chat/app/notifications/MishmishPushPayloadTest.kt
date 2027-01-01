@@ -57,7 +57,6 @@ class MishmishPushPayloadTest {
             callerName = "Alice",
             isVideo = true,
             isDirect = true,
-            sframeKey = "secret-key-base64",
             autoAnswer = true,
             createdAtMs = now,
         )
@@ -78,7 +77,7 @@ class MishmishPushPayloadTest {
         val consumed = MishmishNotificationManager.consumePendingCallNonce(answerNonce, nowMs = now + 5_000L)
         assertNotNull(consumed)
         assertTrue(consumed?.autoAnswer == true)
-        assertEquals("secret-key-base64", consumed?.sframeKey)
+        assertEquals("call-1", consumed?.callId)
         assertNull(MishmishNotificationManager.consumePendingCallNonce(answerNonce, nowMs = now + 5_000L))
         assertNull(MishmishNotificationManager.consumePendingCallNonce(openNonce, nowMs = now + 5_000L))
 
@@ -99,5 +98,41 @@ class MishmishPushPayloadTest {
         assertFalse(MishmishNotificationManager.markEventNotifiedIfNew(eventId, nowMs = t0 + 10_000L))
         // Allowed again after TTL expires
         assertTrue(MishmishNotificationManager.markEventNotifiedIfNew(eventId, nowMs = t0 + 305_000L))
+    }
+
+    @Test
+    fun roomOpenNonceIsSingleUseAndAccountBound() {
+        val now = 1_700_000_000_000L
+        val nonce = MishmishNotificationManager.registerPendingRoomOpenPayload(
+            PendingRoomOpenPayload(
+                roomId = "!dm:mishmi.sh",
+                accountUserId = "@alice:mishmi.sh",
+                createdAtMs = now,
+            ),
+            nowMs = now,
+        )
+
+        assertNull(MishmishNotificationManager.consumePendingRoomOpenNonce("forged-room-nonce", nowMs = now))
+
+        val consumed = MishmishNotificationManager.consumePendingRoomOpenNonce(nonce, nowMs = now + 10_000L)
+        assertNotNull(consumed)
+        assertEquals("!dm:mishmi.sh", consumed?.roomId)
+        assertEquals("@alice:mishmi.sh", consumed?.accountUserId)
+        assertNull(MishmishNotificationManager.consumePendingRoomOpenNonce(nonce, nowMs = now + 10_000L))
+
+        val expired = MishmishNotificationManager.registerPendingRoomOpenPayload(
+            PendingRoomOpenPayload(
+                roomId = "!old:mishmi.sh",
+                accountUserId = "@alice:mishmi.sh",
+                createdAtMs = now,
+            ),
+            nowMs = now,
+        )
+        assertNull(
+            MishmishNotificationManager.consumePendingRoomOpenNonce(
+                expired,
+                nowMs = now + 25L * 60 * 60 * 1000L,
+            ),
+        )
     }
 }

@@ -4,8 +4,9 @@ use std::sync::Arc;
 use chat_core::matrix::LiveMatrixSession;
 
 use crate::listeners::{
-    FfiCallSignalListener, FfiNotificationListener, FfiRoomListListener, FfiSubscription,
-    FfiSyncStateListener, FfiTimelineListener, FfiTypingListener, FfiVerificationListener,
+    FfiCallKeyListener, FfiCallSignalListener, FfiNotificationListener, FfiRoomListListener,
+    FfiSubscription, FfiSyncStateListener, FfiTimelineListener, FfiTypingListener,
+    FfiVerificationListener,
 };
 use crate::types::{
     FfiChatError, FfiDirectoryUser, FfiHomeserverInfo, FfiLiveKitJoinInfo, FfiPushNotification,
@@ -510,10 +511,9 @@ impl FfiMatrixSession {
         room_id: String,
         call_id: String,
         is_video: bool,
-        sframe_key: String,
     ) -> Result<(), FfiChatError> {
         self.inner
-            .send_call_ring(&room_id, &call_id, is_video, &sframe_key)
+            .send_call_ring(&room_id, &call_id, is_video)
             .await
             .map_err(Into::into)
     }
@@ -529,12 +529,47 @@ impl FfiMatrixSession {
             .map_err(Into::into)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn distribute_call_key(
+        &self,
+        room_id: String,
+        call_id: String,
+        participant_id: String,
+        key_index: u32,
+        key_generation: u64,
+        key_base64: String,
+        target_participant_ids: Option<Vec<String>>,
+    ) -> Result<u32, FfiChatError> {
+        self.inner
+            .distribute_call_key(
+                &room_id,
+                &call_id,
+                &participant_id,
+                key_index,
+                key_generation,
+                &key_base64,
+                target_participant_ids.as_deref(),
+            )
+            .await
+            .map_err(Into::into)
+    }
+
     pub fn subscribe_call_signals(
         &self,
         listener: Arc<dyn FfiCallSignalListener>,
     ) -> Arc<FfiSubscription> {
         let handle = self.inner.subscribe_call_signals(move |event| {
             listener.on_call_signal(event.into());
+        });
+        FfiSubscription::new(handle)
+    }
+
+    pub fn subscribe_call_keys(
+        &self,
+        listener: Arc<dyn FfiCallKeyListener>,
+    ) -> Arc<FfiSubscription> {
+        let handle = self.inner.subscribe_call_keys(move |event| {
+            listener.on_call_key(event.into());
         });
         FfiSubscription::new(handle)
     }

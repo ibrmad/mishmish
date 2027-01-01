@@ -22,8 +22,12 @@ use tokio::task::JoinHandle;
 
 use crate::error::{ChatError, ChatResult};
 use crate::models::{DirectoryUser, RoomDetails, RoomMemberInfo, RoomSummary};
+use crate::search::SearchCommand;
 
 use super::LiveMatrixSession;
+
+const MAX_ROOM_DETAILS_MEMBERS: usize = 500;
+const MAX_TYPING_USERS: usize = 20;
 
 impl LiveMatrixSession {
     /// Creates a new encrypted or unencrypted Matrix room on the homeserver and returns its room ID.
@@ -216,13 +220,22 @@ impl LiveMatrixSession {
             });
         }
 
-        // Sort: Admins/Mods first, then self, then alphabetical
-        members.sort_by(|a, b| {
+        // Sort: Admins/Mods first, then joined before invited, then alphabetical (precomputed keys)
+        let mut keyed: Vec<(String, RoomMemberInfo)> = members
+            .into_iter()
+            .map(|m| (m.display_name.to_lowercase(), m))
+            .collect();
+        keyed.sort_by(|(a_low, a), (b_low, b)| {
             b.power_level
                 .cmp(&a.power_level)
                 .then_with(|| a.is_invited.cmp(&b.is_invited))
-                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+                .then_with(|| a_low.cmp(b_low))
         });
+        let members: Vec<RoomMemberInfo> = keyed
+            .into_iter()
+            .take(MAX_ROOM_DETAILS_MEMBERS)
+            .map(|(_, m)| m)
+            .collect();
 
         Ok(RoomDetails {
             room_id: room.room_id().to_string(),
@@ -280,6 +293,15 @@ impl LiveMatrixSession {
         room.leave()
             .await
             .map_err(|e| ChatError::Protocol(e.to_string()))?;
+        // Purge local derived state (cached Timeline + live unread + RAM FTS index)
+        self.timelines.lock().await.remove(room_id_str);
+        if let Ok(mut counts) = self.live_unread_counts.lock() {
+            counts.remove(room_id_str);
+        }
+        let _ = self
+            .search_writer_tx
+            .send(SearchCommand::RemoveRoom(room_id_str.to_string()))
+            .await;
         Ok(())
     }
 
@@ -297,7 +319,7 @@ impl LiveMatrixSession {
             let callback = Arc::clone(&cb);
             async move {
                 let mut names = Vec::new();
-                for uid in ev.content.user_ids {
+                for uid in ev.content.user_ids.into_iter().take(MAX_TYPING_USERS) {
                     let uid_str = uid.as_str();
                     if own.as_deref() == Some(uid_str) {
                         continue;
@@ -465,13 +487,16 @@ impl LiveMatrixSession {
 
 async fn build_room_summaries(
     client: &Client,
-    active_room_id: &Arc<Mutex<Option<String>>>,
+    active_room_id: &Arc<Mutex<Option<(String, u64)>>>,
     live_unread_counts: &Arc<Mutex<HashMap<String, u32>>>,
     listened_rooms: &mut HashSet<OwnedRoomId>,
 ) -> ChatResult<Vec<RoomSummary>> {
     let joined = client.rooms();
     let mut summaries = Vec::with_capacity(joined.len());
-    let open_room = active_room_id.lock().ok().and_then(|g| g.clone());
+    let open_room = active_room_id
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(rid, _)| rid.clone()));
     let live_counts_snapshot = live_unread_counts
         .lock()
         .map(|g| g.clone())
@@ -519,7 +544,7 @@ async fn build_room_summaries(
         let last_activity_ts_ms = if latest_ts > 0 { latest_ts } else { recency_ts };
 
         let (last_message_preview, last_message_sender) = if is_invited {
-            (Some("Room invite — tap to join".to_string()), None)
+            (Some("Room invite, tap to join".to_string()), None)
         } else {
             extract_latest_event_preview(&latest)
         };
@@ -530,6 +555,7 @@ async fn build_room_summaries(
             avatar_mxc: room.avatar_url().map(|u| u.to_string()),
             is_direct,
             is_encrypted,
+            is_invited,
             is_pinned: room.is_favourite(),
             is_muted: false,
             parent_space_ids: vec![],
@@ -568,7 +594,7 @@ fn extract_latest_event_preview(latest: &UiLatestEventValue) -> (Option<String>,
             (preview_for_timeline_content(content), Some("You".to_string()))
         }
         UiLatestEventValue::RemoteInvite { .. } => {
-            (Some("Room invite — tap to join".to_string()), None)
+            (Some("Room invite, tap to join".to_string()), None)
         }
         UiLatestEventValue::None => (None, None),
     }

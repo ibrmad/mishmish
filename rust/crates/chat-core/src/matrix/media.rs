@@ -4,13 +4,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 const MAX_MEDIA_CACHE_BYTES: u64 = 250 * 1024 * 1024; // 250 MB LRU cap
+const MAX_SINGLE_MEDIA_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024; // 64 MiB per-item safety ceiling
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use matrix_sdk::attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo};
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
 use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
 use matrix_sdk::ruma::events::GlobalAccountDataEventType;
-use matrix_sdk::ruma::events::room::{ImageInfo, MediaSource};
+use matrix_sdk::ruma::events::room::{EncryptedFile, ImageInfo, MediaSource};
 use matrix_sdk::ruma::events::sticker::{StickerEventContent, StickerMediaSource};
 use matrix_sdk::ruma::{OwnedMxcUri, UInt};
 use serde_json::value::RawValue;
@@ -220,6 +221,12 @@ impl LiveMatrixSession {
 
     /// Fetches an authenticated (`MSC3916`) and optionally E2EE-encrypted Matrix media item to our
     /// deterministic local disk cache, returning the local file path for zero-copy Android Coil 3 loading.
+    ///
+    /// Security invariants:
+    /// - Rejects non-`mxc://` URIs.
+    /// - Parses and validates `encrypted_file_json` BEFORE any cache lookup and binds the canonical
+    ///   `EncryptedFile` key/iv/hash descriptor (or `"plain"`) into the cache key so plain vs.
+    ///   encrypted fetches or mismatched descriptors can never collide on a cached file.
     pub async fn fetch_media_to_cache(
         &self,
         mxc_uri: &str,
@@ -227,22 +234,36 @@ impl LiveMatrixSession {
         thumbnail_width: Option<u32>,
         thumbnail_height: Option<u32>,
     ) -> ChatResult<PathBuf> {
+        let clean_mxc = mxc_uri.trim();
+        if !clean_mxc.starts_with("mxc://") {
+            return Err(ChatError::Media("media URI must use mxc://".to_string()));
+        }
+
+        let (source, descriptor_tag) = if let Some(enc_json) = encrypted_file_json {
+            let encrypted_file: EncryptedFile = serde_json::from_str(enc_json)
+                .map_err(|e| ChatError::Media(format!("invalid encrypted file JSON: {e}")))?;
+            if encrypted_file.url.as_str() != clean_mxc {
+                return Err(ChatError::Media(
+                    "encrypted media descriptor URL does not match mxc URI".to_string(),
+                ));
+            }
+            let tag = encrypted_file_descriptor_tag(&encrypted_file)?;
+            (MediaSource::Encrypted(Box::new(encrypted_file)), tag)
+        } else {
+            (
+                MediaSource::Plain(OwnedMxcUri::from(clean_mxc)),
+                "plain".to_string(),
+            )
+        };
+
         let variant = match (thumbnail_width, thumbnail_height) {
             (Some(w), Some(h)) => format!("thumb_{w}x{h}"),
             _ => "full".to_string(),
         };
-        let cache_path = self.media_cache_path_for(mxc_uri, &variant);
+        let cache_path = self.media_cache_path_for(clean_mxc, &variant, &descriptor_tag);
         if cache_path.exists() {
             return Ok(cache_path);
         }
-
-        let source = if let Some(enc_json) = encrypted_file_json {
-            let encrypted_file = serde_json::from_str(enc_json)
-                .map_err(|e| ChatError::Media(format!("invalid encrypted file JSON: {e}")))?;
-            MediaSource::Encrypted(Box::new(encrypted_file))
-        } else {
-            MediaSource::Plain(OwnedMxcUri::from(mxc_uri))
-        };
 
         let format = match (thumbnail_width, thumbnail_height) {
             (Some(w), Some(h)) => MediaFormat::Thumbnail(MediaThumbnailSettings::new(
@@ -259,11 +280,19 @@ impl LiveMatrixSession {
             .await
             .map_err(|e| ChatError::Media(e.to_string()))?;
 
+        if bytes.len() > MAX_SINGLE_MEDIA_DOWNLOAD_BYTES {
+            return Err(ChatError::Media(format!(
+                "downloaded media exceeds {} MiB limit",
+                MAX_SINGLE_MEDIA_DOWNLOAD_BYTES / (1024 * 1024)
+            )));
+        }
+
         let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_path = cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-        tokio::fs::write(&tmp_path, &bytes)
-            .await
-            .map_err(|e| ChatError::Storage(e.to_string()))?;
+        if let Err(e) = tokio::fs::write(&tmp_path, &bytes).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(ChatError::Storage(e.to_string()));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -282,14 +311,38 @@ impl LiveMatrixSession {
         Ok(cache_path)
     }
 
-    pub fn media_cache_path_for(&self, mxc_uri: &str, variant: &str) -> PathBuf {
-        let mut hasher = Sha256::new();
-        hasher.update(mxc_uri.as_bytes());
-        hasher.update(b"|");
-        hasher.update(variant.as_bytes());
-        let key = hex::encode(hasher.finalize());
-        self.media_cache_dir.join(key)
+    pub fn media_cache_path_for(
+        &self,
+        mxc_uri: &str,
+        variant: &str,
+        descriptor_tag: &str,
+    ) -> PathBuf {
+        self.media_cache_dir
+            .join(compute_media_cache_key(mxc_uri, variant, descriptor_tag))
     }
+}
+
+fn compute_media_cache_key(mxc_uri: &str, variant: &str, descriptor_tag: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(mxc_uri.as_bytes());
+    hasher.update(b"|");
+    hasher.update(variant.as_bytes());
+    hasher.update(b"|");
+    hasher.update(descriptor_tag.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn encrypted_file_descriptor_tag(file: &EncryptedFile) -> ChatResult<String> {
+    // Round-trip through serde_json::Value (BTreeMap-backed objects) for deterministic key order
+    // across all EncryptedFile fields (url, v, iv, key, hashes).
+    let canonical_val = serde_json::to_value(file)
+        .map_err(|e| ChatError::Media(format!("failed to canonicalize encrypted file: {e}")))?;
+    let canonical_bytes = serde_json::to_vec(&canonical_val)
+        .map_err(|e| ChatError::Media(format!("failed to serialize encrypted file: {e}")))?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"enc|");
+    hasher.update(&canonical_bytes);
+    Ok(format!("enc:{}", hex::encode(hasher.finalize())))
 }
 
 pub(super) fn extract_media_source(source: &MediaSource) -> (String, Option<String>) {
@@ -373,5 +426,56 @@ mod tests {
         assert!(!old_file.exists(), "oldest cached file should be evicted");
         assert!(new_file.exists(), "newest cached file should be kept");
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn media_cache_key_binds_encrypted_descriptor_and_separates_plain_vs_encrypted() {
+        let desc_a: EncryptedFile = serde_json::from_str(
+            r#"{
+                "url": "mxc://mishmi.sh/media123",
+                "v": "v2",
+                "iv": "AAAAAAAAAAAAAAAAAAAAAA",
+                "hashes": {"sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"},
+                "key": {
+                    "kty": "oct",
+                    "key_ops": ["encrypt", "decrypt"],
+                    "alg": "A256CTR",
+                    "k": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    "ext": true
+                }
+            }"#,
+        )
+        .unwrap();
+        let desc_b: EncryptedFile = serde_json::from_str(
+            r#"{
+                "url": "mxc://mishmi.sh/media123",
+                "v": "v2",
+                "iv": "BBBBBBBBBBBBBBBBBBBBBB",
+                "hashes": {"sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"},
+                "key": {
+                    "kty": "oct",
+                    "key_ops": ["encrypt", "decrypt"],
+                    "alg": "A256CTR",
+                    "k": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    "ext": true
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let key_plain = compute_media_cache_key("mxc://mishmi.sh/media123", "full", "plain");
+        let key_a = compute_media_cache_key(
+            "mxc://mishmi.sh/media123",
+            "full",
+            &encrypted_file_descriptor_tag(&desc_a).unwrap(),
+        );
+        let key_b = compute_media_cache_key(
+            "mxc://mishmi.sh/media123",
+            "full",
+            &encrypted_file_descriptor_tag(&desc_b).unwrap(),
+        );
+
+        assert_ne!(key_plain, key_a, "plain and encrypted cache keys must never collide");
+        assert_ne!(key_a, key_b, "distinct EncryptedFile descriptors must not share cache key");
     }
 }

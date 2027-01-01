@@ -85,6 +85,7 @@ mod tests {
             avatar_mxc: None,
             is_direct: direct,
             is_encrypted: true,
+            is_invited: false,
             is_pinned: pinned,
             is_muted: false,
             parent_space_ids: vec!["!space1:example.com".to_string()],
