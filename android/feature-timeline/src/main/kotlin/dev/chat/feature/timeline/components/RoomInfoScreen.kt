@@ -75,6 +75,7 @@ import com.adamglin.phosphoricons.regular.ShareNetwork
 import com.adamglin.phosphoricons.regular.SignOut
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.TactileFeedback
+import dev.chat.core.design.components.mirrorInRtl
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
@@ -115,6 +116,8 @@ fun RoomInfoScreen(
     val context = LocalContext.current
 
     var details by remember(room.roomId) { mutableStateOf<RoomDetailsUi?>(null) }
+    var isLoadingDetails by remember(room.roomId) { mutableStateOf(true) }
+    var loadDetailsFailed by remember(room.roomId) { mutableStateOf(false) }
     var reloadNonce by remember(room.roomId) { mutableIntStateOf(0) }
     val activeVerification by repository.activeVerification.collectAsStateWithLifecycle()
     var showEditDialog by remember { mutableStateOf(false) }
@@ -139,8 +142,15 @@ fun RoomInfoScreen(
     }
 
     LaunchedEffect(room.roomId, reloadNonce) {
+        isLoadingDetails = true
         val loaded = repository.loadRoomDetails(room.roomId)
-        if (loaded != null) details = loaded
+        isLoadingDetails = false
+        if (loaded != null) {
+            details = loaded
+            loadDetailsFailed = false
+        } else if (details == null) {
+            loadDetailsFailed = true
+        }
     }
 
     val sharedMedia = remember(timelineRows) {
@@ -179,11 +189,11 @@ fun RoomInfoScreen(
                 .navigationBarsPadding(),
             contentPadding = PaddingValues(top = 4.dp, bottom = 36.dp),
         ) {
-            item(key = "header_nav") {
+            item(key = "header_nav", contentType = "header_nav") {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(56.dp)
+                        .heightIn(min = 56.dp)
                         .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -192,6 +202,7 @@ fun RoomInfoScreen(
                         icon = PhosphorIcons.Bold.ArrowLeft,
                         contentDescription = "Back",
                         onClick = onBack,
+                        iconModifier = Modifier.mirrorInRtl(),
                     )
                     if (canEditGroup) {
                         RoomInfoActionIcon(
@@ -203,7 +214,7 @@ fun RoomInfoScreen(
                 }
             }
 
-            item(key = "profile_hero") {
+            item(key = "profile_hero", contentType = "profile_hero") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -211,6 +222,9 @@ fun RoomInfoScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     val roomAvatarMxc = details?.avatarMxc ?: room.avatarMxc
+                    val roomAvatarReq = remember(roomAvatarMxc) {
+                        matrixAvatarRequest(roomAvatarMxc, sizePx = 280)
+                    }
                     Box(
                         modifier = if (canEditGroup) {
                             Modifier.tactileClickable(
@@ -228,7 +242,7 @@ fun RoomInfoScreen(
                         TactileAvatar(
                             seedKey = room.roomId,
                             displayName = displayTitle,
-                            avatarModel = matrixAvatarRequest(roomAvatarMxc, sizePx = 280),
+                            avatarModel = roomAvatarReq,
                             size = 86.dp,
                         )
                         if (canEditGroup) {
@@ -330,7 +344,7 @@ fun RoomInfoScreen(
 
             val inviteLink = details?.inviteLink
             if (!room.isDirect && !inviteLink.isNullOrBlank()) {
-                item(key = "group_invite_link") {
+                item(key = "group_invite_link", contentType = "group_invite_link") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -388,7 +402,7 @@ fun RoomInfoScreen(
             }
 
             if (sharedMedia.isNotEmpty()) {
-                item(key = "shared_media") {
+                item(key = "shared_media", contentType = "shared_media") {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -461,8 +475,8 @@ fun RoomInfoScreen(
             }
 
             val members = details?.members.orEmpty()
-            if (members.isNotEmpty() || !room.isDirect) {
-                item(key = "members_header") {
+            if (members.isNotEmpty() || !room.isDirect || isLoadingDetails || loadDetailsFailed) {
+                item(key = "members_header", contentType = "members_header") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -471,13 +485,42 @@ fun RoomInfoScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = "Members (${members.size})",
+                            text = when {
+                                members.isNotEmpty() -> "Members (${members.size})"
+                                isLoadingDetails -> "Loading members…"
+                                loadDetailsFailed -> "Couldn't load members"
+                                else -> "Members (0)"
+                            },
                             style = MaterialTheme.typography.labelMedium.tabular(),
                             fontWeight = FontWeight.SemiBold,
                             color = palette.accentContent,
                             modifier = Modifier.padding(vertical = 6.dp),
                         )
-                        if (!room.isDirect) {
+                        if (loadDetailsFailed && !isLoadingDetails && members.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .tactileClickable(
+                                        onClick = { reloadNonce++ },
+                                        feedback = TactileFeedback.Tap,
+                                        pressedScale = 0.92f,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = palette.subtleSurface,
+                                ) {
+                                    Text(
+                                        text = "Retry",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.accentContent,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    )
+                                }
+                            }
+                        } else if (!room.isDirect) {
                             Box(
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
@@ -562,7 +605,7 @@ fun RoomInfoScreen(
                 }
             }
 
-            item(key = "leave_row") {
+            item(key = "leave_row", contentType = "leave_row") {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -664,6 +707,7 @@ private fun RoomInfoActionIcon(
     icon: ImageVector,
     contentDescription: String,
     onClick: () -> Unit,
+    iconModifier: Modifier = Modifier,
 ) {
     Box(
         modifier = Modifier
@@ -676,7 +720,7 @@ private fun RoomInfoActionIcon(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
-            modifier = Modifier.size(20.dp),
+            modifier = iconModifier.size(20.dp),
         )
     }
 }
@@ -802,10 +846,11 @@ private fun MemberRowItem(
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        val memberAvatarReq = remember(member.avatarMxc) { matrixAvatarRequest(member.avatarMxc) }
         TactileAvatar(
             seedKey = member.userId,
             displayName = member.displayName,
-            avatarModel = matrixAvatarRequest(member.avatarMxc),
+            avatarModel = memberAvatarReq,
             size = 42.dp,
         )
         Spacer(Modifier.width(12.dp))

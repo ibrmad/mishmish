@@ -39,6 +39,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -51,6 +56,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.adamglin.PhosphorIcons
 import com.adamglin.phosphoricons.Bold
@@ -83,6 +89,8 @@ import dev.chat.core.rust.model.StyledSpanUi
 import dev.chat.core.rust.model.TimelineRowUi
 import dev.chat.core.rust.repo.LinkPreviewUrl
 import dev.chat.feature.timeline.audio.VoicePlaybackState
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.coroutines.flow.StateFlow
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -808,7 +816,8 @@ internal fun FileAttachmentBubble(
 
     Row(
         modifier = Modifier
-            .width(236.dp)
+            .widthIn(max = 236.dp)
+            .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(tileBg)
             .tactileClickable(onClick = onClick, feedback = TactileFeedback.Tap, pressedScale = 0.97f)
@@ -854,12 +863,13 @@ fun VoiceNoteBubble(
     stableId: String,
     content: MessageContentUi.VoiceNote,
     isOwn: Boolean,
-    playbackState: VoicePlaybackState,
+    playbackStateFlow: StateFlow<VoicePlaybackState>,
     onTogglePlay: () -> Unit,
     onSeek: (Float) -> Unit,
     onCycleSpeed: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    val playbackState by playbackStateFlow.collectAsStateWithLifecycle()
     val palette = LocalChatPalette.current
     val isActive = playbackState.activeId == stableId
     val isPlaying = isActive && playbackState.isPlaying
@@ -879,7 +889,9 @@ fun VoiceNoteBubble(
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = modifier.width(248.dp),
+        modifier = modifier
+            .widthIn(max = 248.dp)
+            .fillMaxWidth(),
     ) {
         Box(
             modifier = Modifier
@@ -1000,47 +1012,61 @@ internal fun DeliveryStatusRow(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ReactionPillsRow(
-    reactions: List<ReactionUi>,
+    reactions: ImmutableList<ReactionUi>,
     onReactionClick: (String) -> Unit,
 ) {
     val palette = LocalChatPalette.current
     FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier.padding(top = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalArrangement = Arrangement.spacedBy(0.dp),
+        modifier = Modifier.padding(top = 2.dp),
     ) {
         reactions.forEach { reaction ->
-            Surface(
-                shape = CircleShape,
-                color = if (reaction.includesMe) palette.accentSoft else palette.cardSurface,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (reaction.includesMe) palette.accent else palette.cardBorder,
-                ),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .heightIn(min = 32.dp)
-                        .tactileClickable(
-                            onClick = { onReactionClick(reaction.emoji) },
-                            feedback = TactileFeedback.Tap,
-                            pressedScale = 0.88f,
-                        )
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(text = reaction.emoji, fontSize = 13.sp)
-                    Text(
-                        text = reaction.count.toString(),
-                        style = MaterialTheme.typography.labelSmall.tabular(),
-                        fontWeight = FontWeight.Bold,
-                        color = if (reaction.includesMe) {
-                            palette.accentContent
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
+            val a11yLabel = "Reaction ${reaction.emoji}, ${reaction.count}"
+            Box(
+                modifier = Modifier
+                    .widthIn(min = 48.dp)
+                    .heightIn(min = 48.dp)
+                    .tactileClickable(
+                        onClick = { onReactionClick(reaction.emoji) },
+                        role = Role.Button,
+                        feedback = TactileFeedback.Tap,
+                        pressedScale = 0.88f,
                     )
+                    .semantics(mergeDescendants = true) {
+                        selected = reaction.includesMe
+                        contentDescription = a11yLabel
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = if (reaction.includesMe) palette.accentSoft else palette.cardSurface,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (reaction.includesMe) palette.accent else palette.cardBorder,
+                    ),
+                    modifier = Modifier.clearAndSetSemantics {},
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = 32.dp)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(text = reaction.emoji, fontSize = 13.sp)
+                        Text(
+                            text = reaction.count.toString(),
+                            style = MaterialTheme.typography.labelSmall.tabular(),
+                            fontWeight = FontWeight.Bold,
+                            color = if (reaction.includesMe) {
+                                palette.accentContent
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                        )
+                    }
                 }
             }
         }

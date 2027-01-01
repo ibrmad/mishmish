@@ -33,11 +33,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
@@ -128,12 +130,13 @@ fun HeroVideoPlayer(
         onDispose { exoPlayer.release() }
     }
 
-    val backdropAlpha = (1f - (abs(dragOffsetY) / 420f)).coerceIn(0.45f, 1f)
-
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF120F0D).copy(alpha = 0.97f * backdropAlpha))
+            .drawBehind {
+                val backdropAlpha = (1f - (abs(dragOffsetY) / 420f)).coerceIn(0.45f, 1f)
+                drawRect(Color(0xFF120F0D).copy(alpha = 0.97f * backdropAlpha))
+            }
             .pointerInput(Unit) {
                 detectVerticalDragGestures(
                     onDragEnd = {
@@ -202,17 +205,21 @@ fun HeroVideoPlayer(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = video.senderName,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = Color(0xFFFAF7F2),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = video.timeLabel,
                     style = MaterialTheme.typography.labelSmall.tabular(),
                     color = Color(0xFFC2B8AE),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             Row(

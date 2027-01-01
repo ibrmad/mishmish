@@ -181,7 +181,7 @@ fun CallOverlayScreen(
     }
 
     val isSpeakingNow = callState.isRemoteSpeaking || callState.isLocalSpeaking
-    val speakingBoost by animateFloatAsState(
+    val speakingBoostState = animateFloatAsState(
         targetValue = if (isSpeakingNow) 1f else 0f,
         animationSpec = chatMotionSpec(ChatMotion.ease(280)),
         label = "call_speaking_boost",
@@ -255,12 +255,20 @@ fun CallOverlayScreen(
                 }
             },
     ) {
-        // 1. Warm espresso cinema backdrop tinted subtly by contact swatch and blurred portrait
-        CallAmbientBackdrop(
-            seedKey = callState.roomId,
-            speakingBoost = speakingBoost,
-            avatarMxc = resolvedAvatar,
-        )
+        // 1. Warm espresso cinema backdrop (skip expensive 58dp blur when full-screen video covers stage)
+        if (hasPrimaryVideo && !isGroupGrid) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(CallStageTokens.StageDeep),
+            )
+        } else {
+            CallAmbientBackdrop(
+                seedKey = callState.roomId,
+                speakingBoost = speakingBoostState.value,
+                avatarMxc = resolvedAvatar,
+            )
+        }
 
         val activeRoom = room
         val activeRemoteVideo = remoteVideo

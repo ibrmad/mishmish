@@ -156,7 +156,7 @@ internal fun LeaveRoomDialog(
                 onClick = onConfirmLeave,
                 shape = CircleShape,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.destructive,
+                    containerColor = palette.destructiveFill,
                     contentColor = Color.White,
                 ),
                 modifier = Modifier.heightIn(min = 48.dp),
@@ -220,9 +220,11 @@ internal fun InviteMemberDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 results.take(4).forEach { user ->
+                    val avatarReq = remember(user.avatarMxc) { matrixAvatarRequest(user.avatarMxc) }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .tactileClickable(onClick = { onInvite(user.userId) })
                             .padding(horizontal = 6.dp, vertical = 6.dp),
@@ -231,7 +233,7 @@ internal fun InviteMemberDialog(
                         TactileAvatar(
                             seedKey = user.userId,
                             displayName = user.displayName,
-                            avatarModel = matrixAvatarRequest(user.avatarMxc),
+                            avatarModel = avatarReq,
                             size = 34.dp,
                         )
                         Spacer(Modifier.width(10.dp))
@@ -312,10 +314,11 @@ internal fun MemberActionsBottomSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(bottom = 10.dp),
             ) {
+                val memberAvatarReq = remember(member.avatarMxc) { matrixAvatarRequest(member.avatarMxc) }
                 TactileAvatar(
                     seedKey = member.userId,
                     displayName = member.displayName,
-                    avatarModel = matrixAvatarRequest(member.avatarMxc),
+                    avatarModel = memberAvatarReq,
                     size = 44.dp,
                 )
                 Spacer(Modifier.width(12.dp))
@@ -395,7 +398,7 @@ internal fun MemberActionsBottomSheet(
                     },
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.destructive,
+                        containerColor = palette.destructiveFill,
                         contentColor = Color.White,
                     ),
                     modifier = Modifier.heightIn(min = 48.dp),

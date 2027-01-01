@@ -7,9 +7,9 @@ import androidx.compose.animation.BoundsTransform
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.core.spring
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 
 /** Shared transition scope provided at the app navigation root for fluid hero choreography. */
 val LocalSharedTransitionScope = staticCompositionLocalOf<SharedTransitionScope?> { null }
@@ -25,15 +25,16 @@ private val HeroSpringBoundsTransform = BoundsTransform { _, _ ->
  * Marks a composable (such as a room avatar) as a shared hero element flying cleanly between
  * RoomList and Timeline. No-op in two-pane mode or when reduced motion is enabled.
  */
-fun Modifier.chatSharedElement(key: String): Modifier = composed {
+@Composable
+fun Modifier.chatSharedElement(key: String): Modifier {
     val sharedScope = LocalSharedTransitionScope.current
     val visibilityScope = LocalAnimatedVisibilityScope.current
     val reduced = rememberReducedMotion()
-    if (sharedScope == null || visibilityScope == null || reduced) {
+    return if (sharedScope == null || visibilityScope == null || reduced) {
         this
     } else {
         with(sharedScope) {
-            this@composed.sharedElement(
+            this@chatSharedElement.sharedElement(
                 sharedContentState = rememberSharedContentState(key = key),
                 animatedVisibilityScope = visibilityScope,
                 boundsTransform = HeroSpringBoundsTransform,
@@ -45,15 +46,16 @@ fun Modifier.chatSharedElement(key: String): Modifier = composed {
 /**
  * Marks a text/container (such as a room title) to smoothly morph bounds between screens.
  */
-fun Modifier.chatSharedBounds(key: String): Modifier = composed {
+@Composable
+fun Modifier.chatSharedBounds(key: String): Modifier {
     val sharedScope = LocalSharedTransitionScope.current
     val visibilityScope = LocalAnimatedVisibilityScope.current
     val reduced = rememberReducedMotion()
-    if (sharedScope == null || visibilityScope == null || reduced) {
+    return if (sharedScope == null || visibilityScope == null || reduced) {
         this
     } else {
         with(sharedScope) {
-            this@composed.sharedBounds(
+            this@chatSharedBounds.sharedBounds(
                 sharedContentState = rememberSharedContentState(key = key),
                 animatedVisibilityScope = visibilityScope,
                 boundsTransform = HeroSpringBoundsTransform,

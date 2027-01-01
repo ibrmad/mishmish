@@ -424,10 +424,11 @@ private fun CallHistoryRowItem(
             .padding(start = 18.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        val callAvatarModel = remember(avatarMxc) { matrixAvatarRequest(avatarMxc) }
         TactileAvatar(
             seedKey = entry.roomId,
             displayName = entry.roomName,
-            avatarModel = matrixAvatarRequest(avatarMxc),
+            avatarModel = callAvatarModel,
             size = 48.dp,
         )
         Spacer(Modifier.width(12.dp))
@@ -489,12 +490,12 @@ private fun CallHistoryRowItem(
             }
             IconMedallion(
                 icon = if (entry.isVideo) PhosphorIcons.Fill.VideoCamera else PhosphorIcons.Fill.Phone,
-                contentDescription = "Call ${entry.roomName} again",
+                contentDescription = null,
                 tint = medallionTint,
                 containerColor = medallionBg,
                 visualSize = 38.dp,
                 iconSize = 18.dp,
-                onClick = onRedial,
+                onClick = null,
             )
         }
     }

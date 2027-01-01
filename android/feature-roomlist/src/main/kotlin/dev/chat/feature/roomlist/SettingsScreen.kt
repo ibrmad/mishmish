@@ -8,6 +8,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -75,6 +76,7 @@ import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.chatMotionSpec
+import dev.chat.core.design.components.mirrorInRtl
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -709,7 +711,9 @@ private fun SettingsRowItem(
                 imageVector = PhosphorIcons.Regular.CaretRight,
                 contentDescription = null,
                 tint = palette.secondaryText.copy(alpha = 0.50f),
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier
+                    .size(14.dp)
+                    .mirrorInRtl(),
             )
         }
     }
@@ -730,16 +734,11 @@ private fun SettingsToggleRowItem(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 58.dp)
-            .then(
-                if (enabled) {
-                    Modifier.tactileClickable(
-                        onClick = { onCheckedChange(!checked) },
-                        role = Role.Switch,
-                        pressedScale = 0.99f,
-                    )
-                } else {
-                    Modifier
-                },
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
             )
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -772,7 +771,7 @@ private fun SettingsToggleRowItem(
         Spacer(Modifier.width(12.dp))
         Switch(
             checked = checked,
-            onCheckedChange = if (enabled) onCheckedChange else null,
+            onCheckedChange = null,
             enabled = enabled,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,

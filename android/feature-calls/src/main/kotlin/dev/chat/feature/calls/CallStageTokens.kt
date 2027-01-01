@@ -170,7 +170,7 @@ internal fun VoiceActivityBars(
     modifier: Modifier = Modifier,
 ) {
     val reduced = rememberReducedMotion()
-    val phase = if (active && !reduced) {
+    val phaseState = if (active && !reduced) {
         val transition = rememberInfiniteTransition(label = "voice_bars")
         transition.animateFloat(
             initialValue = 0f,
@@ -180,9 +180,9 @@ internal fun VoiceActivityBars(
                 repeatMode = RepeatMode.Restart,
             ),
             label = "voice_bars_phase",
-        ).value
+        )
     } else {
-        0f
+        null
     }
 
     Row(
@@ -192,16 +192,18 @@ internal fun VoiceActivityBars(
     ) {
         val offsets = floatArrayOf(0f, 1.3f, 2.5f)
         for (offset in offsets) {
-            val scaleYValue = when {
-                !active -> 0.28f
-                reduced -> 0.72f
-                else -> 0.32f + 0.68f * ((sin(phase + offset) + 1f) * 0.5f)
-            }
             Box(
                 modifier = Modifier
                     .width(2.5.dp)
                     .height(12.dp)
-                    .graphicsLayer { scaleY = scaleYValue }
+                    .graphicsLayer {
+                        val phase = phaseState?.value
+                        scaleY = when {
+                            !active -> 0.28f
+                            phase == null -> 0.72f
+                            else -> 0.32f + 0.68f * ((sin(phase + offset) + 1f) * 0.5f)
+                        }
+                    }
                     .clip(CircleShape)
                     .background(tint),
             )

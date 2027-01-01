@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -76,6 +77,7 @@ import dev.chat.core.design.components.chatMotionSpec
 import dev.chat.core.design.components.chatSharedBounds
 import dev.chat.core.design.components.chatSharedElement
 import dev.chat.core.design.components.coralGlow
+import dev.chat.core.design.components.mirrorInRtl
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
@@ -155,7 +157,7 @@ internal fun TimelineTopBar(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(headerHeight)
+                            .heightIn(min = headerHeight)
                             .padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -165,11 +167,13 @@ internal fun TimelineTopBar(
                                 contentDescription = "Back",
                                 tint = MaterialTheme.colorScheme.onSurface,
                                 onClick = onBack,
+                                iconModifier = Modifier.mirrorInRtl(),
                             )
                         } else {
                             Spacer(Modifier.width(12.dp))
                         }
 
+                        val roomAvatarModel = remember(room.avatarMxc) { matrixAvatarRequest(room.avatarMxc) }
                         Row(
                             modifier = Modifier
                                 .weight(1f)
@@ -184,7 +188,7 @@ internal fun TimelineTopBar(
                             TactileAvatar(
                                 seedKey = room.roomId,
                                 displayName = room.displayName,
-                                avatarModel = matrixAvatarRequest(room.avatarMxc),
+                                avatarModel = roomAvatarModel,
                                 size = 40.dp,
                                 modifier = Modifier.chatSharedElement("room_avatar_${room.roomId}"),
                             )
@@ -314,7 +318,7 @@ internal fun TimelineTopBar(
                     )
                     Surface(
                         shape = CircleShape,
-                        color = palette.onlineGreen,
+                        color = palette.positiveFill,
                     ) {
                         Text(
                             text = "Join",
@@ -336,6 +340,7 @@ private fun TopBarActionIcon(
     contentDescription: String,
     tint: Color,
     iconSize: Dp = 21.dp,
+    iconModifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     Box(
@@ -349,7 +354,7 @@ private fun TopBarActionIcon(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = tint,
-            modifier = Modifier.size(iconSize),
+            modifier = iconModifier.size(iconSize),
         )
     }
 }

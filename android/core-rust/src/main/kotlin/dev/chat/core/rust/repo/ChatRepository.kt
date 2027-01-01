@@ -74,12 +74,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -191,6 +194,7 @@ class ChatRepository(context: Context? = null) {
     private val muteOverrideSeq = AtomicLong(0L)
     private val pendingMuteOverrides = ConcurrentHashMap<String, Pair<Long, Boolean>>()
     private val muteMutexByRoom = ConcurrentHashMap<String, Mutex>()
+    private val linkPreviewPrefLock = Mutex()
 
     private val _authState = MutableStateFlow<AuthState>(AuthState.NeedsLogin)
     val authState: StateFlow<AuthState> = _authState.asStateFlow()
@@ -250,14 +254,23 @@ class ChatRepository(context: Context? = null) {
     private val expressionLibraryLock = Mutex()
     private val lastStickerPackRoomsSignature = AtomicReference<String?>(null)
 
-    private val _typingByRoom = MutableStateFlow<Map<String, ImmutableList<String>>>(emptyMap())
-    val typingByRoom: StateFlow<Map<String, ImmutableList<String>>> = _typingByRoom.asStateFlow()
+    private val _typingByRoom = MutableStateFlow<ImmutableMap<String, ImmutableList<String>>>(persistentMapOf())
+    val typingByRoom: StateFlow<ImmutableMap<String, ImmutableList<String>>> = _typingByRoom.asStateFlow()
 
-    private val _pinnedEventIdsByRoom = MutableStateFlow<Map<String, ImmutableList<String>>>(emptyMap())
-    val pinnedEventIdsByRoom: StateFlow<Map<String, ImmutableList<String>>> = _pinnedEventIdsByRoom.asStateFlow()
+    private val _pinnedEventIdsByRoom = MutableStateFlow<ImmutableMap<String, ImmutableList<String>>>(persistentMapOf())
+    val pinnedEventIdsByRoom: StateFlow<ImmutableMap<String, ImmutableList<String>>> = _pinnedEventIdsByRoom.asStateFlow()
 
-    private val _draftsByRoom = MutableStateFlow<Map<String, String>>(emptyMap())
-    val draftsByRoom: StateFlow<Map<String, String>> = _draftsByRoom.asStateFlow()
+    private val _draftsByRoom = MutableStateFlow<ImmutableMap<String, String>>(persistentMapOf())
+    val draftsByRoom: StateFlow<ImmutableMap<String, String>> = _draftsByRoom.asStateFlow()
+
+    fun typingForRoom(roomId: String): Flow<ImmutableList<String>> =
+        typingByRoom.map { it[roomId] ?: persistentListOf() }.distinctUntilChanged()
+
+    fun pinnedForRoom(roomId: String): Flow<ImmutableList<String>> =
+        pinnedEventIdsByRoom.map { it[roomId] ?: persistentListOf() }.distinctUntilChanged()
+
+    fun draftForRoom(roomId: String): Flow<String> =
+        draftsByRoom.map { it[roomId].orEmpty() }.distinctUntilChanged()
 
     private val _linkPreviewsEnabled = MutableStateFlow(false)
     val linkPreviewsEnabled: StateFlow<Boolean> = _linkPreviewsEnabled.asStateFlow()
@@ -410,7 +423,7 @@ class ChatRepository(context: Context? = null) {
                     // Wipe invalid/revoked session + local store so a different login cannot inherit old state
                     store.clearAllData()
                     _mutedRoomIds.value = emptySet()
-                    _draftsByRoom.value = emptyMap()
+                    _draftsByRoom.value = persistentMapOf()
                     _linkPreviewsEnabled.value = false
                     clearLinkPreviewCache()
                 }
@@ -446,7 +459,7 @@ class ChatRepository(context: Context? = null) {
                         passphrase = store.getOrCreateDbPassphrase(),
                     )
                     store.saveSessionJson(session.exportSessionJson())
-                    _draftsByRoom.value = emptyMap()
+                    _draftsByRoom.value = persistentMapOf()
                     activateLiveSession(session)
                 } catch (e: CancellationException) {
                     throw e
@@ -539,7 +552,7 @@ class ChatRepository(context: Context? = null) {
                         return@withLock
                     }
                     store.saveSessionJson(session.exportSessionJson())
-                    _draftsByRoom.value = emptyMap()
+                    _draftsByRoom.value = persistentMapOf()
                     activateLiveSession(session)
                 } catch (e: CancellationException) {
                     throw e
@@ -610,7 +623,7 @@ class ChatRepository(context: Context? = null) {
                         passphrase = store.getOrCreateDbPassphrase(),
                     )
                     store.saveSessionJson(session.exportSessionJson())
-                    _draftsByRoom.value = emptyMap()
+                    _draftsByRoom.value = persistentMapOf()
                     activateLiveSession(session)
                 } catch (e: CancellationException) {
                     throw e
@@ -1335,10 +1348,11 @@ class ChatRepository(context: Context? = null) {
                     } catch (_: Exception) {
                         // Best-effort FFI resource release
                     }
-                    // Wait for any in-flight call history / expression library / draft writes before wiping storage
+                    // Wait for any in-flight call history / expression library / draft / pref writes before wiping storage
                     callHistoryLock.withLock { }
                     expressionLibraryLock.withLock { }
                     draftsLock.withLock { }
+                    linkPreviewPrefLock.withLock { }
                     // Always wipe all persisted account data before any subsequent login/register can run
                     // (loginWithPassword/registerWithToken/restore join pendingSignOutJob first).
                     store?.clearAllData()
@@ -1352,9 +1366,9 @@ class ChatRepository(context: Context? = null) {
         pendingPushEndpoint = null
         liveSession = null
         _rooms.value = persistentListOf()
-        _typingByRoom.value = emptyMap()
-        _pinnedEventIdsByRoom.value = emptyMap()
-        _draftsByRoom.value = emptyMap()
+        _typingByRoom.value = persistentMapOf()
+        _pinnedEventIdsByRoom.value = persistentMapOf()
+        _draftsByRoom.value = persistentMapOf()
         _linkPreviewsEnabled.value = false
         clearLinkPreviewCache()
         _mutedRoomIds.value = emptySet()
@@ -1543,9 +1557,9 @@ class ChatRepository(context: Context? = null) {
                 override fun onTypingChanged(roomId: String, typingNames: List<String>) {
                     _typingByRoom.update { current ->
                         if (typingNames.isEmpty()) {
-                            current - roomId
+                            (current - roomId).toImmutableMap()
                         } else {
-                            current + (roomId to typingNames.toImmutableList())
+                            (current + (roomId to typingNames.toImmutableList())).toImmutableMap()
                         }
                     }
                 }
@@ -1599,7 +1613,7 @@ class ChatRepository(context: Context? = null) {
                 if (decodedDrafts.isNotEmpty()) {
                     _draftsByRoom.update { current ->
                         // Preserve any drafts typed during initial restore while merging persisted ones
-                        DraftCodec.normalize(decodedDrafts + current)
+                        DraftCodec.normalize(decodedDrafts + current).toImmutableMap()
                     }
                 }
             }
@@ -1873,8 +1887,8 @@ class ChatRepository(context: Context? = null) {
                                 val mapped = eventIds.toImmutableList()
                                 _pinnedEventIdsByRoom.update { current ->
                                     if (current[roomId] == mapped) current
-                                    else if (mapped.isEmpty()) current - roomId
-                                    else current + (roomId to mapped)
+                                    else if (mapped.isEmpty()) (current - roomId).toImmutableMap()
+                                    else (current + (roomId to mapped)).toImmutableMap()
                                 }
                             }
                         },
@@ -1906,7 +1920,7 @@ class ChatRepository(context: Context? = null) {
             _pinnedEventIdsByRoom.update { current ->
                 val list = current[roomId].orEmpty()
                 val next = (list.filterNot { it == cleanId } + cleanId).takeLast(50).toImmutableList()
-                current + (roomId to next)
+                (current + (roomId to next)).toImmutableMap()
             }
             _notices.tryEmit("Message pinned")
             return
@@ -1918,7 +1932,8 @@ class ChatRepository(context: Context? = null) {
                 val updated = session.pinMessage(roomId, cleanId).toImmutableList()
                 if (liveSession === session && signOutGeneration.get() == startGen) {
                     _pinnedEventIdsByRoom.update { current ->
-                        if (updated.isEmpty()) current - roomId else current + (roomId to updated)
+                        if (updated.isEmpty()) (current - roomId).toImmutableMap()
+                        else (current + (roomId to updated)).toImmutableMap()
                     }
                     _notices.tryEmit("Message pinned")
                 }
@@ -1948,7 +1963,8 @@ class ChatRepository(context: Context? = null) {
         if (session == null) {
             _pinnedEventIdsByRoom.update { current ->
                 val next = current[roomId].orEmpty().filterNot { it == cleanId }.toImmutableList()
-                if (next.isEmpty()) current - roomId else current + (roomId to next)
+                if (next.isEmpty()) (current - roomId).toImmutableMap()
+                else (current + (roomId to next)).toImmutableMap()
             }
             _notices.tryEmit("Message unpinned")
             return
@@ -1960,7 +1976,8 @@ class ChatRepository(context: Context? = null) {
                 val updated = session.unpinMessage(roomId, cleanId).toImmutableList()
                 if (liveSession === session && signOutGeneration.get() == startGen) {
                     _pinnedEventIdsByRoom.update { current ->
-                        if (updated.isEmpty()) current - roomId else current + (roomId to updated)
+                        if (updated.isEmpty()) (current - roomId).toImmutableMap()
+                        else (current + (roomId to updated)).toImmutableMap()
                     }
                     _notices.tryEmit("Message unpinned")
                 }
@@ -2015,9 +2032,9 @@ class ChatRepository(context: Context? = null) {
             } else {
                 changed = true
                 if (normalized == null) {
-                    current - cleanRoom
+                    (current - cleanRoom).toImmutableMap()
                 } else {
-                    DraftCodec.normalize((current - cleanRoom) + (cleanRoom to normalized))
+                    DraftCodec.normalize((current - cleanRoom) + (cleanRoom to normalized)).toImmutableMap()
                 }
             }
         }
@@ -3330,8 +3347,10 @@ class ChatRepository(context: Context? = null) {
         }
     }
 
-    fun createCameraCaptureTarget(context: Context, isVideo: Boolean): Pair<File, Uri>? =
-        mediaTransferManager.createCameraCaptureTarget(context, isVideo)
+    suspend fun createCameraCaptureTarget(context: Context, isVideo: Boolean): Pair<File, Uri>? =
+        withContext(Dispatchers.IO) {
+            mediaTransferManager.createCameraCaptureTarget(context, isVideo)
+        }
 
     /**
      * Resolves and decrypts a Matrix photo or video and saves it to the device gallery
@@ -3736,8 +3755,15 @@ class ChatRepository(context: Context? = null) {
     }
 
     fun setLinkPreviewsEnabled(enabled: Boolean) {
+        val gen = signOutGeneration.get()
         _linkPreviewsEnabled.value = enabled
-        secureStore?.saveLinkPreviewsEnabled(enabled)
+        scope.launch {
+            linkPreviewPrefLock.withLock {
+                if (signOutGeneration.get() == gen) {
+                    secureStore?.saveLinkPreviewsEnabled(_linkPreviewsEnabled.value)
+                }
+            }
+        }
         if (!enabled) {
             clearLinkPreviewCache()
         }

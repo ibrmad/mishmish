@@ -72,12 +72,15 @@ fun MediaAlbumMosaic(
             val h = (totalH * slot.height - gap).coerceAtLeast(1.dp)
             val x = totalW * slot.x
             val y = totalH * slot.y
-            val request = remember(item.mxcUri, item.encryptedFileJson) {
+            val request = remember(item.mxcUri, item.encryptedFileJson, item.isGif, item.isVideo) {
                 if (item.mxcUri.startsWith("mxc://")) {
+                    val useThumb = !item.isVideo && !item.isGif && item.encryptedFileJson == null
                     MatrixMediaRequest(
                         mxcUri = item.mxcUri,
                         encryptedFileJson = item.encryptedFileJson,
-                        isThumbnail = false,
+                        widthPx = if (useThumb) 720 else null,
+                        heightPx = if (useThumb) 720 else null,
+                        isThumbnail = useThumb,
                     )
                 } else {
                     null

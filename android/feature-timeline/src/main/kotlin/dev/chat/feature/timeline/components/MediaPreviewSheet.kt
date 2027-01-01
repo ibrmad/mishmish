@@ -230,26 +230,40 @@ private fun PreviewMediaTile(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val isVideo = remember(uri) {
-        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty()
-        mime.startsWith("video/", ignoreCase = true) ||
-            uri.toString().lowercase().let { s ->
-                s.endsWith(".mp4") || s.endsWith(".webm") || s.endsWith(".mov") || s.endsWith(".mkv")
+    val uriKey = uri.toString()
+    val looksLikeVideoByPath = remember(uriKey) {
+        val lower = uriKey.lowercase()
+        lower.endsWith(".mp4") || lower.endsWith(".webm") || lower.endsWith(".mov") || lower.endsWith(".mkv")
+    }
+    var isVideo by remember(uriKey) { mutableStateOf<Boolean?>(if (looksLikeVideoByPath) true else null) }
+    LaunchedEffect(uriKey) {
+        if (isVideo == null) {
+            val mime = withContext(Dispatchers.IO) {
+                runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty()
             }
+            isVideo = mime.startsWith("video/", ignoreCase = true)
+        }
     }
 
-    if (!isVideo) {
-        AsyncImage(
-            model = uri,
-            contentDescription = contentDescription,
-            contentScale = ContentScale.Crop,
-            modifier = modifier,
-        )
-        return
+    when (isVideo) {
+        null -> {
+            Box(modifier = modifier)
+            return
+        }
+        false -> {
+            AsyncImage(
+                model = uri,
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                modifier = modifier,
+            )
+            return
+        }
+        true -> Unit
     }
 
-    var videoFrame by remember(uri) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(uri) {
+    var videoFrame by remember(uriKey) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(uriKey) {
         videoFrame = withContext(Dispatchers.IO) {
             val retriever = MediaMetadataRetriever()
             try {

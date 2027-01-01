@@ -15,7 +15,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,6 +30,7 @@ import kotlin.math.sin
 
 /**
  * Animated 3-dot wave typing indicator + label honoring [LocalReducedMotion].
+ * Defers animated phase reads into `graphicsLayer` so animation runs with 0 recompositions/frame.
  */
 @Composable
 fun TypingIndicatorLabel(
@@ -47,11 +48,11 @@ fun TypingIndicatorLabel(
         else -> "${typingNames.size} people are typing"
     }
 
-    val phase = if (reduced) {
-        0f
+    val phaseState: State<Float>? = if (reduced) {
+        null
     } else {
         val transition = rememberInfiniteTransition(label = "typing_wave")
-        val value by transition.animateFloat(
+        transition.animateFloat(
             initialValue = 0f,
             targetValue = (2.0 * PI).toFloat(),
             animationSpec = infiniteRepeatable(
@@ -60,7 +61,6 @@ fun TypingIndicatorLabel(
             ),
             label = "typing_phase",
         )
-        value
     }
 
     Row(
@@ -73,11 +73,12 @@ fun TypingIndicatorLabel(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             repeat(3) { idx ->
-                val wave = if (reduced) 0.5f else ((sin(phase - idx * 0.9f) + 1f) * 0.5f)
                 Box(
                     modifier = Modifier
                         .size(5.dp)
                         .graphicsLayer {
+                            val phase = phaseState?.value
+                            val wave = if (phase == null) 0.5f else ((sin(phase - idx * 0.9f) + 1f) * 0.5f)
                             translationY = -2.2.dp.toPx() * wave
                             alpha = 0.45f + 0.55f * wave
                         }

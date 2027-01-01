@@ -34,6 +34,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -158,7 +159,9 @@ internal fun ExpressionPreviewOverlay(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF14110F).copy(alpha = 0.72f * reveal.value))
+            .drawBehind {
+                drawRect(Color(0xFF14110F).copy(alpha = 0.72f * reveal.value))
+            }
             .clickable(
                 interactionSource = dismissInteraction,
                 indication = null,
@@ -430,7 +433,7 @@ internal fun ExpressionPreviewOverlay(
                             modifier = Modifier.size(17.dp),
                         )
                         Text(
-                            text = if (isSending) "Sending..." else "Send",
+                            text = if (isSending) "Sending…" else "Send",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
                             color = Color.White,

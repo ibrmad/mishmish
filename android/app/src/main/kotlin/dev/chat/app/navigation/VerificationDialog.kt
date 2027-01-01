@@ -400,7 +400,7 @@ internal fun VerificationDialog(
                             )
                             DialogPillButton(
                                 label = "They match",
-                                containerColor = palette.onlineGreen,
+                                containerColor = palette.positiveFill,
                                 contentColor = Color.White,
                                 onClick = onConfirmMatch,
                                 modifier = Modifier.weight(1f),
@@ -423,7 +423,7 @@ internal fun VerificationDialog(
                         Spacer(Modifier.height(22.dp))
                         DialogPillButton(
                             label = "Done",
-                            containerColor = palette.onlineGreen,
+                            containerColor = palette.positiveFill,
                             contentColor = Color.White,
                             onClick = onDismiss,
                             modifier = Modifier.fillMaxWidth(),

@@ -18,8 +18,14 @@ import com.airbnb.lottie.compose.LottieCompositionSpec
 import com.airbnb.lottie.compose.LottieConstants
 import com.airbnb.lottie.compose.animateLottieCompositionAsState
 import com.airbnb.lottie.compose.rememberLottieComposition
+import com.airbnb.lottie.model.LottieCompositionCache
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.rust.media.MatrixMediaRequest
+
+/** Clears parsed Lottie sticker compositions from memory on sign-out for E2EE hygiene. */
+fun clearLottieStickerCache() {
+    LottieCompositionCache.getInstance().clear()
+}
 
 /**
  * Renders a Telegram `.tgs` (gzipped Lottie) or Lottie JSON Matrix sticker decoded safely through
@@ -48,10 +54,14 @@ internal fun LottieStickerView(
         return
     }
 
-    // Disable Lottie's static process-wide cache so decrypted E2EE stickers are never retained across sign-out
+    // Deterministic per-sticker cache key eliminates repeated JSON re-parsing on scroll;
+    // wiped explicitly via clearLottieStickerCache() on sign-out.
+    val cacheKey = remember(request.mxcUri, request.encryptedFileJson) {
+        "tgs:${request.mxcUri}:${request.encryptedFileJson.hashCode()}"
+    }
     val composition by rememberLottieComposition(
         spec = LottieCompositionSpec.JsonString(json),
-        cacheKey = null,
+        cacheKey = cacheKey,
     )
     if (composition == null) {
         Box(modifier = modifier, contentAlignment = Alignment.Center) {

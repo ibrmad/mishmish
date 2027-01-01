@@ -13,6 +13,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -21,7 +22,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,6 +42,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,7 +56,10 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -172,7 +176,10 @@ internal fun DraggableSelfPreviewPip(
         label = "self_pip_border",
     )
 
-    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+    BoxWithConstraints(
+        modifier = modifier.fillMaxSize(),
+        contentAlignment = AbsoluteAlignment.TopLeft,
+    ) {
         val pipWidthPx = with(density) { pipWidth.toPx() }
         val pipHeightPx = with(density) { pipHeight.toPx() }
         val marginPx = with(density) { edgeMargin.toPx() }
@@ -206,7 +213,7 @@ internal fun DraggableSelfPreviewPip(
 
         Box(
             modifier = Modifier
-                .offset { IntOffset(offsetAnim.value.x.roundToInt(), offsetAnim.value.y.roundToInt()) }
+                .absoluteOffset { IntOffset(offsetAnim.value.x.roundToInt(), offsetAnim.value.y.roundToInt()) }
                 .size(width = pipWidth, height = pipHeight)
                 .dropShadow(
                     shape,
@@ -220,7 +227,13 @@ internal fun DraggableSelfPreviewPip(
                 .background(CallStageTokens.StageDeep)
                 .border(if (isSpeaking) 2.dp else 1.dp, borderColor, shape)
                 .semantics {
+                    role = Role.Button
                     contentDescription = "$pipLabel video preview. Tap to switch view."
+                    onClick(label = "Switch video view") {
+                        ChatHaptics.tap(view)
+                        onTapSwap()
+                        true
+                    }
                 }
                 .pointerInput(onTapSwap, onFlipCamera) {
                     detectTapGestures(

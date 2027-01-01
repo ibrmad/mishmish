@@ -21,60 +21,60 @@ class VideoThumbnailStore(
     suspend fun resolveOrExtract(
         request: MatrixMediaRequest,
         resolveVideoFile: suspend (MatrixMediaRequest) -> File?,
-    ): File? {
-        val cacheRoot = cacheRootProvider() ?: return null
+    ): File? = withContext(Dispatchers.IO) {
+        val cacheRoot = cacheRootProvider() ?: return@withContext null
         val thumbDir = File(cacheRoot, THUMB_DIR_NAME).apply { mkdirs() }
         val key = sha256Hex("${request.mxcUri}|${request.encryptedFileJson.orEmpty()}").take(32)
         val cached = File(thumbDir, "vthumb_$key.jpg")
         if (cached.exists() && cached.length() > 0L) {
             cached.setLastModified(System.currentTimeMillis())
-            return cached
+            return@withContext cached
         }
 
-        val videoFile = resolveVideoFile(request.copy(isThumbnail = false)) ?: return null
-        return withContext(Dispatchers.IO) {
-            val retriever = MediaMetadataRetriever()
+        val videoFile = resolveVideoFile(request.copy(isThumbnail = false)) ?: return@withContext null
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(videoFile.absolutePath)
+            val frame = retriever.getScaledFrameAtTime(
+                0L,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                MAX_THUMB_DIM_PX,
+                MAX_THUMB_DIM_PX,
+            ) ?: return@withContext null
             try {
-                retriever.setDataSource(videoFile.absolutePath)
-                val frame = retriever.getFrameAtTime(
-                    0L,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                ) ?: return@withContext null
+                val seq = TMP_FILE_COUNTER.incrementAndGet()
+                val tmp = File(thumbDir, "vthumb_${key}_$seq.tmp")
                 try {
-                    val seq = TMP_FILE_COUNTER.incrementAndGet()
-                    val tmp = File(thumbDir, "vthumb_${key}_$seq.tmp")
-                    try {
-                        val ok = FileOutputStream(tmp).use { out ->
-                            frame.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
-                        }
-                        if (!ok || tmp.length() == 0L) {
-                            tmp.delete()
-                            return@withContext null
-                        }
-                        if (!tmp.renameTo(cached)) {
-                            tmp.delete()
-                            // If a concurrent extractor already finished writing `cached`, reuse it
-                            if (cached.exists() && cached.length() > 0L) {
-                                return@withContext cached
-                            }
-                            return@withContext null
-                        }
-                    } catch (e: Throwable) {
-                        tmp.delete()
-                        throw e
+                    val ok = FileOutputStream(tmp).use { out ->
+                        frame.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
                     }
-                    pruneLru(thumbDir)
-                    cached
-                } finally {
-                    frame.recycle()
+                    if (!ok || tmp.length() == 0L) {
+                        tmp.delete()
+                        return@withContext null
+                    }
+                    if (!tmp.renameTo(cached)) {
+                        tmp.delete()
+                        // If a concurrent extractor already finished writing `cached`, reuse it
+                        if (cached.exists() && cached.length() > 0L) {
+                            return@withContext cached
+                        }
+                        return@withContext null
+                    }
+                } catch (e: Throwable) {
+                    tmp.delete()
+                    throw e
                 }
-            } catch (_: Throwable) {
-                null
+                pruneLru(thumbDir)
+                cached
             } finally {
-                try {
-                    retriever.release()
-                } catch (_: Throwable) {
-                }
+                frame.recycle()
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
             }
         }
     }
@@ -96,6 +96,7 @@ class VideoThumbnailStore(
 
     private companion object {
         const val THUMB_DIR_NAME = "video_thumbs"
+        const val MAX_THUMB_DIM_PX = 720
         const val JPEG_QUALITY = 82
         const val DEFAULT_MAX_CACHE_BYTES = 50L * 1024L * 1024L
         val TMP_FILE_COUNTER = AtomicLong(0L)

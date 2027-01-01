@@ -41,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -136,14 +137,16 @@ fun HeroMediaViewer(
     BackHandler(onBack = ::dismissSmoothly)
 
     val currentPhoto = photos[pagerState.currentPage.coerceIn(0, photos.lastIndex)]
-    val dragFraction = (abs(dragOffsetY.value) / (dismissThresholdPx * 2.2f)).coerceIn(0f, 1f)
-    val backdropAlpha = (0.96f * entrance.value * (1f - dragFraction * 0.72f)).coerceIn(0f, 1f)
-    val chromeAlpha = (entrance.value * (1f - dragFraction * 2f)).coerceIn(0f, 1f)
+    val dragNormDenominator = dismissThresholdPx * 2.2f
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF120F0D).copy(alpha = backdropAlpha)),
+            .drawBehind {
+                val dragFraction = (abs(dragOffsetY.value) / dragNormDenominator).coerceIn(0f, 1f)
+                val backdropAlpha = (0.96f * entrance.value * (1f - dragFraction * 0.72f)).coerceIn(0f, 1f)
+                drawRect(Color(0xFF120F0D).copy(alpha = backdropAlpha))
+            },
     ) {
         HorizontalPager(
             state = pagerState,
@@ -160,9 +163,8 @@ fun HeroMediaViewer(
                 isCurrentPage = isCurrentPage,
                 isPagerScrolling = pagerState.isScrollInProgress,
                 reduced = reduced,
-                entranceProgress = entrance.value,
+                entrance = entrance,
                 dragOffsetY = dragOffsetY,
-                dragFraction = dragFraction,
                 dismissThresholdPx = dismissThresholdPx,
                 onZoomedChange = { zoomed ->
                     if (pagerState.currentPage == pageIndex) {
@@ -180,7 +182,10 @@ fun HeroMediaViewer(
                 .fillMaxWidth()
                 .statusBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 12.dp)
-                .graphicsLayer { alpha = chromeAlpha },
+                .graphicsLayer {
+                    val dragFraction = (abs(dragOffsetY.value) / dragNormDenominator).coerceIn(0f, 1f)
+                    alpha = (entrance.value * (1f - dragFraction * 2f)).coerceIn(0f, 1f)
+                },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -237,6 +242,8 @@ fun HeroMediaViewer(
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 16.dp)
                 .graphicsLayer {
+                    val dragFraction = (abs(dragOffsetY.value) / dragNormDenominator).coerceIn(0f, 1f)
+                    val chromeAlpha = (entrance.value * (1f - dragFraction * 2f)).coerceIn(0f, 1f)
                     alpha = if (isCurrentPageZoomed) 0f else chromeAlpha
                 },
             contentAlignment = Alignment.Center,
@@ -277,9 +284,8 @@ private fun HeroPhotoPage(
     isCurrentPage: Boolean,
     isPagerScrolling: Boolean,
     reduced: Boolean,
-    entranceProgress: Float,
+    entrance: Animatable<Float, *>,
     dragOffsetY: Animatable<Float, *>,
-    dragFraction: Float,
     dismissThresholdPx: Float,
     onZoomedChange: (Boolean) -> Unit,
     onDismissSmoothly: () -> Unit,
@@ -322,8 +328,7 @@ private fun HeroPhotoPage(
         data = request,
         reducedMotion = reduced,
     )
-
-    val heroScale = (0.84f + 0.16f * entranceProgress) * (1f - dragFraction * 0.18f) * zoomScale.value
+    val dragNormDenominator = dismissThresholdPx * 2.2f
 
     Box(
         modifier = Modifier
@@ -476,10 +481,16 @@ private fun HeroPhotoPage(
             modifier = Modifier
                 .fillMaxWidth()
                 .graphicsLayer {
+                    val entranceProgress = entrance.value
+                    val dragY = if (isCurrentPage) dragOffsetY.value else 0f
+                    val dragFraction = (abs(dragY) / dragNormDenominator).coerceIn(0f, 1f)
+                    val heroScale = (0.84f + 0.16f * entranceProgress) *
+                        (1f - dragFraction * 0.18f) *
+                        zoomScale.value
                     scaleX = heroScale
                     scaleY = heroScale
                     translationX = panX
-                    translationY = panY + if (isCurrentPage) dragOffsetY.value else 0f
+                    translationY = panY + dragY
                     alpha = entranceProgress.coerceIn(0f, 1f)
                 },
         )

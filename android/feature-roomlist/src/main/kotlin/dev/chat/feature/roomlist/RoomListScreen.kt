@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -47,6 +49,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.adamglin.PhosphorIcons
@@ -96,6 +100,8 @@ fun RoomListScreen(
     onConfigureNotifications: () -> Unit = {},
     onSendTestNotification: () -> Unit = {},
     onToggleAppLock: (Boolean) -> Unit = {},
+    useRail: Boolean? = null,
+    selectedRoomId: String? = null,
     modifier: Modifier = Modifier,
 ) {
     val folders by repository.folders.collectAsStateWithLifecycle()
@@ -141,10 +147,10 @@ fun RoomListScreen(
             .fillMaxSize()
             .background(palette.canvasBackground),
     ) {
-        val useRail = maxWidth >= 600.dp
+        val resolvedUseRail = useRail ?: (maxWidth >= 600.dp)
 
         Row(modifier = Modifier.fillMaxSize()) {
-            if (useRail) {
+            if (resolvedUseRail) {
                 Surface(
                     color = palette.chromeSurface,
                     modifier = Modifier.fillMaxHeight(),
@@ -165,7 +171,7 @@ fun RoomListScreen(
                                     icon = {
                                         Icon(
                                             imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                            contentDescription = dest.label,
+                                            contentDescription = null,
                                         )
                                     },
                                     label = {
@@ -222,13 +228,14 @@ fun RoomListScreen(
                     .fillMaxHeight(),
             ) {
                 val reduced = rememberReducedMotion()
+                val rtlSign = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
                 AnimatedContent(
                     targetState = selectedDestination,
                     transitionSpec = {
                         if (reduced) {
                             fadeIn(tween(1)) togetherWith fadeOut(tween(1))
                         } else {
-                            val dir = if (targetState.ordinal >= initialState.ordinal) 1 else -1
+                            val dir = (if (targetState.ordinal >= initialState.ordinal) 1 else -1) * rtlSign
                             (fadeIn(tween(210, easing = ChatMotion.EaseOutQuint)) +
                                 slideInHorizontally(tween(220, easing = ChatMotion.EaseOutQuint)) { dir * (it / 14) })
                                 .togetherWith(
@@ -249,6 +256,8 @@ fun RoomListScreen(
                             syncStatus = syncStatus,
                             searchQuery = searchQuery,
                             globalSearchHits = globalSearchHits,
+                            selectedRoomId = selectedRoomId,
+                            showHeaderComposeButton = !resolvedUseRail,
                             onSearchQueryChange = { searchQuery = it },
                             roomsForFolder = repository::roomsForFolder,
                             onRetrySync = repository::ensureSyncActive,
@@ -293,7 +302,7 @@ fun RoomListScreen(
                 }
 
                 // Subtle warm edge scrim + Compact Material 3 Expressive Floating Bottom Dock
-                if (!useRail) {
+                if (!resolvedUseRail) {
                     BottomDockScrim(
                         modifier = Modifier.align(Alignment.BottomCenter),
                     )
@@ -305,7 +314,9 @@ fun RoomListScreen(
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
                             .padding(bottom = 14.dp)
-                            .width(256.dp),
+                            .padding(horizontal = 12.dp)
+                            .widthIn(max = 256.dp)
+                            .fillMaxWidth(),
                     )
                 }
             }
@@ -359,7 +370,7 @@ fun RoomListScreen(
                     },
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.destructive,
+                        containerColor = palette.destructiveFill,
                         contentColor = Color.White,
                     ),
                     modifier = Modifier.heightIn(min = 48.dp),

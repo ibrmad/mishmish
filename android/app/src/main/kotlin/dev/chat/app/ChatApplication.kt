@@ -8,8 +8,6 @@ import android.os.SystemClock
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
-import coil3.disk.DiskCache
-import coil3.disk.directory
 import coil3.gif.AnimatedImageDecoder
 import coil3.memory.MemoryCache
 import coil3.request.crossfade
@@ -29,6 +27,7 @@ import dev.chat.core.rust.repo.AuthState
 import dev.chat.core.rust.repo.ChatRepository
 import dev.chat.core.rust.security.SecureSessionStore
 import dev.chat.feature.calls.TelecomCallManager
+import dev.chat.feature.timeline.components.clearLottieStickerCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,7 +39,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 class ChatApplication : Application(), SingletonImageLoader.Factory {
@@ -127,7 +125,6 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                 override fun onActivityDestroyed(activity: Activity) = Unit
             },
         )
-        NotificationChannels.ensureCreated(this)
         // Always start locked in a fresh process when App Lock is enabled (even if savedInstanceState != null)
         _isAppLocked.value = SecureSessionStore.isAppLockEnabledFast(this)
         repository = ChatRepository(this)
@@ -181,12 +178,16 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                 telecomCallManager.onRemoteCallKey(keyEvent)
             }
         }
-        try {
-            telecomCallManager.registerAppWithTelecom()
-        } catch (_: SecurityException) {
-            // Telecom registration may require runtime permissions on some OEM builds
-        } catch (_: UnsupportedOperationException) {
-            // Emulator images without telecom feature
+        // Defer NotificationChannel & Telecom Binder IPCs off Main thread so cold start stays fast
+        pushScope.launch {
+            NotificationChannels.ensureCreated(this@ChatApplication)
+            try {
+                telecomCallManager.registerAppWithTelecom()
+            } catch (_: SecurityException) {
+                // Telecom registration may require runtime permissions on some OEM builds
+            } catch (_: UnsupportedOperationException) {
+                // Emulator images without telecom feature
+            }
         }
         // Keep OngoingCallService and MatrixRTC (`m.call.member`) room presence synchronized
         // with the active VoIP call lifecycle, refreshing membership every 40 min for long calls.
@@ -259,6 +260,7 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                             telecomCallManager.dismissIncomingCall(recordAsMissed = false)
                             telecomCallManager.endCall(recordHistory = false)
                             telecomCallManager.clearCallKeyBuffers()
+                            clearLottieStickerCache()
                             MishmishNotificationManager.cancelAll(this@ChatApplication)
                             DirectShareManager.clearAllShortcuts(this@ChatApplication)
                             UnifiedPushController.unregisterOnSignOut(this@ChatApplication)
@@ -375,12 +377,8 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                     .maxSizePercent(context, 0.22)
                     .build()
             }
-            .diskCache {
-                DiskCache.Builder()
-                    .directory(File(cacheDir, "coil_image_cache"))
-                    .maxSizeBytes(150L * 1024 * 1024)
-                    .build()
-            }
+            // Media and GIF fetchers serve local Rust-managed disk files directly; skip redundant Coil DiskCache
+            .diskCache(null)
             .crossfade(140)
             .components {
                 // Stable Coil 3 memory-cache keyer + authenticated MSC3916/E2EE Rust media cache fetcher

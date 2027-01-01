@@ -60,6 +60,8 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.chat.core.design.components.BlurBehindWindow
 import dev.chat.core.design.components.FloatingDockHeight
@@ -69,6 +71,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -624,6 +627,7 @@ fun ChatAppNavigation(
 
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                 val isWide = maxWidth >= 600.dp
+                val showRail = maxWidth >= 840.dp
                 val resolvedRoom = remember(activeRoomId, rooms, fallbackActiveRoom) {
                     activeRoomId?.let { id ->
                         rooms.find { it.roomId == id }
@@ -653,6 +657,8 @@ fun ChatAppNavigation(
                                 onConfigureNotifications = ::requestNotificationPermissionOrSync,
                                 onSendTestNotification = ::sendTestNotificationWithPermission,
                                 onToggleAppLock = onToggleAppLock,
+                                useRail = showRail,
+                                selectedRoomId = activeRoomId,
                             )
                         }
                         Box(
@@ -668,18 +674,20 @@ fun ChatAppNavigation(
                                 .background(palette.canvasBackground),
                         ) {
                             if (resolvedRoom != null) {
-                                TimelineScreen(
-                                    room = resolvedRoom,
-                                    repository = repository,
-                                    onBack = {
-                                        onActiveRoomIdChange(null)
-                                        onHighlightEventIdChange(null)
-                                    },
-                                    onStartVoiceCall = { launchOutgoingCall(resolvedRoom, isVideo = false) },
-                                    onStartVideoCall = { launchOutgoingCall(resolvedRoom, isVideo = true) },
-                                    showBackButton = false,
-                                    initialHighlightEventId = highlightEventId,
-                                )
+                                key(resolvedRoom.roomId) {
+                                    TimelineScreen(
+                                        room = resolvedRoom,
+                                        repository = repository,
+                                        onBack = {
+                                            onActiveRoomIdChange(null)
+                                            onHighlightEventIdChange(null)
+                                        },
+                                        onStartVoiceCall = { launchOutgoingCall(resolvedRoom, isVideo = false) },
+                                        onStartVideoCall = { launchOutgoingCall(resolvedRoom, isVideo = true) },
+                                        showBackButton = false,
+                                        initialHighlightEventId = highlightEventId,
+                                    )
+                                }
                             } else {
                                 Box(
                                     modifier = Modifier.fillMaxSize(),
@@ -696,6 +704,7 @@ fun ChatAppNavigation(
                     }
                 } else {
                     val reduced = rememberReducedMotion()
+                    val rtlSign = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
                     @OptIn(ExperimentalSharedTransitionApi::class)
                     SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
                         CompositionLocalProvider(LocalSharedTransitionScope provides this) {
@@ -708,20 +717,20 @@ fun ChatAppNavigation(
                                         // Crisp directional push with subtle parallax recoil + hero avatar flight
                                         (slideInHorizontally(
                                             animationSpec = tween(280, easing = ChatMotion.EaseOutQuint),
-                                        ) { it / 4 } + fadeIn(tween(220, easing = ChatMotion.EaseOutQuint)))
+                                        ) { rtlSign * (it / 4) } + fadeIn(tween(220, easing = ChatMotion.EaseOutQuint)))
                                             .togetherWith(
                                                 slideOutHorizontally(
                                                     animationSpec = tween(260, easing = ChatMotion.EaseOutQuint),
-                                                ) { -it / 10 } + fadeOut(tween(180)),
+                                                ) { -rtlSign * (it / 10) } + fadeOut(tween(180)),
                                             )
                                     } else {
                                         (slideInHorizontally(
                                             animationSpec = tween(260, easing = ChatMotion.EaseOutQuint),
-                                        ) { -it / 10 } + fadeIn(tween(200, easing = ChatMotion.EaseOutQuint)))
+                                        ) { -rtlSign * (it / 10) } + fadeIn(tween(200, easing = ChatMotion.EaseOutQuint)))
                                             .togetherWith(
                                                 slideOutHorizontally(
                                                     animationSpec = tween(240, easing = ChatMotion.EaseOutQuint),
-                                                ) { it / 4 } + fadeOut(tween(160)),
+                                                ) { rtlSign * (it / 4) } + fadeOut(tween(160)),
                                             )
                                     }
                                 },

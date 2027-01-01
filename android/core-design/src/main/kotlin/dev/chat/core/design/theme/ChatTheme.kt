@@ -58,7 +58,9 @@ data class ChatPalette(
     val onlineGreen: Color,
     val onlineSoft: Color,
     val callGreen: Color,
+    val positiveFill: Color,
     val destructive: Color,
+    val destructiveFill: Color,
     val destructiveSoft: Color,
     val warning: Color,
     val warningSoft: Color,
@@ -86,22 +88,24 @@ private val WarmLightPalette = ChatPalette(
     accentContent = Color(0xFFB53814),
     accentSoft = Color(0xFFFDECE6),
     unreadBadge = Color(0xFFC4411B),
-    mutedBadge = Color(0xFF9C9389),
+    mutedBadge = Color(0xFF786F66),
     onlineGreen = Color(0xFF27724E),
     onlineSoft = Color(0xFFE4F2EB),
     callGreen = Color(0xFF27724E),
+    positiveFill = Color(0xFF27724E),
     destructive = Color(0xFFB93022),
+    destructiveFill = Color(0xFFB93022),
     destructiveSoft = Color(0xFFFBE8E5),
     warning = Color(0xFF9E5A10),
     warningSoft = Color(0xFFFAF0DC),
     spoilerParticles = Color(0xFF8C8278),
     divider = Color(0xFFEDE6DC),
     avatarSwatches = listOf(
-        Color(0xFFC95B3C), // Terracotta clay
-        Color(0xFF9E6914), // Warm ochre marigold (4.4:1 with #FAF7F2)
-        Color(0xFF3D7A5B), // Warm sage leaf
-        Color(0xFF3D6582), // Coastal slate
-        Color(0xFF7D4B66), // Warm plum fig
+        Color(0xFFB04325), // Terracotta clay (>= 4.5:1 even after 14% highlight stop)
+        Color(0xFF8A590C), // Warm ochre marigold
+        Color(0xFF2D684B), // Warm sage leaf
+        Color(0xFF335B78), // Coastal slate
+        Color(0xFF75435E), // Warm plum fig
         Color(0xFF3A322C), // Deep espresso
     ),
     isDark = false,
@@ -128,20 +132,22 @@ private val WarmDarkPalette = ChatPalette(
     mutedBadge = Color(0xFF585049),
     onlineGreen = Color(0xFF52B788),
     onlineSoft = Color(0xFF1D3329),
-    callGreen = Color(0xFF40A876),
-    destructive = Color(0xFFE05A47),
-    destructiveSoft = Color(0xFF3D1F1B),
+    callGreen = Color(0xFF27724E),
+    positiveFill = Color(0xFF27724E),
+    destructive = Color(0xFFF07260),
+    destructiveFill = Color(0xFFC23626),
+    destructiveSoft = Color(0xFF331815),
     warning = Color(0xFFE29A3B),
     warningSoft = Color(0xFF382914),
     spoilerParticles = Color(0xFF9A9086),
     divider = Color(0xFF28231F),
     avatarSwatches = listOf(
-        Color(0xFFD16647), // Warm terracotta
-        Color(0xFFA67016), // Warm ochre marigold (4.0:1 with #FAF7F2)
-        Color(0xFF4B8E6C), // Sage leaf
-        Color(0xFF4B7696), // Coastal slate
-        Color(0xFF925A78), // Plum fig
-        Color(0xFF5A4E46), // Roasted umber
+        Color(0xFFB34729), // Warm terracotta (>= 4.5:1 with #FAF7F2)
+        Color(0xFF8C5A0D), // Warm ochre marigold
+        Color(0xFF2F6C4E), // Sage leaf
+        Color(0xFF386280), // Coastal slate
+        Color(0xFF7D4866), // Plum fig
+        Color(0xFF524740), // Roasted umber
     ),
     isDark = true,
 )
@@ -189,12 +195,12 @@ private val WarmDarkColorScheme = darkColorScheme(
     onSecondary = Color(0xFF171412),
     secondaryContainer = Color(0xFF2C2722),
     onSecondaryContainer = Color(0xFFF5F0E9),
-    background = Color(0xFF171412),
+    background = Color(0xFF141210),
     onBackground = Color(0xFFF5F0E9),
-    surface = Color(0xFF171412),
+    surface = Color(0xFF141210),
     onSurface = Color(0xFFF5F0E9),
     surfaceVariant = Color(0xFF2C2722),
-    onSurfaceVariant = Color(0xFFADA49B),
+    onSurfaceVariant = Color(0xFF9F968D),
     surfaceContainerLowest = Color(0xFF12100E),
     surfaceContainerLow = Color(0xFF1E1A17),
     surfaceContainer = Color(0xFF221E1A),

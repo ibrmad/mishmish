@@ -965,14 +965,11 @@ private fun RecordingPulseDot(
     amplitude: Float,
     reducedMotion: Boolean,
 ) {
-    val haloScale: Float
-    val haloAlpha: Float
-    if (reducedMotion) {
-        haloScale = 1f
-        haloAlpha = 0f
+    val progressState = if (reducedMotion) {
+        null
     } else {
         val transition = rememberInfiniteTransition(label = "recording_pulse")
-        val progress by transition.animateFloat(
+        transition.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
@@ -981,21 +978,21 @@ private fun RecordingPulseDot(
             ),
             label = "recording_pulse_progress",
         )
-        haloScale = 1f + (0.85f + amplitude * 0.65f) * progress
-        haloAlpha = (1f - progress) * (0.36f + amplitude * 0.24f)
     }
     Box(
         modifier = Modifier.size(18.dp),
         contentAlignment = Alignment.Center,
     ) {
-        if (haloAlpha > 0.01f) {
+        if (progressState != null) {
             Box(
                 modifier = Modifier
                     .size(10.dp)
                     .graphicsLayer {
+                        val progress = progressState.value
+                        val haloScale = 1f + (0.85f + amplitude * 0.65f) * progress
                         scaleX = haloScale
                         scaleY = haloScale
-                        alpha = haloAlpha
+                        alpha = ((1f - progress) * (0.36f + amplitude * 0.24f)).coerceIn(0f, 1f)
                     }
                     .clip(CircleShape)
                     .background(color),

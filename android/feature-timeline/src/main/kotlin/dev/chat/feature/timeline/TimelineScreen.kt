@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -44,6 +45,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -71,13 +74,16 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.chat.core.design.components.BlurBehindWindow
 import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.chatMotionSpec
@@ -141,24 +147,23 @@ fun TimelineScreen(
 ) {
     val rows by remember(room.roomId) { repository.observeTimeline(room.roomId) }
         .collectAsStateWithLifecycle()
-    val allRooms by repository.rooms.collectAsStateWithLifecycle()
-    val stickerPacks by repository.stickerPacks.collectAsStateWithLifecycle()
-    val recentStickers by repository.recentStickers.collectAsStateWithLifecycle()
-    val favoriteStickers by repository.favoriteStickers.collectAsStateWithLifecycle()
-    val savedGifs by repository.savedGifs.collectAsStateWithLifecycle()
-    val gifSearchConfig by repository.gifSearchConfig.collectAsStateWithLifecycle()
     val syncStatus by repository.syncStatus.collectAsStateWithLifecycle()
-    val typingByRoom by repository.typingByRoom.collectAsStateWithLifecycle()
-    val pinnedByRoom by repository.pinnedEventIdsByRoom.collectAsStateWithLifecycle()
-    val draftsByRoom by repository.draftsByRoom.collectAsStateWithLifecycle()
+    val (typingNames, pinnedEventIds, storedRoomDraft) = key(room.roomId) {
+        val typing by remember(room.roomId) { repository.typingForRoom(room.roomId) }
+            .collectAsStateWithLifecycle(initialValue = kotlinx.collections.immutable.persistentListOf())
+        val pinned by remember(room.roomId) { repository.pinnedForRoom(room.roomId) }
+            .collectAsStateWithLifecycle(initialValue = kotlinx.collections.immutable.persistentListOf())
+        val roomDraft by remember(room.roomId) { repository.draftForRoom(room.roomId) }
+            .collectAsStateWithLifecycle(initialValue = repository.draftsByRoom.value[room.roomId].orEmpty())
+        Triple(typing, pinned, roomDraft)
+    }
     val linkPreviewsEnabled by repository.linkPreviewsEnabled.collectAsStateWithLifecycle()
     val linkPreviewsByUrl by repository.linkPreviewsByUrl.collectAsStateWithLifecycle()
-    val typingNames = typingByRoom[room.roomId].orEmpty()
-    val pinnedEventIds = pinnedByRoom[room.roomId].orEmpty()
     val orderedPinnedIds = remember(pinnedEventIds) { pinnedEventIds.asReversed() }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val reduced = rememberReducedMotion()
+    val rtlSign = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
     val latestRows by rememberUpdatedState(rows)
     var searchingForEventId by remember(room.roomId) { mutableStateOf<String?>(null) }
     var jumpSearchNonce by remember(room.roomId) { mutableIntStateOf(0) }
@@ -170,7 +175,6 @@ fun TimelineScreen(
     val isRecordingLocked by recorderController.isLocked.collectAsStateWithLifecycle()
     val recordingSeconds by recorderController.recordingSeconds.collectAsStateWithLifecycle()
     val recordingAmplitude by recorderController.currentAmplitude.collectAsStateWithLifecycle()
-    val playbackState by playbackController.state.collectAsStateWithLifecycle()
 
     var hasAudioPermission by remember {
         mutableStateOf(
@@ -288,7 +292,7 @@ fun TimelineScreen(
             lastTopStableId = newest.stableId
             if (newest.isOwn || !isScrolledUp) {
                 unseenNewCount = 0
-                listState.animateScrollToItem(0)
+                if (reduced) listState.scrollToItem(0) else listState.animateScrollToItem(0)
             } else {
                 unseenNewCount += newlyAddedCount
             }
@@ -298,7 +302,7 @@ fun TimelineScreen(
     LaunchedEffect(pendingAutoScroll) {
         if (pendingAutoScroll > 0 && rows.isNotEmpty()) {
             unseenNewCount = 0
-            listState.animateScrollToItem(0)
+            if (reduced) listState.scrollToItem(0) else listState.animateScrollToItem(0)
         }
     }
 
@@ -372,23 +376,25 @@ fun TimelineScreen(
     ) { success -> handleCameraCaptureResult(success) }
 
     fun launchCameraCapture(isVideo: Boolean) {
-        val target = repository.createCameraCaptureTarget(context, isVideo)
-        if (target == null) {
-            repository.emitNoticeMessage("Couldn't open camera")
-            return
-        }
-        pendingCameraPath?.let { File(it).delete() }
-        pendingCameraPath = target.first.absolutePath
-        try {
-            if (isVideo) {
-                captureVideoLauncher.launch(target.second)
-            } else {
-                takePictureLauncher.launch(target.second)
+        scope.launch {
+            val target = repository.createCameraCaptureTarget(context, isVideo)
+            if (target == null) {
+                repository.emitNoticeMessage("Couldn't open camera")
+                return@launch
             }
-        } catch (_: Exception) {
-            target.first.delete()
-            pendingCameraPath = null
-            repository.emitNoticeMessage("No camera app available")
+            pendingCameraPath?.let { File(it).delete() }
+            pendingCameraPath = target.first.absolutePath
+            try {
+                if (isVideo) {
+                    captureVideoLauncher.launch(target.second)
+                } else {
+                    takePictureLauncher.launch(target.second)
+                }
+            } catch (_: Exception) {
+                target.first.delete()
+                pendingCameraPath = null
+                repository.emitNoticeMessage("No camera app available")
+            }
         }
     }
 
@@ -482,7 +488,6 @@ fun TimelineScreen(
     var hasEditedDraftInRoom by remember(room.roomId) { mutableStateOf(draft.isNotEmpty()) }
     var replyTarget by remember(room.roomId) { mutableStateOf<ReplyPreviewUi?>(null) }
     var editTarget by remember(room.roomId) { mutableStateOf<Pair<String, String>?>(null) }
-    val storedRoomDraft = draftsByRoom[room.roomId].orEmpty()
     LaunchedEffect(room.roomId, storedRoomDraft) {
         if (!hasEditedDraftInRoom && editTarget == null && draft.isEmpty() && storedRoomDraft.isNotEmpty()) {
             draft = storedRoomDraft
@@ -691,7 +696,8 @@ fun TimelineScreen(
     LaunchedEffect(searchMatchIndices, activeMatchCursor, isSearchOpen) {
         if (isSearchOpen && searchMatchIndices.isNotEmpty()) {
             val safeCursor = activeMatchCursor.coerceIn(0, searchMatchIndices.lastIndex)
-            listState.animateScrollToItem(searchMatchIndices[safeCursor])
+            val idx = searchMatchIndices[safeCursor]
+            if (reduced) listState.scrollToItem(idx) else listState.animateScrollToItem(idx)
         }
     }
 
@@ -703,7 +709,10 @@ fun TimelineScreen(
             searchingForEventId = null
             externalHighlightId = targetEventId
             externalHighlightNonce++
-            scope.launch { listState.animateScrollToItem(immediateIdx) }
+            scope.launch {
+                if (reduced) listState.scrollToItem(immediateIdx)
+                else listState.animateScrollToItem(immediateIdx)
+            }
             return
         }
         jumpSearchJob = scope.launch {
@@ -726,7 +735,8 @@ fun TimelineScreen(
                     if (foundIdx >= 0) {
                         externalHighlightId = targetEventId
                         externalHighlightNonce++
-                        listState.animateScrollToItem(foundIdx)
+                        if (reduced) listState.scrollToItem(foundIdx)
+                        else listState.animateScrollToItem(foundIdx)
                         return@launch
                     }
                     if (result != PaginateResult.Paginated) break
@@ -932,7 +942,7 @@ fun TimelineScreen(
                                 groupedWithNext = groupedWithNext,
                                 highlighted = activeHighlightKey != null &&
                                     row.matchesTargetEventId(activeHighlightKey),
-                                playbackState = playbackState,
+                                playbackStateFlow = playbackController.state,
                                 onToggleVoicePlay = { stableId, mxcUri, encryptedFileJson ->
                                     playbackController.togglePlay(
                                         stableId = stableId,
@@ -1021,7 +1031,9 @@ fun TimelineScreen(
                     unseenNewCount = unseenNewCount,
                     onJumpToLatest = {
                         unseenNewCount = 0
-                        scope.launch { listState.animateScrollToItem(0) }
+                        scope.launch {
+                            if (reduced) listState.scrollToItem(0) else listState.animateScrollToItem(0)
+                        }
                     },
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
@@ -1121,7 +1133,7 @@ fun TimelineScreen(
                                 color = palette.accent,
                             )
                             Text(
-                                text = "Finding message...",
+                                text = "Finding message…",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
@@ -1294,6 +1306,11 @@ fun TimelineScreen(
                 },
             ) {
                 key(expressionTrayOpenNonce) {
+                    val stickerPacks by repository.stickerPacks.collectAsStateWithLifecycle()
+                    val recentStickers by repository.recentStickers.collectAsStateWithLifecycle()
+                    val favoriteStickers by repository.favoriteStickers.collectAsStateWithLifecycle()
+                    val savedGifs by repository.savedGifs.collectAsStateWithLifecycle()
+                    val gifSearchConfig by repository.gifSearchConfig.collectAsStateWithLifecycle()
                     ExpressionTray(
                         packs = stickerPacks,
                         recentStickers = recentStickers,
@@ -1352,7 +1369,7 @@ fun TimelineScreen(
             } else {
                 slideInHorizontally(
                     animationSpec = tween(240, easing = ChatMotion.EaseOutQuint),
-                    initialOffsetX = { it / 5 },
+                    initialOffsetX = { rtlSign * (it / 5) },
                 ) + fadeIn(tween(200))
             },
             exit = if (reduced) {
@@ -1360,7 +1377,7 @@ fun TimelineScreen(
             } else {
                 slideOutHorizontally(
                     animationSpec = tween(180, easing = ChatMotion.EaseOutQuint),
-                    targetOffsetX = { it / 5 },
+                    targetOffsetX = { rtlSign * (it / 5) },
                 ) + fadeOut(tween(150))
             },
         ) {
@@ -1546,6 +1563,7 @@ fun TimelineScreen(
         }
 
         forwardTargetRow?.let { rowToForward ->
+            val allRooms by repository.rooms.collectAsStateWithLifecycle()
             ForwardTargetBottomSheet(
                 row = rowToForward,
                 currentRoomId = room.roomId,
@@ -1622,10 +1640,12 @@ fun TimelineScreen(
             AlertDialog(
                 onDismissRequest = { pendingUnpinEventId = null },
                 containerColor = palette.cardSurface,
+                shape = RoundedCornerShape(26.dp),
                 title = {
+                    BlurBehindWindow()
                     Text(
                         text = "Unpin message?",
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                 },
@@ -1637,23 +1657,32 @@ fun TimelineScreen(
                     )
                 },
                 confirmButton = {
-                    TextButton(
+                    Button(
                         onClick = {
                             pendingUnpinEventId = null
                             repository.unpinMessage(room.roomId, eventIdToUnpin)
                         },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.destructiveFill,
+                            contentColor = androidx.compose.ui.graphics.Color.White,
+                        ),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Text(
                             text = "Unpin",
-                            color = palette.destructive,
-                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.labelLarge,
                         )
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { pendingUnpinEventId = null }) {
+                    TextButton(
+                        onClick = { pendingUnpinEventId = null },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
                         Text(
                             text = "Cancel",
+                            style = MaterialTheme.typography.labelLarge,
                             color = palette.secondaryText,
                         )
                     }

@@ -62,6 +62,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -382,9 +384,9 @@ fun VideoNoteRecorderOverlay(
         ) {
             Text(
                 text = when {
-                    isStopping -> "Saving video note..."
+                    isStopping -> "Saving video note…"
                     isRecording -> "Recording · Tap send when finished"
-                    isStarting -> "Starting camera..."
+                    isStarting -> "Starting camera…"
                     else -> "Tap the button to record a circular video note"
                 },
                 style = MaterialTheme.typography.labelMedium,
@@ -418,6 +420,7 @@ fun VideoNoteRecorderOverlay(
                 }
 
                 // Primary Record / Stop-and-Send button
+                val shutterLabel = if (isRecording) "Send video note" else "Start recording video note"
                 Box(
                     modifier = Modifier
                         .size(72.dp)
@@ -433,9 +436,11 @@ fun VideoNoteRecorderOverlay(
                                     finishRecording(send = true)
                                 }
                             },
+                            onClickLabel = shutterLabel,
                             feedback = TactileFeedback.Confirm,
                             pressedScale = 0.90f,
-                        ),
+                        )
+                        .semantics { contentDescription = shutterLabel },
                     contentAlignment = Alignment.Center,
                 ) {
                     if (isRecording) {
@@ -1042,7 +1047,7 @@ private class Camera2VideoNoteController(
     private fun displayRotationDegrees(): Int {
         val rotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
-                context.display?.rotation ?: Surface.ROTATION_0
+                context.display.rotation
             } catch (_: UnsupportedOperationException) {
                 Surface.ROTATION_0
             }

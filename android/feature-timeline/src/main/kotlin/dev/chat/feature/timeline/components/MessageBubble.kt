@@ -36,6 +36,9 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.adamglin.PhosphorIcons
@@ -56,6 +59,7 @@ import dev.chat.feature.timeline.MediaAlbumMosaic
 import dev.chat.feature.timeline.audio.VoicePlaybackState
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -66,7 +70,7 @@ fun TimelineBubbleRow(
     groupedWithPrevious: Boolean = false,
     groupedWithNext: Boolean = false,
     highlighted: Boolean = false,
-    playbackState: VoicePlaybackState,
+    playbackStateFlow: StateFlow<VoicePlaybackState>,
     onToggleVoicePlay: (stableId: String, mxcUri: String, encryptedFileJson: String?) -> Unit,
     onSeekVoice: (stableId: String, fraction: Float) -> Unit,
     onCycleVoiceSpeed: () -> Unit = {},
@@ -115,52 +119,31 @@ fun TimelineBubbleRow(
         )
     }
 
-    // Snappy single-layer Telegram-style pop-in (zero detached overlay, 120fps smooth)
-    val popProgress = remember(row.stableId) { Animatable(if (!animatePopIn || reduced) 1f else 0f) }
-    LaunchedEffect(row.stableId, animatePopIn) {
-        if (animatePopIn && !reduced && popProgress.value < 1f) {
-            popProgress.animateTo(
-                targetValue = 1f,
-                animationSpec = spring(
-                    dampingRatio = 0.86f,
-                    stiffness = 560f,
-                ),
-            )
+    // Only allocate pop-in Animatable for genuinely newly arriving messages
+    val popProgress = if (animatePopIn && !reduced) {
+        remember(row.stableId) { Animatable(0f) }.also { anim ->
+            LaunchedEffect(row.stableId) {
+                if (anim.value < 1f) {
+                    anim.animateTo(
+                        targetValue = 1f,
+                        animationSpec = spring(
+                            dampingRatio = 0.86f,
+                            stiffness = 560f,
+                        ),
+                    )
+                }
+            }
         }
+    } else {
+        null
     }
 
-    // Playful double-tap heart burst animation
+    // Playful double-tap heart burst (overlay & Animatables mounted ONLY when triggered)
     var heartBurstSeq by remember { mutableIntStateOf(0) }
-    val heartScale = remember { Animatable(0f) }
-    val heartAlpha = remember { Animatable(0f) }
-    val heartRise = remember { Animatable(0f) }
-
-    LaunchedEffect(heartBurstSeq) {
-        if (heartBurstSeq > 0 && !reduced) {
-            heartScale.snapTo(0.2f)
-            heartAlpha.snapTo(1f)
-            heartRise.snapTo(0f)
-            launch {
-                heartScale.animateTo(
-                    targetValue = 1.12f,
-                    animationSpec = spring(
-                        dampingRatio = 0.72f,
-                        stiffness = 560f,
-                    ),
-                )
-            }
-            launch {
-                heartRise.animateTo(-34f, tween(520, easing = ChatMotion.EaseOutQuint))
-            }
-            launch {
-                heartAlpha.animateTo(0f, tween(460, delayMillis = 160))
-            }
-        }
-    }
 
     val triggerDoubleTap = {
         ChatHaptics.confirm(view)
-        heartBurstSeq++
+        if (!reduced) heartBurstSeq++
         onDoubleTapReact()
     }
 
@@ -172,19 +155,38 @@ fun TimelineBubbleRow(
     SwipeToReplyBox(
         onTriggerReply = onReply,
         contentAlignment = alignment,
-        modifier = modifier.graphicsLayer {
-            val p = popProgress.value
-            val s = 0.95f + 0.05f * p
-            scaleX = s
-            scaleY = s
-            alpha = p.coerceIn(0f, 1f)
-            translationY = (1f - p) * 16.dp.toPx()
-            transformOrigin = if (row.isOwn) {
-                TransformOrigin(0.95f, 0.92f)
-            } else {
-                TransformOrigin(0.05f, 0.92f)
+        modifier = modifier
+            .semantics {
+                customActions = listOf(
+                    CustomAccessibilityAction("Reply") {
+                        onReply()
+                        true
+                    },
+                    CustomAccessibilityAction("Message actions") {
+                        onLongPress()
+                        true
+                    },
+                )
             }
-        },
+            .then(
+                if (popProgress != null) {
+                    Modifier.graphicsLayer {
+                        val p = popProgress.value
+                        val s = 0.95f + 0.05f * p
+                        scaleX = s
+                        scaleY = s
+                        alpha = p.coerceIn(0f, 1f)
+                        translationY = (1f - p) * 16.dp.toPx()
+                        transformOrigin = if (row.isOwn) {
+                            TransformOrigin(0.95f, 0.92f)
+                        } else {
+                            TransformOrigin(0.05f, 0.92f)
+                        }
+                    }
+                } else {
+                    Modifier
+                },
+            ),
     ) {
         Box(contentAlignment = Alignment.Center) {
             Column(
@@ -416,7 +418,7 @@ fun TimelineBubbleRow(
                                                 stableId = row.stableId,
                                                 content = content,
                                                 isOwn = row.isOwn,
-                                                playbackState = playbackState,
+                                                playbackStateFlow = playbackStateFlow,
                                                 onTogglePlay = {
                                                     onToggleVoicePlay(
                                                         row.stableId,
@@ -464,21 +466,60 @@ fun TimelineBubbleRow(
                 }
             }
 
-            if (heartAlpha.value > 0.01f) {
-                Icon(
-                    imageVector = PhosphorIcons.Fill.Heart,
-                    contentDescription = null,
+            if (heartBurstSeq > 0) {
+                HeartBurstOverlay(
+                    seq = heartBurstSeq,
                     tint = palette.accent,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .graphicsLayer {
-                            scaleX = heartScale.value
-                            scaleY = heartScale.value
-                            translationY = heartRise.value.dp.toPx()
-                            alpha = heartAlpha.value
-                        },
+                    onFinished = { heartBurstSeq = 0 },
                 )
             }
         }
     }
+}
+
+@Composable
+private fun HeartBurstOverlay(
+    seq: Int,
+    tint: Color,
+    onFinished: () -> Unit,
+) {
+    val heartScale = remember { Animatable(0.2f) }
+    val heartAlpha = remember { Animatable(1f) }
+    val heartRise = remember { Animatable(0f) }
+
+    LaunchedEffect(seq) {
+        heartScale.snapTo(0.2f)
+        heartAlpha.snapTo(1f)
+        heartRise.snapTo(0f)
+        val sJob = launch {
+            heartScale.animateTo(
+                targetValue = 1.12f,
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = 560f),
+            )
+        }
+        val rJob = launch {
+            heartRise.animateTo(-34f, tween(520, easing = ChatMotion.EaseOutQuint))
+        }
+        val aJob = launch {
+            heartAlpha.animateTo(0f, tween(460, delayMillis = 160))
+        }
+        sJob.join()
+        rJob.join()
+        aJob.join()
+        onFinished()
+    }
+
+    Icon(
+        imageVector = PhosphorIcons.Fill.Heart,
+        contentDescription = null,
+        tint = tint,
+        modifier = Modifier
+            .size(44.dp)
+            .graphicsLayer {
+                scaleX = heartScale.value
+                scaleY = heartScale.value
+                translationY = heartRise.value.dp.toPx()
+                alpha = heartAlpha.value
+            },
+    )
 }

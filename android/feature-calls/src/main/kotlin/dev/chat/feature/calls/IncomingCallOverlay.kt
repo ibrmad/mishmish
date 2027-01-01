@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -57,6 +58,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -288,7 +291,7 @@ private fun FlankingIncomingAction(
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.width(84.dp),
+        modifier = Modifier.widthIn(min = 84.dp),
     ) {
         Box(
             modifier = Modifier
@@ -355,9 +358,11 @@ private fun LevitatingAnswerOrb(
     var crossedDetent by remember(callId) { mutableStateOf(false) }
     var committed by remember(callId) { mutableStateOf(false) }
 
-    val bobOffsetDp = if (!reduced && !isDragging) {
-        val transition = rememberInfiniteTransition(label = "answer_orb_levitate")
-        transition.animateFloat(
+    val bobState: androidx.compose.runtime.State<Float>?
+    val chevronState: androidx.compose.runtime.State<Float>?
+    if (!reduced && !isDragging) {
+        val transition = rememberInfiniteTransition(label = "answer_orb_motion")
+        bobState = transition.animateFloat(
             initialValue = 0f,
             targetValue = -7f,
             animationSpec = infiniteRepeatable(
@@ -365,14 +370,8 @@ private fun LevitatingAnswerOrb(
                 repeatMode = RepeatMode.Reverse,
             ),
             label = "answer_orb_bob",
-        ).value
-    } else {
-        0f
-    }
-
-    val chevronPhase = if (!reduced && !isDragging) {
-        val transition = rememberInfiniteTransition(label = "answer_up_chevrons")
-        transition.animateFloat(
+        )
+        chevronState = transition.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
@@ -380,35 +379,43 @@ private fun LevitatingAnswerOrb(
                 repeatMode = RepeatMode.Restart,
             ),
             label = "answer_up_phase",
-        ).value
+        )
     } else {
-        0f
+        bobState = null
+        chevronState = null
     }
 
-    val upwardProgress = ((-dragOffsetY.value) / maxUpTravelPx).coerceIn(0f, 1f)
-
     Column(
-        modifier = modifier.width(96.dp),
+        modifier = modifier.widthIn(min = 96.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // Kinetic upward chevrons hinting swipe-up cleanly without clutter
+        // Kinetic upward chevrons hinting swipe-up cleanly without clutter (draw-phase only)
         Column(
             modifier = Modifier
                 .height(34.dp)
-                .graphicsLayer { alpha = (1f - upwardProgress * 1.8f).coerceIn(0f, 1f) },
+                .graphicsLayer {
+                    val upProgress = ((-dragOffsetY.value) / maxUpTravelPx).coerceIn(0f, 1f)
+                    alpha = (1f - upProgress * 1.8f).coerceIn(0f, 1f)
+                },
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy((-6).dp, Alignment.Bottom),
         ) {
             for (i in 2 downTo 0) {
-                val wave = if (reduced) 0.45f else {
-                    val d = (chevronPhase - i * 0.24f + 1f) % 1f
-                    (1f - abs(d - 0.5f) * 2f).coerceIn(0.14f, 0.88f)
-                }
                 Icon(
                     imageVector = PhosphorIcons.Bold.CaretUp,
                     contentDescription = null,
-                    tint = CallStageTokens.Sage.copy(alpha = wave),
-                    modifier = Modifier.size(14.dp),
+                    tint = CallStageTokens.Sage,
+                    modifier = Modifier
+                        .size(14.dp)
+                        .graphicsLayer {
+                            val phase = chevronState?.value
+                            alpha = if (phase == null) {
+                                0.45f
+                            } else {
+                                val d = (phase - i * 0.24f + 1f) % 1f
+                                (1f - abs(d - 0.5f) * 2f).coerceIn(0.14f, 0.88f)
+                            }
+                        },
                 )
             }
         }
@@ -420,11 +427,13 @@ private fun LevitatingAnswerOrb(
             modifier = Modifier
                 .size(76.dp)
                 .drawBehind {
+                    val dragY = dragOffsetY.value
+                    val upwardProgress = ((-dragY) / maxUpTravelPx).coerceIn(0f, 1f)
                     if (upwardProgress > 0.02f) {
-                        val trailH = abs(dragOffsetY.value) + size.height * 0.6f
+                        val trailH = abs(dragY) + size.height * 0.6f
                         val trailW = size.width * (0.82f - 0.14f * upwardProgress)
                         val left = (size.width - trailW) * 0.5f
-                        val top = dragOffsetY.value + size.height * 0.25f
+                        val top = dragY + size.height * 0.25f
                         drawRoundRect(
                             brush = Brush.verticalGradient(
                                 colors = listOf(
@@ -445,7 +454,10 @@ private fun LevitatingAnswerOrb(
             Box(
                 modifier = Modifier
                     .graphicsLayer {
-                        translationY = dragOffsetY.value + with(density) { bobOffsetDp.dp.toPx() }
+                        val dragY = dragOffsetY.value
+                        val upwardProgress = ((-dragY) / maxUpTravelPx).coerceIn(0f, 1f)
+                        val bobDp = bobState?.value ?: 0f
+                        translationY = dragY + with(density) { bobDp.dp.toPx() }
                         val s = 1f + 0.10f * upwardProgress
                         scaleX = s
                         scaleY = s
@@ -455,7 +467,7 @@ private fun LevitatingAnswerOrb(
                         CircleShape,
                         Shadow(
                             radius = 22.dp,
-                            color = CallStageTokens.Sage.copy(alpha = 0.44f + 0.20f * upwardProgress),
+                            color = CallStageTokens.Sage.copy(alpha = 0.48f),
                             offset = DpOffset(0.dp, 6.dp),
                         ),
                     )
@@ -470,10 +482,19 @@ private fun LevitatingAnswerOrb(
                     )
                     .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape)
                     .semantics {
+                        role = Role.Button
                         contentDescription = if (isVideo) {
                             "Accept video call. Tap or swipe up."
                         } else {
                             "Accept call. Tap or swipe up."
+                        }
+                        onClick(label = if (isVideo) "Accept video call" else "Accept call") {
+                            if (!committed) {
+                                committed = true
+                                ChatHaptics.confirm(view)
+                                onAccept()
+                            }
+                            true
                         }
                     }
                     .pointerInput(callId, onAccept) {

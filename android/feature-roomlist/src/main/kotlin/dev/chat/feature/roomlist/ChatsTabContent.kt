@@ -112,6 +112,8 @@ import dev.chat.core.rust.model.RoomSummaryUi
 import dev.chat.core.rust.model.SyncStatusUi
 import kotlin.math.abs
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 
@@ -119,11 +121,13 @@ import kotlinx.coroutines.launch
 internal fun ChatsDestinationContent(
     folders: ImmutableList<FolderTabUi>,
     allRooms: ImmutableList<RoomSummaryUi>,
-    typingByRoom: Map<String, ImmutableList<String>>,
-    draftsByRoom: Map<String, String> = emptyMap(),
+    typingByRoom: ImmutableMap<String, ImmutableList<String>>,
+    draftsByRoom: ImmutableMap<String, String> = persistentMapOf(),
     syncStatus: SyncStatusUi,
     searchQuery: String,
     globalSearchHits: List<MessageSearchHitUi>,
+    selectedRoomId: String? = null,
+    showHeaderComposeButton: Boolean = true,
     onSearchQueryChange: (String) -> Unit,
     roomsForFolder: (FolderId, String) -> List<RoomSummaryUi>,
     onRetrySync: () -> Unit,
@@ -180,10 +184,10 @@ internal fun ChatsDestinationContent(
                     Box(
                         modifier = Modifier
                             .widthIn(min = 26.dp)
-                            .height(24.dp)
+                            .heightIn(min = 24.dp)
                             .clip(CircleShape)
                             .background(palette.accent)
-                            .padding(horizontal = 8.dp),
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -196,42 +200,44 @@ internal fun ChatsDestinationContent(
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .tactileClickable(
-                        onClick = onNewChat,
-                        feedback = TactileFeedback.Confirm,
-                        pressedScale = 0.88f,
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
+            if (showHeaderComposeButton) {
                 Box(
                     modifier = Modifier
-                        .size(42.dp)
-                        .dropShadow(
-                            CircleShape,
-                            Shadow(
-                                radius = 10.dp,
-                                color = if (palette.isDark) {
-                                    Color.Black.copy(alpha = 0.40f)
-                                } else {
-                                    Color(0xFF241F1C).copy(alpha = 0.18f)
-                                },
-                                offset = DpOffset(0.dp, 4.dp),
-                            ),
-                        )
+                        .size(48.dp)
                         .clip(CircleShape)
-                        .background(headerAddBg),
+                        .tactileClickable(
+                            onClick = onNewChat,
+                            feedback = TactileFeedback.Confirm,
+                            pressedScale = 0.88f,
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        imageVector = PhosphorIcons.Bold.Plus,
-                        contentDescription = "New chat",
-                        tint = headerAddInk,
-                        modifier = Modifier.size(20.dp),
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .dropShadow(
+                                CircleShape,
+                                Shadow(
+                                    radius = 10.dp,
+                                    color = if (palette.isDark) {
+                                        Color.Black.copy(alpha = 0.40f)
+                                    } else {
+                                        Color(0xFF241F1C).copy(alpha = 0.18f)
+                                    },
+                                    offset = DpOffset(0.dp, 4.dp),
+                                ),
+                            )
+                            .clip(CircleShape)
+                            .background(headerAddBg),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = PhosphorIcons.Bold.Plus,
+                            contentDescription = "New chat",
+                            tint = headerAddInk,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
             }
         }
@@ -259,16 +265,24 @@ internal fun ChatsDestinationContent(
         )
 
         // Airy Compact Filter Chips scrolling edge-to-edge without hard clipping
+        val reduced = rememberReducedMotion()
         LiquidCapsuleTabs(
             options = capsuleOptions,
             selectedIndex = pagerState.currentPage,
-            onSelect = { index -> scope.launch { pagerState.animateScrollToPage(index) } },
+            onSelect = { index ->
+                scope.launch {
+                    if (reduced) {
+                        pagerState.scrollToPage(index)
+                    } else {
+                        pagerState.animateScrollToPage(index)
+                    }
+                }
+            },
             contentPadding = PaddingValues(horizontal = 16.dp),
             modifier = Modifier.padding(vertical = 2.dp),
         )
 
         // Full-Bleed Folder Pages (tabs switch smoothly via LiquidCapsuleTabs; rows own horizontal swipe actions)
-        val reduced = rememberReducedMotion()
         HorizontalPager(
             state = pagerState,
             userScrollEnabled = false,
@@ -285,7 +299,7 @@ internal fun ChatsDestinationContent(
                 contentPadding = PaddingValues(top = 4.dp, bottom = 116.dp),
             ) {
                 if (activeCallRooms.isNotEmpty() && searchQuery.isBlank()) {
-                    item(key = "active_call_banner") {
+                    item(key = "active_call_banner", contentType = "active_call_banner") {
                         val callRoom = activeCallRooms.first()
                         ActiveCallHighlightBanner(
                             room = callRoom,
@@ -296,7 +310,7 @@ internal fun ChatsDestinationContent(
                 }
 
                 if (filteredRooms.isEmpty() && globalSearchHits.isEmpty()) {
-                    item(key = "empty_folder_${folder.id}") {
+                    item(key = "empty_folder_${folder.id}", contentType = "empty_folder") {
                         EmptyChatsState(
                             isSearching = searchQuery.isNotBlank(),
                             isUnreadFolder = folder.id == FolderId.Unread,
@@ -355,7 +369,9 @@ internal fun ChatsDestinationContent(
                             ) {
                                 RoomRowItem(
                                     room = room,
-                                    typingNames = typingByRoom[room.roomId].orEmpty(),
+                                    isSelected = selectedRoomId != null && room.roomId == selectedRoomId,
+                                    typingNames = typingByRoom[room.roomId]
+                                        ?: kotlinx.collections.immutable.persistentListOf(),
                                     draft = draftsByRoom[room.roomId],
                                     onClick = { onRoomClick(room) },
                                     onLongPress = { if (!room.isInvited) quickActionRoom = room },
@@ -373,7 +389,7 @@ internal fun ChatsDestinationContent(
                     }
 
                     if (searchQuery.trim().length >= 2 && globalSearchHits.isNotEmpty()) {
-                        item(key = "global_message_hits_header") {
+                        item(key = "global_message_hits_header", contentType = "section_header") {
                             Text(
                                 text = "Messages (${globalSearchHits.size})",
                                 style = MaterialTheme.typography.labelLarge.tabular(),
@@ -562,7 +578,7 @@ private fun ActiveCallHighlightBanner(
                     icon = PhosphorIcons.Fill.Phone,
                     contentDescription = null,
                     tint = Color.White,
-                    containerColor = palette.onlineGreen,
+                    containerColor = palette.positiveFill,
                     visualSize = 40.dp,
                     iconSize = 18.dp,
                 )
@@ -590,7 +606,7 @@ private fun ActiveCallHighlightBanner(
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .clip(CircleShape)
-                    .background(palette.onlineGreen)
+                    .background(palette.positiveFill)
                     .tactileClickable(
                         onClick = onJoin,
                         feedback = TactileFeedback.Confirm,
@@ -805,16 +821,25 @@ private fun SwipeableRoomRow(
 @Composable
 private fun RoomRowItem(
     room: RoomSummaryUi,
-    typingNames: List<String> = emptyList(),
+    isSelected: Boolean = false,
+    typingNames: ImmutableList<String> = kotlinx.collections.immutable.persistentListOf(),
     draft: String? = null,
     onClick: () -> Unit,
     onLongPress: () -> Unit = {},
     onJoinCall: () -> Unit,
 ) {
     val palette = LocalChatPalette.current
+    val avatarModel = remember(room.avatarMxc) { matrixAvatarRequest(room.avatarMxc) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(
+                if (isSelected) {
+                    Modifier.background(palette.accentSoft.copy(alpha = 0.55f))
+                } else {
+                    Modifier
+                },
+            )
             .tactileClickable(
                 onClick = onClick,
                 pressedScale = 0.985f,
@@ -826,7 +851,7 @@ private fun RoomRowItem(
         TactileAvatar(
             seedKey = room.roomId,
             displayName = room.displayName,
-            avatarModel = matrixAvatarRequest(room.avatarMxc),
+            avatarModel = avatarModel,
             size = 54.dp,
             modifier = Modifier.chatSharedElement("room_avatar_${room.roomId}"),
         )

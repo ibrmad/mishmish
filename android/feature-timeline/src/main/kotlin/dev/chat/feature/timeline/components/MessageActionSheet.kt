@@ -3,6 +3,8 @@ package dev.chat.feature.timeline.components
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -133,8 +135,9 @@ fun MessageActionSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 10.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                 ) {
                     QuickReactionEmojis.forEachIndexed { idx, emoji ->
                         val reveal = remember(emoji) { Animatable(if (reduced) 1f else 0f) }
@@ -348,7 +351,7 @@ private fun ActionSheetRow(
     ) {
         IconMedallion(
             icon = icon,
-            contentDescription = label,
+            contentDescription = null,
             tint = tint,
             containerColor = medallionBg,
             visualSize = 38.dp,

@@ -4,13 +4,16 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,10 +56,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.adamglin.PhosphorIcons
 import com.adamglin.phosphoricons.Bold
@@ -74,6 +82,7 @@ import dev.chat.core.design.components.MishmishBrandBadge
 import dev.chat.core.design.components.TactileCard
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.coralGlow
+import dev.chat.core.design.components.mirrorInRtl
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -109,6 +118,7 @@ fun AuthScreen(
 ) {
     val palette = LocalChatPalette.current
     val reduced = rememberReducedMotion()
+    val rtlSign = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
     var step by rememberSaveable { mutableStateOf(AuthStep.Welcome) }
     var authMode by rememberSaveable { mutableStateOf(AuthMode.SignIn) }
 
@@ -133,7 +143,7 @@ fun AuthScreen(
                     fadeIn(tween(1)) togetherWith fadeOut(tween(1))
                 } else {
                     val forward = targetState == AuthStep.Credentials
-                    val dir = if (forward) 1 else -1
+                    val dir = (if (forward) 1 else -1) * rtlSign
                     (fadeIn(tween(220, easing = ChatMotion.EaseOutQuint)) +
                         slideInHorizontally(tween(240, easing = ChatMotion.EaseOutQuint)) { dir * (it / 8) })
                         .togetherWith(
@@ -295,14 +305,17 @@ private fun AuthWelcomeStep(
             border = BorderStroke(1.dp, palette.cardBorder),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(50.dp)
+                .heightIn(min = 50.dp)
                 .tactileClickable(
                     onClick = onContinueToSignUp,
                     enabled = !isLoading,
                     pressedScale = 0.98f,
                 ),
         ) {
-            Box(contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier.padding(vertical = 14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
                 Text(
                     text = "Create account",
                     style = MaterialTheme.typography.labelLarge,
@@ -315,13 +328,14 @@ private fun AuthWelcomeStep(
 
         Box(
             modifier = Modifier
+                .heightIn(min = 48.dp)
                 .clip(CircleShape)
                 .tactileClickable(
                     onClick = onContinueOfflineDemo,
                     enabled = !isLoading,
                     pressedScale = 0.96f,
                 )
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -336,7 +350,7 @@ private fun AuthWelcomeStep(
         Text(
             text = "mishmi.sh",
             style = MaterialTheme.typography.labelSmall,
-            color = palette.secondaryText.copy(alpha = 0.75f),
+            color = palette.secondaryText,
         )
     }
 }
@@ -392,6 +406,7 @@ private fun AuthSignInStep(
     onStartOidcLogin: suspend (homeserverUrl: String) -> Result<Unit>,
 ) {
     val palette = LocalChatPalette.current
+    val reduced = rememberReducedMotion()
     val scope = rememberCoroutineScope()
     var homeserver by rememberSaveable { mutableStateOf(defaultHomeserver.ifBlank { "https://mishmi.sh" }) }
     var username by rememberSaveable { mutableStateOf("") }
@@ -499,6 +514,7 @@ private fun AuthSignInStep(
                 visualSize = 40.dp,
                 iconSize = 18.dp,
                 onClick = onBack,
+                modifier = Modifier.mirrorInRtl(),
             )
             MishmishBrandBadge(size = 34.dp)
             Text(
@@ -522,21 +538,23 @@ private fun AuthSignInStep(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = "Homeserver",
+                    text = "Server",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
 
                 // Quick server preset chips
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     serverPresets.forEach { (label, url) ->
                         val cleanHs = homeserver.trim().trimEnd('/').lowercase()
                         val cleanPreset = url.trim().trimEnd('/').lowercase()
                         val presetHost = cleanPreset.removePrefix("https://").removePrefix("http://")
-                        val selected = cleanHs == cleanPreset ||
+                        val isSelected = cleanHs == cleanPreset ||
                             (!presetHost.startsWith("127.") && cleanHs.endsWith(".$presetHost"))
                         Box(
                             modifier = Modifier
@@ -547,29 +565,31 @@ private fun AuthSignInStep(
                                         oidcError = null
                                         probeServer(url)
                                     },
+                                    role = Role.Tab,
                                     pressedScale = 0.94f,
-                                ),
+                                )
+                                .semantics { selected = isSelected },
                             contentAlignment = Alignment.Center,
                         ) {
                             Surface(
                                 shape = CircleShape,
-                                color = if (selected) {
+                                color = if (isSelected) {
                                     if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
                                 } else {
                                     palette.subtleSurface
                                 },
-                                border = if (selected) null else BorderStroke(1.dp, palette.cardBorder.copy(alpha = 0.65f)),
-                                modifier = Modifier.height(36.dp),
+                                border = if (isSelected) null else BorderStroke(1.dp, palette.cardBorder.copy(alpha = 0.65f)),
+                                modifier = Modifier.heightIn(min = 36.dp),
                             ) {
                                 Box(
-                                    modifier = Modifier.padding(horizontal = 13.dp),
+                                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
                                         text = label,
                                         style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                        color = if (selected) {
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (isSelected) {
                                             if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
                                         } else {
                                             palette.secondaryText
@@ -594,7 +614,7 @@ private fun AuthSignInStep(
                             if (probeState !is ServerProbeState.Idle) probeState = ServerProbeState.Idle
                         },
                         label = { Text("Server address") },
-                        placeholder = { Text("https://matrix.mishmi.sh") },
+                        placeholder = { Text("https://mishmi.sh") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Uri,
@@ -638,7 +658,11 @@ private fun AuthSignInStep(
                     }
                 }
 
-                AnimatedVisibility(visible = probeState is ServerProbeState.Verified || probeState is ServerProbeState.Failed) {
+                AnimatedVisibility(
+                    visible = probeState is ServerProbeState.Verified || probeState is ServerProbeState.Failed,
+                    enter = if (reduced) fadeIn(tween(1)) else fadeIn(tween(180)),
+                    exit = if (reduced) fadeOut(tween(1)) else fadeOut(tween(120)),
+                ) {
                     when (val p = probeState) {
                         is ServerProbeState.Verified -> {
                             val caps = buildList {
@@ -851,7 +875,19 @@ private fun AuthSignInStep(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                AnimatedVisibility(visible = isSignUp) {
+                AnimatedVisibility(
+                    visible = isSignUp,
+                    enter = if (reduced) {
+                        fadeIn(tween(1))
+                    } else {
+                        fadeIn(tween(180)) + expandVertically(tween(200, easing = ChatMotion.EaseOutQuint))
+                    },
+                    exit = if (reduced) {
+                        fadeOut(tween(1))
+                    } else {
+                        fadeOut(tween(120)) + shrinkVertically(tween(160, easing = ChatMotion.EaseOutQuint))
+                    },
+                ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(14.dp),

@@ -17,14 +17,15 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -43,6 +44,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,7 +58,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -101,7 +106,7 @@ fun DockedVoiceCallBanner(
 ) {
     val statusText = rememberLiveCallStatus(callState)
     val reduced = rememberReducedMotion()
-    val pulseAlpha = if (!reduced && !callState.isOnHold) {
+    val pulseAlphaState = if (!reduced && !callState.isOnHold) {
         val transition = rememberInfiniteTransition(label = "docked_call_live_dot")
         transition.animateFloat(
             initialValue = 0.45f,
@@ -111,14 +116,17 @@ fun DockedVoiceCallBanner(
                 repeatMode = RepeatMode.Reverse,
             ),
             label = "docked_call_dot_alpha",
-        ).value
+        )
     } else {
-        1f
+        null
     }
 
     val dotColor = when {
         callState.isReconnecting || callState.isOnHold -> CallStageTokens.Amber
         else -> CallStageTokens.Sage
+    }
+    val resolvedAvatarModel = remember(avatarMxc, callState.avatarMxc) {
+        matrixAvatarRequest(avatarMxc ?: callState.avatarMxc)
     }
 
     Column(
@@ -130,26 +138,26 @@ fun DockedVoiceCallBanner(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(50.dp)
+                .heightIn(min = 50.dp)
                 .tactileClickable(
                     onClick = onExpand,
                     onClickLabel = "Return to call with ${callState.roomTitle}",
                     pressedScale = 0.99f,
                 )
-                .padding(start = 14.dp, end = 6.dp),
+                .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(contentAlignment = Alignment.BottomEnd) {
                 TactileAvatar(
                     seedKey = callState.roomId,
                     displayName = callState.roomTitle,
-                    avatarModel = matrixAvatarRequest(avatarMxc ?: callState.avatarMxc),
+                    avatarModel = resolvedAvatarModel,
                     size = 30.dp,
                 )
                 Box(
                     modifier = Modifier
                         .size(9.dp)
-                        .graphicsLayer { alpha = pulseAlpha }
+                        .graphicsLayer { alpha = pulseAlphaState?.value ?: 1f }
                         .clip(CircleShape)
                         .background(dotColor)
                         .border(1.5.dp, CallStageTokens.SurfaceChrome, CircleShape),
@@ -350,6 +358,7 @@ private fun MinimizedVideoCallPip(
             .fillMaxSize()
             .statusBarsPadding()
             .navigationBarsPadding(),
+        contentAlignment = AbsoluteAlignment.TopLeft,
     ) {
         val pipWidthPx = with(density) { pipWidth.toPx() }
         val pipHeightPx = with(density) { pipHeight.toPx() }
@@ -387,7 +396,7 @@ private fun MinimizedVideoCallPip(
 
         Box(
             modifier = Modifier
-                .offset { IntOffset(offsetAnim.value.x.roundToInt(), offsetAnim.value.y.roundToInt()) }
+                .absoluteOffset { IntOffset(offsetAnim.value.x.roundToInt(), offsetAnim.value.y.roundToInt()) }
                 .size(width = pipWidth, height = pipHeight)
                 .dropShadow(
                     shape,
@@ -400,7 +409,15 @@ private fun MinimizedVideoCallPip(
                 .clip(shape)
                 .background(CallStageTokens.StageDeep)
                 .border(2.dp, borderColor, shape)
-                .semantics { contentDescription = "Ongoing video call with ${callState.roomTitle}. Tap to return to call." }
+                .semantics {
+                    role = Role.Button
+                    contentDescription = "Ongoing video call with ${callState.roomTitle}. Tap to return to call."
+                    onClick(label = "Return to call") {
+                        ChatHaptics.tap(view)
+                        onExpand()
+                        true
+                    }
+                }
                 .pointerInput(onExpand) {
                     detectTapGestures(
                         onTap = {
