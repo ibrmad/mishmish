@@ -19,7 +19,6 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -33,6 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -51,9 +51,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -64,7 +68,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.adamglin.PhosphorIcons
@@ -140,8 +148,12 @@ internal fun ExpressionTray(
     val screenHeightDp = LocalConfiguration.current.screenHeightDp.dp
     val imeHeightDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
     val navBarHeightDp = with(density) { WindowInsets.navigationBars.getBottom(density).toDp() }
-    val bottomInsetDp = maxOf(imeHeightDp, navBarHeightDp)
     val imeVisible = imeHeightDp > navBarHeightDp + 24.dp
+    // Extend sheet seamlessly behind the gesture navigation bar when IME is hidden;
+    // only lift the sheet above the IME when typing in tray search.
+    val externalBottomInsetDp = if (imeVisible) imeHeightDp else 0.dp
+    val internalNavInsetDp = if (imeVisible) 0.dp else navBarHeightDp
+    val tabBottomPaddingDp = if (imeVisible) 12.dp else internalNavInsetDp + 56.dp
 
     var activeTab by rememberSaveable { mutableStateOf(ExpressionTab.Stickers) }
     var pendingStudioUri by remember { mutableStateOf<Uri?>(null) }
@@ -169,10 +181,11 @@ internal fun ExpressionTray(
         )
     }
 
-    // Compact viewport-safe collapsed & expanded bounds
+    // Compact viewport-safe collapsed & expanded bounds (includes internal gesture bar inset when IME is closed)
     val viewportCap = (screenHeightDp - 116.dp).coerceAtLeast(120.dp)
-    val baseMinHeight = collapsedHeight.coerceIn(256.dp, 310.dp).coerceAtMost(viewportCap)
-    val baseMaxHeight = (screenHeightDp * 0.70f)
+    val baseMinHeight = (collapsedHeight.coerceIn(256.dp, 310.dp) + internalNavInsetDp)
+        .coerceAtMost(viewportCap)
+    val baseMaxHeight = (screenHeightDp * 0.70f + internalNavInsetDp)
         .coerceAtLeast(baseMinHeight + 120.dp)
         .coerceAtMost(viewportCap)
     val effectiveMaxHeight = if (imeVisible) {
@@ -237,14 +250,51 @@ internal fun ExpressionTray(
     )
 
     val customPacks = remember(packs) { packs.filter { it.isCustom } }
+    val topBorderColor = palette.cardBorder.copy(alpha = 0.65f)
 
     Surface(
         shape = TraySheetShape,
         color = palette.chromeSurface,
-        border = BorderStroke(1.dp, palette.cardBorder.copy(alpha = 0.65f)),
         modifier = modifier
             .fillMaxWidth()
-            .padding(bottom = bottomInsetDp),
+            .padding(bottom = externalBottomInsetDp)
+            .drawWithCache {
+                val strokePx = 0.75.dp.toPx()
+                val stroke = Stroke(width = strokePx)
+                val r = 24.dp.toPx().coerceAtMost(size.height).coerceAtMost(size.width * 0.5f)
+                val halfStroke = strokePx * 0.5f
+                val borderPath = if (r > halfStroke && size.width > r * 2f) {
+                    Path().apply {
+                        moveTo(halfStroke, r)
+                        arcTo(
+                            rect = Rect(halfStroke, halfStroke, r * 2f - halfStroke, r * 2f - halfStroke),
+                            startAngleDegrees = 180f,
+                            sweepAngleDegrees = 90f,
+                            forceMoveTo = false,
+                        )
+                        lineTo(size.width - r, halfStroke)
+                        arcTo(
+                            rect = Rect(
+                                size.width - r * 2f + halfStroke,
+                                halfStroke,
+                                size.width - halfStroke,
+                                r * 2f - halfStroke,
+                            ),
+                            startAngleDegrees = 270f,
+                            sweepAngleDegrees = 90f,
+                            forceMoveTo = false,
+                        )
+                    }
+                } else {
+                    null
+                }
+                onDrawWithContent {
+                    drawContent()
+                    if (borderPath != null) {
+                        drawPath(path = borderPath, color = topBorderColor, style = stroke)
+                    }
+                }
+            },
     ) {
         Box(
             modifier = Modifier
@@ -436,6 +486,7 @@ internal fun ExpressionTray(
                                 recentStickers = recentStickers,
                                 favoriteStickers = favoriteStickers,
                                 resolveLottieStickerJson = resolveLottieStickerJson,
+                                bottomContentPadding = tabBottomPaddingDp,
                                 onRequestExpand = { onExpandedChange(true) },
                                 onSelectSticker = onSelectSticker,
                                 onPreviewSticker = onRequestPreview,
@@ -446,6 +497,7 @@ internal fun ExpressionTray(
                                 savedGifs = savedGifs,
                                 gifSearchConfig = gifSearchConfig,
                                 sendingRemoteGifId = sendingRemoteGifId,
+                                bottomContentPadding = tabBottomPaddingDp,
                                 onRequestExpand = { onExpandedChange(true) },
                                 onPickDeviceGif = { deviceGifPicker.launch("image/gif") },
                                 onOpenGifSearchSetup = { showGifSearchSetup = true },
@@ -464,63 +516,70 @@ internal fun ExpressionTray(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .fillMaxWidth()
-                                .height(68.dp)
+                                .height(52.dp + internalNavInsetDp)
                                 .background(
                                     Brush.verticalGradient(
                                         colors = listOf(
                                             Color.Transparent,
-                                            palette.chromeSurface.copy(alpha = 0.88f),
+                                            palette.chromeSurface.copy(alpha = 0.86f),
                                             palette.chromeSurface,
                                         ),
                                     ),
                                 ),
                         )
 
-                        // Signature Mishmish Floating Dock Overlay (compact & split-screen safe)
-                        BoxWithConstraints(
+                        // Compact, edge-to-edge floating switcher + companion action button
+                        // Visual height is a sleek 36dp while preserving full 48dp touch targets.
+                        val activeCapsuleBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
+                        val activeCapsuleInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
+                        val dockSurfaceColor = palette.cardSurface.copy(alpha = 0.96f)
+                        val dockBorderColor = palette.cardBorder.copy(alpha = 0.80f)
+
+                        Row(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                                .padding(horizontal = 14.dp)
+                                .padding(bottom = internalNavInsetDp + 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            val narrow = maxWidth < 312.dp
-                            val pillAlignment = if (narrow) Alignment.CenterStart else Alignment.Center
-                            val pillMaxW = if (narrow) (maxWidth - 58.dp).coerceAtLeast(140.dp) else 188.dp
-
-                            Surface(
-                                shape = CircleShape,
-                                color = palette.cardSurface,
-                                border = BorderStroke(1.dp, palette.cardBorder),
-                                shadowElevation = 6.dp,
-                                modifier = Modifier
-                                    .align(pillAlignment)
-                                    .widthIn(max = pillMaxW)
-                                    .fillMaxWidth(),
+                            Box(
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                contentAlignment = Alignment.Center,
                             ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = dockSurfaceColor,
+                                    border = BorderStroke(0.75.dp, dockBorderColor),
+                                    shadowElevation = 2.dp,
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .padding(vertical = 6.dp),
+                                ) {}
+
                                 Row(
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(3.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                        .selectableGroup()
+                                        .padding(horizontal = 3.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     ExpressionTab.entries.forEach { tab ->
-                                        val selected = tab == activeTab
+                                        val isSelected = tab == activeTab
                                         val pillColor by animateColorAsState(
-                                            targetValue = if (selected) palette.accent else Color.Transparent,
+                                            targetValue = if (isSelected) activeCapsuleBg else Color.Transparent,
                                             animationSpec = chatMotionSpec(ChatMotion.ease(180)),
                                             label = "expression_tab_pill",
                                         )
                                         val textColor by animateColorAsState(
-                                            targetValue = if (selected) Color.White else palette.secondaryText,
+                                            targetValue = if (isSelected) activeCapsuleInk else palette.secondaryText,
                                             animationSpec = chatMotionSpec(ChatMotion.ease(180)),
                                             label = "expression_tab_text",
                                         )
                                         Box(
                                             modifier = Modifier
-                                                .weight(1f)
+                                                .widthIn(min = 72.dp, max = 112.dp)
                                                 .heightIn(min = 48.dp)
-                                                .clip(CircleShape)
-                                                .background(pillColor)
                                                 .tactileClickable(
                                                     onClick = {
                                                         if (activeTab != tab) {
@@ -529,32 +588,40 @@ internal fun ExpressionTray(
                                                             activeTab = tab
                                                         }
                                                     },
+                                                    role = Role.Tab,
                                                     feedback = TactileFeedback.Tap,
                                                     pressedScale = 0.94f,
-                                                ),
+                                                )
+                                                .semantics { selected = isSelected },
                                             contentAlignment = Alignment.Center,
                                         ) {
-                                            Text(
-                                                text = tab.label,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                                color = textColor,
-                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .heightIn(min = 30.dp)
+                                                    .clip(CircleShape)
+                                                    .background(pillColor)
+                                                    .padding(horizontal = 13.dp, vertical = 6.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = tab.label,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                                    color = textColor,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
                                         }
                                     }
                                 }
                             }
 
                             if (activeTab == ExpressionTab.Stickers) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = palette.cardSurface,
-                                    border = BorderStroke(1.dp, palette.cardBorder),
-                                    shadowElevation = 6.dp,
+                                Box(
                                     modifier = Modifier
-                                        .align(Alignment.CenterEnd)
                                         .size(48.dp)
-                                        .clip(CircleShape)
                                         .tactileClickable(
                                             onClick = {
                                                 val firstCustom = customPacks.firstOrNull()
@@ -563,45 +630,63 @@ internal fun ExpressionTray(
                                                     firstCustom?.displayName ?: "My Stickers",
                                                 )
                                             },
+                                            role = Role.Button,
                                             feedback = TactileFeedback.Confirm,
                                             pressedScale = 0.90f,
                                         ),
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = PhosphorIcons.Bold.Plus,
-                                            contentDescription = "Create sticker from photo",
-                                            tint = palette.accentContent,
-                                            modifier = Modifier.size(19.dp),
-                                        )
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = dockSurfaceColor,
+                                        border = BorderStroke(0.75.dp, dockBorderColor),
+                                        shadowElevation = 2.dp,
+                                        modifier = Modifier.size(36.dp),
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = PhosphorIcons.Bold.Plus,
+                                                contentDescription = "Create sticker from photo",
+                                                tint = palette.accentContent,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
                                     }
                                 }
                             } else {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = if (gifSearchConfig.enabled) palette.accentSoft else palette.cardSurface,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (gifSearchConfig.enabled) palette.accent.copy(alpha = 0.35f) else palette.cardBorder,
-                                    ),
-                                    shadowElevation = 6.dp,
+                                Box(
                                     modifier = Modifier
-                                        .align(Alignment.CenterEnd)
                                         .size(48.dp)
-                                        .clip(CircleShape)
                                         .tactileClickable(
                                             onClick = { showGifSearchSetup = true },
+                                            role = Role.Button,
                                             feedback = TactileFeedback.Tap,
                                             pressedScale = 0.90f,
                                         ),
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = PhosphorIcons.Regular.SlidersHorizontal,
-                                            contentDescription = "GIF search settings",
-                                            tint = if (gifSearchConfig.enabled) palette.accentContent else palette.secondaryText,
-                                            modifier = Modifier.size(19.dp),
-                                        )
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = if (gifSearchConfig.enabled) palette.accentSoft else dockSurfaceColor,
+                                        border = BorderStroke(
+                                            0.75.dp,
+                                            if (gifSearchConfig.enabled) {
+                                                palette.accent.copy(alpha = 0.35f)
+                                            } else {
+                                                dockBorderColor
+                                            },
+                                        ),
+                                        shadowElevation = 2.dp,
+                                        modifier = Modifier.size(36.dp),
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = PhosphorIcons.Regular.SlidersHorizontal,
+                                                contentDescription = "GIF search settings",
+                                                tint = if (gifSearchConfig.enabled) palette.accentContent else palette.secondaryText,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
                                     }
                                 }
                             }

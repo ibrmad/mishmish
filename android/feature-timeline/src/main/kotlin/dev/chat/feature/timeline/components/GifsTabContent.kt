@@ -87,6 +87,7 @@ internal fun GifsTabContent(
     savedGifs: ImmutableList<SavedGifUi>,
     gifSearchConfig: GifSearchConfigUi,
     sendingRemoteGifId: String?,
+    bottomContentPadding: androidx.compose.ui.unit.Dp = 66.dp,
     onRequestExpand: () -> Unit,
     onPickDeviceGif: () -> Unit,
     onOpenGifSearchSetup: () -> Unit,
@@ -310,7 +311,10 @@ internal fun GifsTabContent(
         if (showRemoteMode) {
             when {
                 remoteLoading -> {
-                    GifSkeletonGrid(modifier = Modifier.weight(1f))
+                    GifSkeletonGrid(
+                        bottomContentPadding = bottomContentPadding,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
 
                 remoteError != null -> {
@@ -319,6 +323,7 @@ internal fun GifsTabContent(
                         subtitle = remoteError.orEmpty(),
                         actionLabel = "Retry",
                         onAction = { reloadNonce++ },
+                        bottomContentPadding = bottomContentPadding + 12.dp,
                     )
                 }
 
@@ -328,13 +333,14 @@ internal fun GifsTabContent(
                         subtitle = "Try another search term or check your GIF catalog settings.",
                         actionLabel = "GIF settings",
                         onAction = onOpenGifSearchSetup,
+                        bottomContentPadding = bottomContentPadding + 12.dp,
                     )
                 }
 
                 else -> {
                     LazyVerticalStaggeredGrid(
                         columns = StaggeredGridCells.Fixed(2),
-                        contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 2.dp, bottom = 66.dp),
+                        contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 2.dp, bottom = bottomContentPadding),
                         verticalItemSpacing = 6.dp,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.weight(1f),
@@ -359,6 +365,7 @@ internal fun GifsTabContent(
                 TrayEmptyState(
                     title = "No favorite GIFs yet",
                     subtitle = "Hold any GIF in chat or here to save it to favorites.",
+                    bottomContentPadding = bottomContentPadding + 12.dp,
                 )
             } else if (searchQuery.isNotBlank()) {
                 TrayEmptyState(
@@ -370,19 +377,21 @@ internal fun GifsTabContent(
                     },
                     actionLabel = if (gifSearchConfig.enabled) "Clear search" else "Enable GIF search",
                     onAction = if (gifSearchConfig.enabled) ({ searchQuery = "" }) else onOpenGifSearchSetup,
+                    bottomContentPadding = bottomContentPadding + 12.dp,
                 )
             } else {
                 PrivacyFirstGifEmptyCard(
                     liveSearchEnabled = gifSearchConfig.enabled,
                     onPickDeviceGif = onPickDeviceGif,
                     onOpenGifSearchSetup = onOpenGifSearchSetup,
+                    bottomContentPadding = bottomContentPadding + 12.dp,
                     modifier = Modifier.weight(1f),
                 )
             }
         } else {
             LazyVerticalStaggeredGrid(
                 columns = StaggeredGridCells.Fixed(2),
-                contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 2.dp, bottom = 66.dp),
+                contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 2.dp, bottom = bottomContentPadding),
                 verticalItemSpacing = 6.dp,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.weight(1f),
@@ -414,6 +423,7 @@ private fun PrivacyFirstGifEmptyCard(
     liveSearchEnabled: Boolean,
     onPickDeviceGif: () -> Unit,
     onOpenGifSearchSetup: () -> Unit,
+    bottomContentPadding: androidx.compose.ui.unit.Dp = 78.dp,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalChatPalette.current
@@ -421,7 +431,7 @@ private fun PrivacyFirstGifEmptyCard(
         modifier = modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 78.dp),
+            .padding(start = 24.dp, end = 24.dp, top = 12.dp, bottom = bottomContentPadding),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -654,12 +664,15 @@ private fun RemoteGifTile(
 }
 
 @Composable
-private fun GifSkeletonGrid(modifier: Modifier = Modifier) {
+private fun GifSkeletonGrid(
+    bottomContentPadding: androidx.compose.ui.unit.Dp = 78.dp,
+    modifier: Modifier = Modifier,
+) {
     val palette = LocalChatPalette.current
     val ratios = remember { listOf(1.25f, 0.92f, 1.0f, 1.45f, 1.15f, 0.85f) }
     LazyVerticalStaggeredGrid(
         columns = StaggeredGridCells.Fixed(2),
-        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 78.dp),
+        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = bottomContentPadding),
         verticalItemSpacing = 8.dp,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier,

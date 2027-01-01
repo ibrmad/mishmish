@@ -119,6 +119,7 @@ internal fun StickersTabContent(
     recentStickers: ImmutableList<StickerUi>,
     favoriteStickers: ImmutableList<StickerUi>,
     resolveLottieStickerJson: (suspend (MatrixMediaRequest) -> String?)?,
+    bottomContentPadding: androidx.compose.ui.unit.Dp = 66.dp,
     onRequestExpand: () -> Unit,
     onSelectSticker: (StickerUi, String) -> Unit,
     onPreviewSticker: (ExpressionPreviewItem.Sticker) -> Unit,
@@ -323,11 +324,12 @@ internal fun StickersTabContent(
                         subtitle = "Try another word or emoji.",
                         actionLabel = "Clear search",
                         onAction = { searchQuery = "" },
+                        bottomContentPadding = bottomContentPadding + 12.dp,
                     )
                 } else {
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(5),
-                        contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 2.dp, bottom = 66.dp),
+                        contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 2.dp, bottom = bottomContentPadding),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier.fillMaxSize(),
@@ -378,11 +380,12 @@ internal fun StickersTabContent(
                         onAction = {
                             onLaunchStudioForPack("my_stickers", "My Stickers")
                         },
+                        bottomContentPadding = bottomContentPadding + 12.dp,
                     )
                 } else {
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(5),
-                        contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 0.dp, bottom = 66.dp),
+                        contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 0.dp, bottom = bottomContentPadding),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier.fillMaxSize(),
@@ -749,13 +752,14 @@ internal fun TrayEmptyState(
     subtitle: String,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
+    bottomContentPadding: androidx.compose.ui.unit.Dp = 78.dp,
 ) {
     val palette = LocalChatPalette.current
     Box(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 78.dp),
+            .padding(start = 24.dp, end = 24.dp, top = 12.dp, bottom = bottomContentPadding),
         contentAlignment = Alignment.Center,
     ) {
         Column(

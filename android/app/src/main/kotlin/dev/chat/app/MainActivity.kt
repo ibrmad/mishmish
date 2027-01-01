@@ -77,6 +77,9 @@ class MainActivity : FragmentActivity() {
             statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
         handleNotificationIntent(intent, allowShare = savedInstanceState == null)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             inPictureInPicture.value = isInPictureInPictureMode
