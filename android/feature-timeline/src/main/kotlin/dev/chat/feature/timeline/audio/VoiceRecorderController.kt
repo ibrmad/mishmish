@@ -27,8 +27,14 @@ class VoiceRecorderController(
     private val _isRecording = MutableStateFlow(false)
     val isRecording: StateFlow<Boolean> = _isRecording.asStateFlow()
 
+    private val _isLocked = MutableStateFlow(false)
+    val isLocked: StateFlow<Boolean> = _isLocked.asStateFlow()
+
     private val _recordingSeconds = MutableStateFlow(0)
     val recordingSeconds: StateFlow<Int> = _recordingSeconds.asStateFlow()
+
+    private val _currentAmplitude = MutableStateFlow(0f)
+    val currentAmplitude: StateFlow<Float> = _currentAmplitude.asStateFlow()
 
     private var activeRecorder: MediaRecorder? = null
     private var activeAudioFile: File? = null
@@ -36,12 +42,12 @@ class VoiceRecorderController(
     private val recordedSamples = mutableListOf<Int>()
     private var samplingJob: Job? = null
 
-    fun start() {
-        if (_isRecording.value) return
+    fun start(): Boolean {
+        if (_isRecording.value) return true
 
         var recorder: MediaRecorder? = null
         var outFile: File? = null
-        try {
+        return try {
             val outDir = File(appContext.cacheDir, "voice_notes").apply { mkdirs() }
             outFile = File(outDir, "voice_${System.currentTimeMillis()}.m4a")
             recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -64,12 +70,15 @@ class VoiceRecorderController(
             activeAudioFile = outFile
             recordingStartMs = SystemClock.elapsedRealtime()
             _recordingSeconds.value = 0
+            _currentAmplitude.value = 0f
+            _isLocked.value = false
             _isRecording.value = true
 
             samplingJob?.cancel()
             samplingJob = scope.launch {
+                var smoothed = 0f
                 while (isActive && _isRecording.value) {
-                    delay(100L)
+                    delay(80L)
                     _recordingSeconds.value =
                         ((SystemClock.elapsedRealtime() - recordingStartMs) / 1000L).toInt()
                     val amp = try {
@@ -77,10 +86,14 @@ class VoiceRecorderController(
                     } catch (_: Exception) {
                         0
                     }
-                    val pct = ((amp / 24000f) * 100f).toInt().coerceIn(12, 100)
+                    val normalized = (amp / 22000f).coerceIn(0f, 1f)
+                    smoothed = (smoothed * 0.45f + normalized * 0.55f).coerceIn(0f, 1f)
+                    _currentAmplitude.value = smoothed
+                    val pct = (normalized * 88f + 12f).toInt().coerceIn(12, 100)
                     recordedSamples.add(pct)
                 }
             }
+            true
         } catch (_: Exception) {
             try {
                 recorder?.release()
@@ -90,12 +103,23 @@ class VoiceRecorderController(
             activeRecorder = null
             activeAudioFile = null
             _recordingSeconds.value = 0
+            _currentAmplitude.value = 0f
+            _isLocked.value = false
             _isRecording.value = false
+            false
+        }
+    }
+
+    fun lock() {
+        if (_isRecording.value) {
+            _isLocked.value = true
         }
     }
 
     fun finish(
         send: Boolean,
+        minDurationMs: Long = 0L,
+        onTooShort: () -> Unit = {},
         onCompleted: (File, Long, List<Int>) -> Unit = { _, _, _ -> },
     ) {
         samplingJob?.cancel()
@@ -103,26 +127,54 @@ class VoiceRecorderController(
 
         val recorder = activeRecorder
         val file = activeAudioFile
-        val elapsedMs = (SystemClock.elapsedRealtime() - recordingStartMs).coerceAtLeast(300L)
+        if (recorder == null && file == null) {
+            recordingStartMs = 0L
+            recordedSamples.clear()
+            _isRecording.value = false
+            _isLocked.value = false
+            _recordingSeconds.value = 0
+            _currentAmplitude.value = 0f
+            return
+        }
+
+        val rawElapsedMs = if (recordingStartMs > 0L) {
+            (SystemClock.elapsedRealtime() - recordingStartMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val elapsedMs = rawElapsedMs.coerceAtLeast(300L)
         val samplesSnapshot = recordedSamples.toList()
 
         activeRecorder = null
         activeAudioFile = null
+        recordingStartMs = 0L
         recordedSamples.clear()
         _isRecording.value = false
+        _isLocked.value = false
         _recordingSeconds.value = 0
+        _currentAmplitude.value = 0f
 
+        var stopSucceeded = false
         try {
-            recorder?.stop()
+            if (recorder != null) {
+                recorder.stop()
+                stopSucceeded = true
+            }
         } catch (_: Exception) {
-            // Short recording stop error
+            // Short or interrupted recording failed to finalize MP4 container
         }
         try {
             recorder?.release()
         } catch (_: Exception) {
         }
 
-        if (send && file != null && file.exists() && file.length() > 0L) {
+        if (send && minDurationMs > 0L && rawElapsedMs < minDurationMs) {
+            file?.delete()
+            onTooShort()
+            return
+        }
+
+        if (send && stopSucceeded && file != null && file.exists() && file.length() > 0L) {
             val samples = if (samplesSnapshot.isEmpty()) {
                 DEFAULT_WAVEFORM
             } else {

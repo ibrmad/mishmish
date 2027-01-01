@@ -5,10 +5,12 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -58,7 +61,9 @@ import com.adamglin.phosphoricons.Regular
 import com.adamglin.phosphoricons.bold.ArrowLeft
 import com.adamglin.phosphoricons.bold.CaretDown
 import com.adamglin.phosphoricons.bold.CaretUp
+import com.adamglin.phosphoricons.bold.X
 import com.adamglin.phosphoricons.fill.Phone
+import com.adamglin.phosphoricons.fill.PushPin
 import com.adamglin.phosphoricons.fill.VideoCamera
 import com.adamglin.phosphoricons.regular.MagnifyingGlass
 import dev.chat.core.design.components.ChatMotion
@@ -79,6 +84,8 @@ import dev.chat.core.rust.media.matrixAvatarRequest
 import dev.chat.core.rust.model.RoomSummaryUi
 import dev.chat.core.rust.model.SyncStatusUi
 
+internal val TimelinePinnedBannerHeight = 52.dp
+
 @Composable
 internal fun TimelineTopBar(
     room: RoomSummaryUi,
@@ -97,6 +104,11 @@ internal fun TimelineTopBar(
     onOpenSearch: () -> Unit,
     onOlderMatch: () -> Unit,
     onNewerMatch: () -> Unit,
+    pinnedCount: Int = 0,
+    activePinnedPosition: Int = 1,
+    pinnedSnippet: String = "",
+    onTapPinnedBanner: () -> Unit = {},
+    onUnpinActiveBanner: () -> Unit = {},
     onBack: () -> Unit,
     onOpenRoomInfo: () -> Unit,
     onStartVoiceCall: () -> Unit,
@@ -229,6 +241,34 @@ internal fun TimelineTopBar(
             )
         }
 
+        AnimatedVisibility(
+            visible = pinnedCount > 0 && !isSearchOpen,
+            enter = if (reduced) {
+                fadeIn(tween(1))
+            } else {
+                expandVertically(
+                    animationSpec = tween(200, easing = ChatMotion.EaseOutQuint),
+                    expandFrom = Alignment.Top,
+                ) + fadeIn(tween(160))
+            },
+            exit = if (reduced) {
+                fadeOut(tween(1))
+            } else {
+                shrinkVertically(
+                    animationSpec = tween(160, easing = ChatMotion.EaseOutQuint),
+                    shrinkTowards = Alignment.Top,
+                ) + fadeOut(tween(120))
+            },
+        ) {
+            PinnedMessageBanner(
+                pinnedCount = pinnedCount,
+                activePosition = activePinnedPosition,
+                snippet = pinnedSnippet,
+                onTap = onTapPinnedBanner,
+                onUnpin = onUnpinActiveBanner,
+            )
+        }
+
         when (val status = syncStatus) {
             SyncStatusUi.Offline -> SyncStatusBanner(
                 message = "Offline, reconnecting…",
@@ -310,6 +350,114 @@ private fun TopBarActionIcon(
             contentDescription = contentDescription,
             tint = tint,
             modifier = Modifier.size(iconSize),
+        )
+    }
+}
+
+@Composable
+private fun PinnedMessageBanner(
+    pinnedCount: Int,
+    activePosition: Int,
+    snippet: String,
+    onTap: () -> Unit,
+    onUnpin: () -> Unit,
+) {
+    val palette = LocalChatPalette.current
+    val safeCount = pinnedCount.coerceAtLeast(1)
+    val safePos = activePosition.coerceIn(1, safeCount)
+    val segmentCount = safeCount.coerceAtMost(4)
+    val activeSegment = ((safePos - 1) % segmentCount).coerceIn(0, segmentCount - 1)
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = TimelinePinnedBannerHeight)
+                .padding(start = 14.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = TimelinePinnedBannerHeight)
+                    .clip(RoundedCornerShape(10.dp))
+                    .tactileClickable(
+                        onClick = onTap,
+                        feedback = TactileFeedback.Tap,
+                        pressedScale = 0.99f,
+                    )
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .width(3.dp)
+                        .height(30.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    repeat(segmentCount) { idx ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .clip(CircleShape)
+                                .background(
+                                    if (idx == activeSegment) {
+                                        palette.accent
+                                    } else {
+                                        palette.accent.copy(alpha = 0.25f)
+                                    },
+                                ),
+                        )
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = PhosphorIcons.Fill.PushPin,
+                            contentDescription = null,
+                            tint = palette.accentContent,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = if (safeCount == 1) {
+                                "Pinned message"
+                            } else {
+                                "Pinned $safePos of $safeCount"
+                            },
+                            style = MaterialTheme.typography.labelMedium.tabular(),
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accentContent,
+                            maxLines = 1,
+                        )
+                    }
+                    Text(
+                        text = snippet.ifBlank { "Tap to view pinned message" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.84f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            TopBarActionIcon(
+                icon = PhosphorIcons.Bold.X,
+                contentDescription = "Unpin message",
+                tint = palette.secondaryText,
+                iconSize = 15.dp,
+                onClick = onUnpin,
+            )
+        }
+        HorizontalDivider(
+            color = palette.divider.copy(alpha = 0.72f),
+            thickness = 0.5.dp,
         )
     }
 }

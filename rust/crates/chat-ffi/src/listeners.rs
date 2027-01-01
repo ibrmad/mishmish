@@ -60,6 +60,11 @@ pub trait FfiTimelineListener: Send + Sync {
 }
 
 #[uniffi::export(with_foreign)]
+pub trait FfiPinnedEventsListener: Send + Sync {
+    fn on_pinned_events_changed(&self, room_id: String, event_ids: Vec<String>);
+}
+
+#[uniffi::export(with_foreign)]
 pub trait FfiSyncStateListener: Send + Sync {
     fn on_sync_state_changed(&self, state: FfiSyncState);
 }

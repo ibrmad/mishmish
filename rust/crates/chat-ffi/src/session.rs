@@ -7,9 +7,9 @@ use chat_core::matrix::{
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::listeners::{
-    FfiCallKeyListener, FfiCallSignalListener, FfiNotificationListener, FfiRoomListListener,
-    FfiSessionChangeListener, FfiSubscription, FfiSyncStateListener, FfiTimelineListener,
-    FfiTypingListener, FfiVerificationListener,
+    FfiCallKeyListener, FfiCallSignalListener, FfiNotificationListener, FfiPinnedEventsListener,
+    FfiRoomListListener, FfiSessionChangeListener, FfiSubscription, FfiSyncStateListener,
+    FfiTimelineListener, FfiTypingListener, FfiVerificationListener,
 };
 use crate::types::{
     FfiChatError, FfiDirectoryUser, FfiGifSearchItem, FfiHomeserverInfo, FfiLiveKitJoinInfo,
@@ -439,6 +439,49 @@ impl FfiMatrixSession {
     ) -> Result<Vec<FfiTimelineRow>, FfiChatError> {
         let rows = self.inner.load_room_timeline(&room_id, limit).await?;
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn get_pinned_event_ids(&self, room_id: String) -> Result<Vec<String>, FfiChatError> {
+        self.inner
+            .get_pinned_event_ids(&room_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub fn subscribe_pinned_events(
+        &self,
+        room_id: String,
+        listener: Arc<dyn FfiPinnedEventsListener>,
+    ) -> Result<Arc<FfiSubscription>, FfiChatError> {
+        let cb_room_id = room_id.clone();
+        let handle = self
+            .inner
+            .subscribe_pinned_events(&room_id, move |event_ids| {
+                listener.on_pinned_events_changed(cb_room_id.clone(), event_ids);
+            })?;
+        Ok(FfiSubscription::new(handle))
+    }
+
+    pub async fn pin_message(
+        &self,
+        room_id: String,
+        event_id: String,
+    ) -> Result<Vec<String>, FfiChatError> {
+        self.inner
+            .pin_message(&room_id, &event_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn unpin_message(
+        &self,
+        room_id: String,
+        event_id: String,
+    ) -> Result<Vec<String>, FfiChatError> {
+        self.inner
+            .unpin_message(&room_id, &event_id)
+            .await
+            .map_err(Into::into)
     }
 
     pub async fn send_text(

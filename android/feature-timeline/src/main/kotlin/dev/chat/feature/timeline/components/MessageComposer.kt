@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -19,6 +20,9 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -28,8 +32,10 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
@@ -47,13 +53,18 @@ import com.adamglin.phosphoricons.Bold
 import com.adamglin.phosphoricons.Fill
 import com.adamglin.phosphoricons.Regular
 import com.adamglin.phosphoricons.bold.ArrowBendUpLeft
+import com.adamglin.phosphoricons.bold.CaretLeft
+import com.adamglin.phosphoricons.bold.CaretRight
+import com.adamglin.phosphoricons.bold.CaretUp
 import com.adamglin.phosphoricons.bold.X
+import com.adamglin.phosphoricons.fill.Lock
 import com.adamglin.phosphoricons.fill.Microphone
 import com.adamglin.phosphoricons.fill.PaperPlaneTilt
 import com.adamglin.phosphoricons.regular.Camera
 import com.adamglin.phosphoricons.regular.FileText
 import com.adamglin.phosphoricons.regular.Image
 import com.adamglin.phosphoricons.regular.Keyboard
+import com.adamglin.phosphoricons.regular.LockSimpleOpen
 import com.adamglin.phosphoricons.regular.Paperclip
 import com.adamglin.phosphoricons.regular.PencilSimple
 import com.adamglin.phosphoricons.regular.Smiley
@@ -68,7 +79,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -83,12 +96,24 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import coil3.compose.AsyncImage
+import dev.chat.core.design.components.ChatHaptics
 import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.FocusLiftWell
 import dev.chat.core.design.components.TactileFeedback
@@ -114,10 +139,16 @@ fun MessageComposer(
     onToggleStickerDrawer: () -> Unit,
     onComposerFocused: () -> Unit = {},
     focusRequester: FocusRequester = remember { FocusRequester() },
+    hasAudioPermission: Boolean = true,
     isRecording: Boolean,
+    isRecordingLocked: Boolean = false,
     recordingSeconds: Int,
-    onStartRecording: () -> Unit,
+    recordingAmplitude: Float = 0f,
+    onRequestAudioPermission: () -> Unit = {},
+    onStartRecording: () -> Boolean,
+    onLockRecording: () -> Unit = {},
     onCancelRecording: () -> Unit,
+    onSendHoldRecording: () -> Unit = {},
     onSendRecording: () -> Unit,
     onSendText: () -> Unit,
     onPickMedia: () -> Unit,
@@ -127,10 +158,37 @@ fun MessageComposer(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalChatPalette.current
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     var showAttachMenu by remember { mutableStateOf(false) }
     val latestDraft by rememberUpdatedState(draft)
     val latestOnDraftChange by rememberUpdatedState(onDraftChange)
     val latestOnComposerFocused by rememberUpdatedState(onComposerFocused)
+    val latestHasAudioPermission by rememberUpdatedState(hasAudioPermission)
+    val latestIsRecordingLocked by rememberUpdatedState(isRecordingLocked)
+    val latestOnRequestAudioPermission by rememberUpdatedState(onRequestAudioPermission)
+    val latestOnStartRecording by rememberUpdatedState(onStartRecording)
+    val latestOnLockRecording by rememberUpdatedState(onLockRecording)
+    val latestOnCancelRecording by rememberUpdatedState(onCancelRecording)
+    val latestOnSendHoldRecording by rememberUpdatedState(onSendHoldRecording)
+
+    val cancelThresholdPx = with(density) { 80.dp.toPx() }
+    val lockThresholdPx = with(density) { 64.dp.toPx() }
+    val holdCancelDragPx = remember { mutableFloatStateOf(0f) }
+    val holdLockDragPx = remember { mutableFloatStateOf(0f) }
+    val lockArmed by remember(lockThresholdPx) {
+        derivedStateOf { holdLockDragPx.floatValue >= lockThresholdPx * 0.72f }
+    }
+    val cancelArmed by remember(cancelThresholdPx) {
+        derivedStateOf { holdCancelDragPx.floatValue >= cancelThresholdPx * 0.72f }
+    }
+    LaunchedEffect(isRecording, isRecordingLocked) {
+        if (!isRecording || isRecordingLocked) {
+            holdCancelDragPx.floatValue = 0f
+            holdLockDragPx.floatValue = 0f
+        }
+    }
     val draftState = rememberTextFieldState(initialText = draft)
     LaunchedEffect(draft) {
         if (draftState.text.toString() != draft) {
@@ -173,9 +231,9 @@ fun MessageComposer(
             .fillMaxWidth()
             .background(palette.canvasBackground),
     ) {
-        // Emoji -> Sticker Auto-Suggest Strip
+        // Emoji -> Sticker Auto-Suggest Strip (hidden while recording so floating lock pill stays unobstructed)
         AnimatedVisibility(
-            visible = suggestedStickers.isNotEmpty(),
+            visible = !isRecording && suggestedStickers.isNotEmpty(),
             enter = stripEnter,
             exit = stripExit,
         ) {
@@ -225,7 +283,7 @@ fun MessageComposer(
         }
 
         AnimatedVisibility(
-            visible = editingPreview != null,
+            visible = !isRecording && editingPreview != null,
             enter = stripEnter,
             exit = stripExit,
         ) {
@@ -240,7 +298,7 @@ fun MessageComposer(
         }
 
         AnimatedVisibility(
-            visible = replyTarget != null,
+            visible = !isRecording && replyTarget != null,
             enter = stripEnter,
             exit = stripExit,
         ) {
@@ -254,7 +312,7 @@ fun MessageComposer(
             }
         }
 
-        // Clean Tonal Pill Composer (pixel-centered text, icons, and morphing send action)
+        // Clean Tonal Pill Composer (pixel-centered text, icons, hold-to-record + slide lock/cancel)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -269,6 +327,73 @@ fun MessageComposer(
                 )
                 .padding(horizontal = 10.dp, vertical = 5.dp),
         ) {
+            // Floating Slide-Up-to-Lock Pill anchored above the right mic button during hold recording
+            androidx.compose.animation.AnimatedVisibility(
+                visible = isRecording && !isRecordingLocked,
+                enter = if (reduced) {
+                    fadeIn(tween(1))
+                } else {
+                    fadeIn(tween(140)) + slideInVertically(tween(180, easing = ChatMotion.EaseOutQuint)) { it / 2 }
+                },
+                exit = if (reduced) {
+                    fadeOut(tween(1))
+                } else {
+                    fadeOut(tween(120)) + scaleOut(targetScale = 0.85f)
+                },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(end = 5.dp)
+                    .offset(y = (-64).dp)
+                    .zIndex(2f),
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = if (lockArmed) palette.accent else palette.cardSurface,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (lockArmed) palette.accent else palette.cardBorder,
+                    ),
+                    shadowElevation = 4.dp,
+                    modifier = Modifier.graphicsLayer {
+                        val dragY = holdLockDragPx.floatValue
+                        val p = (dragY / lockThresholdPx).coerceIn(0f, 1f)
+                        translationY = if (reduced) 0f else -dragY * 0.42f
+                        val s = if (reduced) 1f else 1f + 0.1f * p
+                        scaleX = s
+                        scaleY = s
+                    },
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .width(42.dp)
+                            .padding(vertical = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (lockArmed) {
+                                PhosphorIcons.Fill.Lock
+                            } else {
+                                PhosphorIcons.Regular.LockSimpleOpen
+                            },
+                            contentDescription = "Slide up to lock recording",
+                            tint = if (lockArmed) Color.White else palette.accentContent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Icon(
+                            imageVector = PhosphorIcons.Bold.CaretUp,
+                            contentDescription = null,
+                            tint = if (lockArmed) {
+                                Color.White.copy(alpha = 0.85f)
+                            } else {
+                                palette.secondaryText.copy(alpha = 0.7f)
+                            },
+                            modifier = Modifier.size(12.dp),
+                        )
+                    }
+                }
+            }
+
             FocusLiftWell(
                 focused = isFocused || isRecording,
                 shape = RoundedCornerShape(24.dp),
@@ -283,16 +408,20 @@ fun MessageComposer(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (isRecording) {
-                        IconButton(
-                            onClick = onCancelRecording,
-                            modifier = Modifier.size(48.dp),
-                        ) {
-                            Icon(
-                                imageVector = PhosphorIcons.Regular.Trash,
-                                contentDescription = "Cancel recording",
-                                tint = palette.destructive,
-                                modifier = Modifier.size(22.dp),
-                            )
+                        if (isRecordingLocked) {
+                            IconButton(
+                                onClick = onCancelRecording,
+                                modifier = Modifier.size(48.dp),
+                            ) {
+                                Icon(
+                                    imageVector = PhosphorIcons.Regular.Trash,
+                                    contentDescription = "Cancel recording",
+                                    tint = palette.destructive,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                        } else {
+                            Spacer(Modifier.width(14.dp))
                         }
                         Row(
                             modifier = Modifier.weight(1f),
@@ -300,43 +429,66 @@ fun MessageComposer(
                         ) {
                             RecordingPulseDot(
                                 color = palette.accent,
+                                amplitude = recordingAmplitude,
                                 reducedMotion = reduced,
                             )
                             Spacer(Modifier.width(10.dp))
                             val minutes = recordingSeconds / 60
                             val seconds = (recordingSeconds % 60).toString().padStart(2, '0')
                             Text(
-                                text = "Recording · $minutes:$seconds",
+                                text = "$minutes:$seconds",
                                 color = MaterialTheme.colorScheme.onSurface,
                                 style = MaterialTheme.typography.bodyMedium.tabular(),
-                                fontWeight = FontWeight.Medium,
+                                fontWeight = FontWeight.SemiBold,
                             )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .tactileClickable(
-                                    onClick = onSendRecording,
-                                    feedback = TactileFeedback.Confirm,
-                                    pressedScale = 0.88f,
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(42.dp)
-                                    .coralGlow(CircleShape, strength = 0.75f, radius = 12.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.accent),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = PhosphorIcons.Fill.PaperPlaneTilt,
-                                    contentDescription = "Send voice note",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(19.dp),
+                            Spacer(Modifier.width(12.dp))
+                            if (isRecordingLocked) {
+                                Text(
+                                    text = "Recording locked",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.secondaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
+                            } else {
+                                val hintColor = if (cancelArmed) {
+                                    palette.destructive
+                                } else {
+                                    palette.secondaryText
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .graphicsLayer {
+                                            val dragX = holdCancelDragPx.floatValue
+                                            val p = (dragX / cancelThresholdPx).coerceIn(0f, 1f)
+                                            val shift = if (reduced) 0f else dragX * 0.5f
+                                            translationX = if (isRtl) shift else -shift
+                                            alpha = (1f - p * 0.35f).coerceIn(0.45f, 1f)
+                                        },
+                                    horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(
+                                        imageVector = if (isRtl) {
+                                            PhosphorIcons.Bold.CaretRight
+                                        } else {
+                                            PhosphorIcons.Bold.CaretLeft
+                                        },
+                                        contentDescription = null,
+                                        tint = hintColor,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = if (cancelArmed) "Release to cancel" else "Slide to cancel",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = hintColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                }
                             }
                         }
                     } else {
@@ -484,62 +636,193 @@ fun MessageComposer(
                                 }
                             }
                         }
+                    }
 
-                        // Morphing Mic <-> Glowing Persimmon PaperPlane Send action
-                        AnimatedContent(
-                            targetState = hasDraft,
-                            transitionSpec = {
-                                if (reduced) {
-                                    fadeIn(tween(1)) togetherWith fadeOut(tween(1))
-                                } else {
-                                    (scaleIn(
-                                        initialScale = 0.65f,
-                                        animationSpec = spring(dampingRatio = 0.7f, stiffness = 580f),
-                                    ) + fadeIn()) togetherWith (scaleOut(targetScale = 0.65f) + fadeOut())
-                                }
+                    // Persistent right action slot: keeps Hold-to-Record pointerInput mounted across
+                    // idle -> recording transitions so slide-to-cancel & slide-up-to-lock never break.
+                    val showSendButton = (isRecording && isRecordingLocked) || (hasDraft && !isRecording)
+                    if (showSendButton) {
+                        val isVoiceSend = isRecording && isRecordingLocked
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .tactileClickable(
+                                    onClick = if (isVoiceSend) onSendRecording else onSendText,
+                                    feedback = TactileFeedback.Confirm,
+                                    pressedScale = 0.88f,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .coralGlow(CircleShape, strength = 0.78f, radius = 12.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.accent),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = PhosphorIcons.Fill.PaperPlaneTilt,
+                                    contentDescription = if (isVoiceSend) "Send voice note" else "Send",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                        }
+                    } else {
+                        val micScale by animateFloatAsState(
+                            targetValue = if (isRecording && !reduced) 1.04f else 1f,
+                            animationSpec = spring(dampingRatio = 0.68f, stiffness = 560f),
+                            label = "voice_mic_scale",
+                        )
+                        val ampHaloScale by animateFloatAsState(
+                            targetValue = if (isRecording && !reduced) {
+                                1.02f + recordingAmplitude * 0.18f
+                            } else {
+                                1f
                             },
-                            label = "composer_action_morph",
-                        ) { readyToSend ->
-                            if (readyToSend) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .clip(CircleShape)
-                                        .tactileClickable(
-                                            onClick = onSendText,
-                                            feedback = TactileFeedback.Confirm,
-                                            pressedScale = 0.88f,
-                                        ),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(42.dp)
-                                            .coralGlow(CircleShape, strength = 0.78f, radius = 12.dp)
-                                            .clip(CircleShape)
-                                            .background(palette.accent),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(
-                                            imageVector = PhosphorIcons.Fill.PaperPlaneTilt,
-                                            contentDescription = "Send",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(19.dp),
-                                        )
+                            animationSpec = tween(90),
+                            label = "voice_amp_halo",
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = if (isRecording) {
+                                        "Recording voice note. Slide to cancel or slide up to lock"
+                                    } else {
+                                        "Hold to record voice note"
+                                    }
+                                    onClick(label = "Record voice note") {
+                                        if (latestHasAudioPermission) {
+                                            if (latestOnStartRecording()) {
+                                                latestOnLockRecording()
+                                            }
+                                        } else {
+                                            latestOnRequestAudioPermission()
+                                        }
+                                        true
                                     }
                                 }
-                            } else {
-                                IconButton(
-                                    onClick = onStartRecording,
-                                    modifier = Modifier.size(48.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = PhosphorIcons.Fill.Microphone,
-                                        contentDescription = "Record voice note",
-                                        tint = palette.secondaryText,
-                                        modifier = Modifier.size(21.dp),
-                                    )
-                                }
+                                .pointerInput(isRtl, cancelThresholdPx, lockThresholdPx) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        if (!latestHasAudioPermission) {
+                                            val up = waitForUpOrCancellation()
+                                            if (up != null) {
+                                                latestOnRequestAudioPermission()
+                                            }
+                                            return@awaitEachGesture
+                                        }
+
+                                        val started = latestOnStartRecording()
+                                        if (!started) return@awaitEachGesture
+                                        down.consume()
+                                        ChatHaptics.confirm(view)
+
+                                        val pointerId = down.id
+                                        val startPos = down.position
+                                        var completedNormally = false
+                                        try {
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                val change = event.changes.firstOrNull { it.id == pointerId }
+                                                    ?: break
+                                                if (!change.pressed) {
+                                                    completedNormally = true
+                                                    holdCancelDragPx.floatValue = 0f
+                                                    holdLockDragPx.floatValue = 0f
+                                                    if (change.isConsumed) {
+                                                        latestOnCancelRecording()
+                                                    } else {
+                                                        latestOnSendHoldRecording()
+                                                    }
+                                                    break
+                                                }
+                                                if (change.isConsumed) {
+                                                    completedNormally = true
+                                                    holdCancelDragPx.floatValue = 0f
+                                                    holdLockDragPx.floatValue = 0f
+                                                    latestOnCancelRecording()
+                                                    break
+                                                }
+                                                change.consume()
+                                                val dx = change.position.x - startPos.x
+                                                val dy = change.position.y - startPos.y
+                                                val cancelDelta = (if (isRtl) dx else -dx).coerceAtLeast(0f)
+                                                val lockDelta = (-dy).coerceAtLeast(0f)
+                                                holdCancelDragPx.floatValue =
+                                                    cancelDelta.coerceAtMost(cancelThresholdPx * 1.1f)
+                                                holdLockDragPx.floatValue =
+                                                    lockDelta.coerceAtMost(lockThresholdPx * 1.1f)
+
+                                                if (cancelDelta >= cancelThresholdPx) {
+                                                    completedNormally = true
+                                                    holdCancelDragPx.floatValue = 0f
+                                                    holdLockDragPx.floatValue = 0f
+                                                    ChatHaptics.tap(view)
+                                                    latestOnCancelRecording()
+                                                    // Wait for finger lift so this touch doesn't start a second gesture
+                                                    while (true) {
+                                                        val drain = awaitPointerEvent()
+                                                        val c = drain.changes.firstOrNull { it.id == pointerId }
+                                                        if (c == null || !c.pressed) break
+                                                    }
+                                                    break
+                                                }
+
+                                                if (lockDelta >= lockThresholdPx) {
+                                                    completedNormally = true
+                                                    holdCancelDragPx.floatValue = 0f
+                                                    holdLockDragPx.floatValue = 0f
+                                                    ChatHaptics.confirm(view)
+                                                    latestOnLockRecording()
+                                                    break
+                                                }
+                                            }
+                                        } finally {
+                                            holdCancelDragPx.floatValue = 0f
+                                            holdLockDragPx.floatValue = 0f
+                                            if (!completedNormally && !latestIsRecordingLocked) {
+                                                latestOnCancelRecording()
+                                            }
+                                        }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (isRecording) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .graphicsLayer {
+                                            scaleX = ampHaloScale
+                                            scaleY = ampHaloScale
+                                            alpha = 0.24f + recordingAmplitude * 0.24f
+                                        }
+                                        .clip(CircleShape)
+                                        .background(palette.accent),
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(if (isRecording) 34.dp else 42.dp)
+                                    .graphicsLayer {
+                                        scaleX = micScale
+                                        scaleY = micScale
+                                    }
+                                    .clip(CircleShape)
+                                    .background(if (isRecording) palette.accent else Color.Transparent),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = PhosphorIcons.Fill.Microphone,
+                                    contentDescription = null,
+                                    tint = if (isRecording) Color.White else palette.secondaryText,
+                                    modifier = Modifier.size(if (isRecording) 20.dp else 21.dp),
+                                )
                             }
                         }
                     }
@@ -617,6 +900,7 @@ private fun ContextPreviewPill(
 @Composable
 private fun RecordingPulseDot(
     color: Color,
+    amplitude: Float,
     reducedMotion: Boolean,
 ) {
     val haloScale: Float
@@ -635,8 +919,8 @@ private fun RecordingPulseDot(
             ),
             label = "recording_pulse_progress",
         )
-        haloScale = 1f + 0.95f * progress
-        haloAlpha = (1f - progress) * 0.42f
+        haloScale = 1f + (0.85f + amplitude * 0.65f) * progress
+        haloAlpha = (1f - progress) * (0.36f + amplitude * 0.24f)
     }
     Box(
         modifier = Modifier.size(18.dp),

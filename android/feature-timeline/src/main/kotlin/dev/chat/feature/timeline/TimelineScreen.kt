@@ -21,10 +21,12 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
@@ -39,9 +41,12 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -58,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -72,6 +78,7 @@ import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.chatMotionSpec
 import dev.chat.core.design.components.rememberReducedMotion
+import dev.chat.core.design.components.tabular
 import dev.chat.core.design.theme.LocalChatPalette
 import dev.chat.core.rust.media.matrixAvatarRequest
 import dev.chat.core.rust.model.MessageContentUi
@@ -96,6 +103,7 @@ import dev.chat.feature.timeline.components.MessageComposer
 import dev.chat.feature.timeline.components.RoomInfoScreen
 import dev.chat.feature.timeline.components.TimelineBubbleRow
 import dev.chat.feature.timeline.components.TimelineJumpToLatestPill
+import dev.chat.feature.timeline.components.TimelinePinnedBannerHeight
 import dev.chat.feature.timeline.components.TimelineTopBar
 import dev.chat.feature.timeline.components.previewSnippet
 import java.io.File
@@ -132,7 +140,10 @@ fun TimelineScreen(
     val gifSearchConfig by repository.gifSearchConfig.collectAsStateWithLifecycle()
     val syncStatus by repository.syncStatus.collectAsStateWithLifecycle()
     val typingByRoom by repository.typingByRoom.collectAsStateWithLifecycle()
+    val pinnedByRoom by repository.pinnedEventIdsByRoom.collectAsStateWithLifecycle()
     val typingNames = typingByRoom[room.roomId].orEmpty()
+    val pinnedEventIds = pinnedByRoom[room.roomId].orEmpty()
+    val orderedPinnedIds = remember(pinnedEventIds) { pinnedEventIds.asReversed() }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val reduced = rememberReducedMotion()
@@ -140,8 +151,17 @@ fun TimelineScreen(
     val recorderController = remember(context, scope) { VoiceRecorderController(context, scope) }
     val playbackController = remember(context, scope) { VoicePlaybackController(context, scope) }
     val isRecording by recorderController.isRecording.collectAsStateWithLifecycle()
+    val isRecordingLocked by recorderController.isLocked.collectAsStateWithLifecycle()
     val recordingSeconds by recorderController.recordingSeconds.collectAsStateWithLifecycle()
+    val recordingAmplitude by recorderController.currentAmplitude.collectAsStateWithLifecycle()
     val playbackState by playbackController.state.collectAsStateWithLifecycle()
+
+    var hasAudioPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED,
+        )
+    }
 
     DisposableEffect(recorderController, playbackController) {
         onDispose {
@@ -151,6 +171,10 @@ fun TimelineScreen(
     }
 
     LifecycleStartEffect(room.roomId) {
+        hasAudioPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
         repository.startObservingRoom(room.roomId)
         onStopOrDispose {
             recorderController.finish(send = false)
@@ -160,7 +184,16 @@ fun TimelineScreen(
         }
     }
 
+    // Snapshot unread count & cached top row on room entry before startObservingRoom clears unread
+    val initialUnreadCount = remember(room.roomId) { room.unreadCount }
+    val cachedTopIdOnEntry = remember(room.roomId) { rows.firstOrNull()?.stableId }
+    var unreadDividerTargetId by remember(room.roomId) { mutableStateOf<String?>(null) }
+    var unreadDividerCount by remember(room.roomId) { mutableIntStateOf(0) }
+    var unreadAnchorResolved by remember(room.roomId) { mutableStateOf(initialUnreadCount <= 0) }
+    var unreadAnchorTimedOut by remember(room.roomId) { mutableStateOf(false) }
+
     val listState = rememberLazyListState()
+    val density = LocalDensity.current
     var pendingAutoScroll by remember(room.roomId) { mutableIntStateOf(0) }
     var lastTopStableId by remember(room.roomId) { mutableStateOf<String?>(null) }
     var unseenNewCount by remember(room.roomId) { mutableIntStateOf(0) }
@@ -173,8 +206,57 @@ fun TimelineScreen(
         }
     }
 
-    LaunchedEffect(rows.firstOrNull()?.stableId, rows.size) {
+    LaunchedEffect(room.roomId, initialUnreadCount) {
+        if (initialUnreadCount > 0 && cachedTopIdOnEntry != null) {
+            delay(1_200L)
+            unreadAnchorTimedOut = true
+        }
+    }
+
+    // Coordinated unread-anchor resolution + live new-message auto-scroll so fresh unread
+    // timelines anchor cleanly near the top of the viewport without fighting index-0 auto-scroll.
+    LaunchedEffect(room.roomId, rows.firstOrNull()?.stableId, rows.size, unreadAnchorTimedOut) {
         val newest = rows.firstOrNull() ?: return@LaunchedEffect
+
+        if (!unreadAnchorResolved && initialUnreadCount > 0) {
+            val freshRowsArrived = cachedTopIdOnEntry == null || newest.stableId != cachedTopIdOnEntry
+            if (!freshRowsArrived && !unreadAnchorTimedOut) {
+                rows.forEach { seenIds.add(it.stableId) }
+                lastTopStableId = newest.stableId
+                initializedSeen = true
+                return@LaunchedEffect
+            }
+            unreadAnchorResolved = true
+            rows.forEach { seenIds.add(it.stableId) }
+            lastTopStableId = newest.stableId
+            initializedSeen = true
+
+            if (freshRowsArrived) {
+                val leadingIncoming = rows.takeWhile { !it.isOwn }
+                val count = minOf(initialUnreadCount, leadingIncoming.size)
+                if (count > 0) {
+                    val anchorIdx = count - 1
+                    unreadDividerTargetId = leadingIncoming[anchorIdx].stableId
+                    unreadDividerCount = count
+                    if (initialHighlightEventId == null && anchorIdx > 0) {
+                        listState.scrollToItem(anchorIdx)
+                        val info = listState.layoutInfo
+                        val usableViewport =
+                            (info.viewportSize.height - info.beforeContentPadding - info.afterContentPadding)
+                                .coerceAtLeast(0)
+                        val anchorSize =
+                            info.visibleItemsInfo.firstOrNull { it.index == anchorIdx }?.size ?: 0
+                        val topMarginPx = with(density) { 24.dp.toPx() }
+                        val risePx = (usableViewport - anchorSize - topMarginPx).coerceAtLeast(0f)
+                        if (risePx > 0f) {
+                            listState.scrollBy(-risePx)
+                        }
+                    }
+                }
+            }
+            return@LaunchedEffect
+        }
+
         if (!initializedSeen) {
             rows.forEach { seenIds.add(it.stableId) }
             lastTopStableId = newest.stableId
@@ -320,6 +402,7 @@ fun TimelineScreen(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
+            unreadDividerTargetId = null
             repository.sendMediaUri(context, room.roomId, uri)
             pendingAutoScroll++
         }
@@ -328,7 +411,12 @@ fun TimelineScreen(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (granted) recorderController.start()
+        hasAudioPermission = granted
+        if (granted) {
+            repository.emitNoticeMessage("Microphone ready. Hold the mic button to record.")
+        } else {
+            repository.emitNoticeMessage("Microphone permission is needed for voice notes")
+        }
     }
 
     var draft by rememberSaveable(room.roomId) { mutableStateOf("") }
@@ -352,13 +440,35 @@ fun TimelineScreen(
         scope.launch {
             try {
                 val res = repository.sendRemoteGif(room.roomId, gif)
-                if (res.isSuccess) pendingAutoScroll++
+                if (res.isSuccess) {
+                    unreadDividerTargetId = null
+                    pendingAutoScroll++
+                }
             } finally {
                 if (sendingRemoteGifId == gif.id) {
                     sendingRemoteGifId = null
                 }
             }
         }
+    }
+
+    // Pinned message cursor (0 = most recently pinned)
+    var pinnedCursorOffset by remember(room.roomId) { mutableIntStateOf(0) }
+    var hasJumpedToCurrentPin by remember(room.roomId) { mutableStateOf(false) }
+    var pendingUnpinEventId by remember(room.roomId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(orderedPinnedIds) {
+        if (orderedPinnedIds.isEmpty() || pinnedCursorOffset > orderedPinnedIds.lastIndex) {
+            pinnedCursorOffset = 0
+        }
+        hasJumpedToCurrentPin = false
+    }
+    val safePinnedIdx = if (orderedPinnedIds.isEmpty()) 0 else pinnedCursorOffset.coerceIn(0, orderedPinnedIds.lastIndex)
+    val activePinnedEventId = orderedPinnedIds.getOrNull(safePinnedIdx)
+    val activePinnedRow = remember(activePinnedEventId, rows) {
+        activePinnedEventId?.let { target -> rows.firstOrNull { it.matchesTargetEventId(target) } }
+    }
+    val activePinnedSnippet = remember(activePinnedRow) {
+        activePinnedRow?.let { "${it.senderName}: ${it.previewSnippet()}" } ?: "Tap to view pinned message"
     }
 
     // In-chat search state
@@ -443,7 +553,6 @@ fun TimelineScreen(
         }
     }
 
-    val density = LocalDensity.current
     val imeBottomPx = WindowInsets.ime.getBottom(density)
     LaunchedEffect(imeBottomPx) {
         if (imeBottomPx > 120 && !stickerDrawerOpen) {
@@ -457,6 +566,14 @@ fun TimelineScreen(
     val palette = LocalChatPalette.current
     val suggestedStickers = remember(draft) { repository.suggestStickersForInput(draft) }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    var topBarHeightPx by remember { mutableIntStateOf(0) }
+    val fallbackTopPadding = statusBarTop + TimelineHeaderHeight +
+        if (orderedPinnedIds.isNotEmpty() && !isSearchOpen) TimelinePinnedBannerHeight else 0.dp
+    val dynamicTopPadding = if (topBarHeightPx > 0) {
+        with(density) { topBarHeightPx.toDp() }
+    } else {
+        fallbackTopPadding
+    }
     val headerElevated by remember {
         derivedStateOf { listState.canScrollForward || listState.firstVisibleItemIndex > 0 }
     }
@@ -543,7 +660,7 @@ fun TimelineScreen(
                         contentPadding = PaddingValues(
                             start = 16.dp,
                             end = 16.dp,
-                            top = statusBarTop + TimelineHeaderHeight + 12.dp,
+                            top = dynamicTopPadding + 12.dp,
                             bottom = 16.dp,
                         ),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -561,11 +678,15 @@ fun TimelineScreen(
                             val newerRow = rows.getOrNull(index - 1)
                             val showDateHeader = row.dateGroupLabel.isNotEmpty() &&
                                 (olderRow == null || olderRow.dateGroupLabel != row.dateGroupLabel)
+                            val showUnreadDivider = unreadDividerTargetId != null &&
+                                row.stableId == unreadDividerTargetId
                             val groupedWithPrevious = !showDateHeader &&
+                                !showUnreadDivider &&
                                 olderRow != null &&
                                 olderRow.isOwn == row.isOwn &&
                                 olderRow.senderName == row.senderName
                             val groupedWithNext = newerRow != null &&
+                                newerRow.stableId != unreadDividerTargetId &&
                                 newerRow.dateGroupLabel == row.dateGroupLabel &&
                                 newerRow.isOwn == row.isOwn &&
                                 newerRow.senderName == row.senderName
@@ -606,6 +727,9 @@ fun TimelineScreen(
                                         )
                                     }
                                 }
+                            }
+                            if (showUnreadDivider && unreadDividerCount > 0) {
+                                UnreadMessagesDivider(count = unreadDividerCount)
                             }
                             TimelineBubbleRow(
                                 row = row,
@@ -693,7 +817,7 @@ fun TimelineScreen(
                 }
 
                 TimelineJumpToLatestPill(
-                    visible = isScrolledUp || unseenNewCount > 0,
+                    visible = !isRecording && (isScrolledUp || unseenNewCount > 0),
                     unseenNewCount = unseenNewCount,
                     onJumpToLatest = {
                         unseenNewCount = 0
@@ -740,12 +864,40 @@ fun TimelineScreen(
                                 (activeMatchCursor - 1 + searchMatchIndices.size) % searchMatchIndices.size
                         }
                     },
+                    pinnedCount = orderedPinnedIds.size,
+                    activePinnedPosition = safePinnedIdx + 1,
+                    pinnedSnippet = activePinnedSnippet,
+                    onTapPinnedBanner = {
+                        if (orderedPinnedIds.isNotEmpty()) {
+                            val targetIdxInPins = if (hasJumpedToCurrentPin && orderedPinnedIds.size > 1) {
+                                (safePinnedIdx + 1) % orderedPinnedIds.size
+                            } else {
+                                safePinnedIdx
+                            }
+                            pinnedCursorOffset = targetIdxInPins
+                            hasJumpedToCurrentPin = true
+                            val targetId = orderedPinnedIds[targetIdxInPins]
+                            val rowIdx = rows.indexOfFirst { it.matchesTargetEventId(targetId) }
+                            if (rowIdx >= 0) {
+                                externalHighlightId = targetId
+                                scope.launch { listState.animateScrollToItem(rowIdx) }
+                            } else {
+                                repository.paginateOlderMessages(room.roomId)
+                                repository.emitNoticeMessage("Pinned message is earlier in history")
+                            }
+                        }
+                    },
+                    onUnpinActiveBanner = {
+                        pendingUnpinEventId = activePinnedEventId
+                    },
                     onBack = onBack,
                     onOpenRoomInfo = { showRoomInfo = true },
                     onStartVoiceCall = onStartVoiceCall,
                     onStartVideoCall = onStartVideoCall,
                     onRetrySync = repository::ensureSyncActive,
-                    modifier = Modifier.align(Alignment.TopCenter),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .onSizeChanged { topBarHeightPx = it.height },
                 )
             }
 
@@ -769,6 +921,7 @@ fun TimelineScreen(
                 },
                 suggestedStickers = suggestedStickers,
                 onSelectSuggestedSticker = { sticker ->
+                    unreadDividerTargetId = null
                     repository.sendStickerOptimistic(room.roomId, sticker, "Suggested")
                     draft = ""
                     pendingAutoScroll++
@@ -794,22 +947,45 @@ fun TimelineScreen(
                     }
                 },
                 focusRequester = composerFocusRequester,
+                hasAudioPermission = hasAudioPermission,
                 isRecording = isRecording,
+                isRecordingLocked = isRecordingLocked,
                 recordingSeconds = recordingSeconds,
+                recordingAmplitude = recordingAmplitude,
+                onRequestAudioPermission = {
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                },
                 onStartRecording = {
                     val granted = ContextCompat.checkSelfPermission(
                         context,
                         Manifest.permission.RECORD_AUDIO,
                     ) == PackageManager.PERMISSION_GRANTED
+                    hasAudioPermission = granted
                     if (granted) {
                         recorderController.start()
                     } else {
                         micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        false
                     }
                 },
+                onLockRecording = recorderController::lock,
                 onCancelRecording = { recorderController.finish(send = false) },
+                onSendHoldRecording = {
+                    recorderController.finish(
+                        send = true,
+                        minDurationMs = 450L,
+                        onTooShort = {
+                            repository.emitNoticeMessage("Hold to record a voice note")
+                        },
+                    ) { file, elapsedMs, samples ->
+                        unreadDividerTargetId = null
+                        repository.sendVoiceNote(room.roomId, file, elapsedMs, samples)
+                        pendingAutoScroll++
+                    }
+                },
                 onSendRecording = {
                     recorderController.finish(send = true) { file, elapsedMs, samples ->
+                        unreadDividerTargetId = null
                         repository.sendVoiceNote(room.roomId, file, elapsedMs, samples)
                         pendingAutoScroll++
                     }
@@ -821,6 +997,7 @@ fun TimelineScreen(
                         repository.editMessage(room.roomId, editing.first, draft)
                         editTarget = null
                     } else if (textToSend.isNotEmpty()) {
+                        unreadDividerTargetId = null
                         repository.sendTextOptimistic(room.roomId, draft, replyTarget)
                         replyTarget = null
                         pendingAutoScroll++
@@ -873,6 +1050,7 @@ fun TimelineScreen(
                             stickerDrawerOpen = false
                         },
                         onSelectSticker = { sticker, packName ->
+                            unreadDividerTargetId = null
                             repository.sendStickerOptimistic(room.roomId, sticker, packName)
                             pendingAutoScroll++
                         },
@@ -889,10 +1067,12 @@ fun TimelineScreen(
                         },
                         onCreateCustomPack = repository::createCustomStickerPack,
                         onSendSavedGif = { gif ->
+                            unreadDividerTargetId = null
                             repository.sendSavedGif(room.roomId, gif)
                             pendingAutoScroll++
                         },
                         onSendDeviceGifUri = { uri ->
+                            unreadDividerTargetId = null
                             repository.sendDeviceGifUri(context, room.roomId, uri)
                             pendingAutoScroll++
                         },
@@ -1010,6 +1190,7 @@ fun TimelineScreen(
                     val cleanup = previewCameraPath?.let { listOf(File(it)) }.orEmpty()
                     pendingMediaPreviewUris = emptyList()
                     previewCameraPath = null
+                    unreadDividerTargetId = null
                     repository.sendMediaUris(
                         context = context,
                         roomId = room.roomId,
@@ -1028,8 +1209,11 @@ fun TimelineScreen(
         }
 
         actionMenuRow?.let { selectedRow ->
+            val selectedEventId = selectedRow.eventId
+            val isRowPinned = selectedEventId != null && selectedEventId in pinnedEventIds
             MessageActionSheet(
                 row = selectedRow,
+                isPinned = isRowPinned,
                 onDismiss = { actionMenuRow = null },
                 onReact = { emoji ->
                     repository.toggleReaction(
@@ -1048,6 +1232,13 @@ fun TimelineScreen(
                 },
                 onForward = {
                     forwardTargetRow = selectedRow
+                },
+                onTogglePin = { eventId, currentlyPinned ->
+                    if (currentlyPinned) {
+                        repository.unpinMessage(room.roomId, eventId)
+                    } else {
+                        repository.pinMessage(room.roomId, eventId)
+                    }
                 },
                 onSaveSticker = { sticker ->
                     repository.saveReceivedStickerToFavorites(sticker)
@@ -1092,6 +1283,7 @@ fun TimelineScreen(
                 onSend = {
                     when (previewItem) {
                         is ExpressionPreviewItem.Sticker -> {
+                            unreadDividerTargetId = null
                             repository.sendStickerOptimistic(
                                 room.roomId,
                                 previewItem.sticker,
@@ -1101,6 +1293,7 @@ fun TimelineScreen(
                         }
 
                         is ExpressionPreviewItem.SavedGif -> {
+                            unreadDividerTargetId = null
                             repository.sendSavedGif(room.roomId, previewItem.gif)
                             pendingAutoScroll++
                         }
@@ -1140,5 +1333,84 @@ fun TimelineScreen(
                 onDismiss = { activeExpressionPreview = null },
             )
         }
+
+        pendingUnpinEventId?.let { eventIdToUnpin ->
+            AlertDialog(
+                onDismissRequest = { pendingUnpinEventId = null },
+                containerColor = palette.cardSurface,
+                title = {
+                    Text(
+                        text = "Unpin message?",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                },
+                text = {
+                    Text(
+                        text = "This removes the pinned message for everyone in this chat.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.secondaryText,
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            pendingUnpinEventId = null
+                            repository.unpinMessage(room.roomId, eventIdToUnpin)
+                        },
+                    ) {
+                        Text(
+                            text = "Unpin",
+                            color = palette.destructive,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingUnpinEventId = null }) {
+                        Text(
+                            text = "Cancel",
+                            color = palette.secondaryText,
+                        )
+                    }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun UnreadMessagesDivider(count: Int) {
+    val palette = LocalChatPalette.current
+    val label = if (count == 1) "1 unread message" else "$count unread messages"
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        HorizontalDivider(
+            modifier = Modifier.weight(1f),
+            thickness = 0.5.dp,
+            color = palette.accent.copy(alpha = 0.3f),
+        )
+        Surface(
+            shape = CircleShape,
+            color = palette.accentSoft,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.tabular(),
+                fontWeight = FontWeight.SemiBold,
+                color = palette.accentContent,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+        }
+        HorizontalDivider(
+            modifier = Modifier.weight(1f),
+            thickness = 0.5.dp,
+            color = palette.accent.copy(alpha = 0.3f),
+        )
     }
 }

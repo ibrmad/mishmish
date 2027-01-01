@@ -25,6 +25,8 @@ import com.adamglin.phosphoricons.bold.ArrowBendUpLeft
 import com.adamglin.phosphoricons.bold.ArrowBendUpRight
 import com.adamglin.phosphoricons.regular.Copy
 import com.adamglin.phosphoricons.regular.PencilSimple
+import com.adamglin.phosphoricons.regular.PushPin
+import com.adamglin.phosphoricons.regular.PushPinSlash
 import com.adamglin.phosphoricons.regular.Star
 import com.adamglin.phosphoricons.regular.Trash
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -64,10 +66,12 @@ private val QuickReactionEmojis = listOf("❤️", "👍", "😂", "😮", "😢
 @Composable
 fun MessageActionSheet(
     row: TimelineRowUi,
+    isPinned: Boolean = false,
     onDismiss: () -> Unit,
     onReact: (String) -> Unit,
     onReply: () -> Unit,
     onForward: () -> Unit = {},
+    onTogglePin: ((eventId: String, currentlyPinned: Boolean) -> Unit)? = null,
     onSaveSticker: ((MessageContentUi.Sticker) -> Unit)? = null,
     onSaveGif: ((MediaAlbumItemUi) -> Unit)? = null,
     onCopy: (String) -> Unit,
@@ -189,6 +193,28 @@ fun MessageActionSheet(
                             label = "Forward",
                             onClick = {
                                 onForward()
+                                onDismiss()
+                            },
+                        )
+                    }
+
+                    if (canForward && serverEventId != null && onTogglePin != null) {
+                        HorizontalDivider(
+                            color = palette.divider,
+                            thickness = 1.dp,
+                            modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                        )
+                        ActionSheetRow(
+                            icon = if (isPinned) {
+                                PhosphorIcons.Regular.PushPinSlash
+                            } else {
+                                PhosphorIcons.Regular.PushPin
+                            },
+                            label = if (isPinned) "Unpin message" else "Pin message",
+                            tint = if (isPinned) palette.secondaryText else palette.accentContent,
+                            medallionBg = if (isPinned) palette.subtleSurface else palette.accentSoft,
+                            onClick = {
+                                onTogglePin(serverEventId, isPinned)
                                 onDismiss()
                             },
                         )

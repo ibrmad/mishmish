@@ -18,7 +18,7 @@ use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::events::room::power_levels::UserPowerLevel;
 use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
 use matrix_sdk::ruma::events::typing::SyncTypingEvent;
-use matrix_sdk::ruma::{Int, OwnedRoomId, OwnedUserId};
+use matrix_sdk::ruma::{Int, OwnedEventId, OwnedRoomId, OwnedUserId};
 use matrix_sdk::{Client, Room, RoomMemberships, RoomState};
 use matrix_sdk_ui::timeline::{
     LatestEventValue as UiLatestEventValue, MsgLikeKind, RoomExt, TimelineDetails,
@@ -489,6 +489,85 @@ impl LiveMatrixSession {
             .await
             .map_err(|e| ChatError::Protocol(e.to_string()))?;
         Ok(())
+    }
+
+    /// Returns the room's current Matrix pinned event IDs (`m.room.pinned_events`), falling back
+    /// to an explicit server state load when not yet cached locally.
+    pub async fn get_pinned_event_ids(&self, room_id_str: &str) -> ChatResult<Vec<String>> {
+        let room = self.get_joined_room(room_id_str)?;
+        Ok(load_current_pinned_ids(&room).await)
+    }
+
+    /// Subscribes to live `m.room.pinned_events` updates for a joined room. Emits the current
+    /// pinned IDs immediately (loading from server if uncached), then pushes updates whenever
+    /// any member pins or unpins a message.
+    pub fn subscribe_pinned_events<F>(&self, room_id_str: &str, on_update: F) -> ChatResult<JoinHandle<()>>
+    where
+        F: Fn(Vec<String>) + Send + Sync + 'static,
+    {
+        let room = self.get_joined_room(room_id_str)?;
+        Ok(self.rt_handle.spawn(async move {
+            let mut stream = room.pinned_event_ids_stream();
+            let mut last_emitted = load_current_pinned_ids(&room).await;
+            on_update(last_emitted.clone());
+            while stream.next().await.is_some() {
+                // Ignore RoomInfo updates while `m.room.pinned_events` is still uncached (`None`)
+                // so unrelated updates (like mark_room_read) never wipe server-loaded pins.
+                // An explicit empty state event `{"pinned": []}` returns `Some(vec![])` and clears cleanly.
+                let Some(cached) = room.pinned_event_ids() else {
+                    continue;
+                };
+                let mapped = dedup_pinned_ids(cached.into_iter().map(|id| id.to_string()).collect());
+                if mapped != last_emitted {
+                    last_emitted.clone_from(&mapped);
+                    on_update(mapped);
+                }
+            }
+        }))
+    }
+
+    /// Pins a server message event in the room via `m.room.pinned_events` and returns the updated
+    /// list of pinned event IDs computed from the full loaded list.
+    pub async fn pin_message(
+        &self,
+        room_id_str: &str,
+        event_id_str: &str,
+    ) -> ChatResult<Vec<String>> {
+        let room = self.get_joined_room(room_id_str)?;
+        let event_id: OwnedEventId = event_id_str
+            .trim()
+            .parse()
+            .map_err(|e| ChatError::Protocol(format!("invalid event ID: {e}")))?;
+        let mut existing = load_current_pinned_ids(&room).await;
+        room.pin_event(&event_id)
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to pin message: {e}")))?;
+        let target = event_id.to_string();
+        if !existing.iter().any(|id| id == &target) {
+            existing.push(target);
+        }
+        Ok(dedup_pinned_ids(existing))
+    }
+
+    /// Unpins a server message event from `m.room.pinned_events` and returns the updated list
+    /// computed from the full loaded list.
+    pub async fn unpin_message(
+        &self,
+        room_id_str: &str,
+        event_id_str: &str,
+    ) -> ChatResult<Vec<String>> {
+        let room = self.get_joined_room(room_id_str)?;
+        let event_id: OwnedEventId = event_id_str
+            .trim()
+            .parse()
+            .map_err(|e| ChatError::Protocol(format!("invalid event ID: {e}")))?;
+        let mut existing = load_current_pinned_ids(&room).await;
+        room.unpin_event(&event_id)
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to unpin message: {e}")))?;
+        let target = event_id.to_string();
+        existing.retain(|id| id != &target);
+        Ok(dedup_pinned_ids(existing))
     }
 
     /// Syncs a room's mute state to the Matrix homeserver via standard Push Rules so muting follows
@@ -1016,4 +1095,64 @@ async fn read_avatar_image_bytes(
         return Err(ChatError::Media("avatar file is empty".to_string()));
     }
     Ok((clean_mime, bytes))
+}
+
+const MAX_PINNED_EVENT_IDS: usize = 50;
+
+async fn load_current_pinned_ids(room: &Room) -> Vec<String> {
+    let raw_ids = if let Some(cached) = room.pinned_event_ids() {
+        cached
+    } else {
+        room.load_pinned_events()
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
+    dedup_pinned_ids(raw_ids.into_iter().map(|id| id.to_string()).collect())
+}
+
+fn dedup_pinned_ids(raw: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in raw {
+        let trimmed = id.trim();
+        if trimmed.starts_with('$') && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if out.len() > MAX_PINNED_EVENT_IDS {
+        let keep_from = out.len() - MAX_PINNED_EVENT_IDS;
+        out.drain(..keep_from);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_pinned_ids_preserves_order_filters_invalid_and_caps_newest() {
+        let mut input = vec![
+            "$ev1".to_string(),
+            "not_an_event".to_string(),
+            "$ev2".to_string(),
+            "$ev1".to_string(),
+            " $ev3 ".to_string(),
+        ];
+        assert_eq!(
+            dedup_pinned_ids(input.clone()),
+            vec!["$ev1".to_string(), "$ev2".to_string(), "$ev3".to_string()]
+        );
+
+        input.clear();
+        for idx in 0..65 {
+            input.push(format!("$ev_{idx}"));
+        }
+        let capped = dedup_pinned_ids(input);
+        assert_eq!(capped.len(), MAX_PINNED_EVENT_IDS);
+        assert_eq!(capped.first().map(String::as_str), Some("$ev_15"));
+        assert_eq!(capped.last().map(String::as_str), Some("$ev_64"));
+    }
 }

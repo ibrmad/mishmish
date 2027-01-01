@@ -87,6 +87,7 @@ import uniffi.chat_ffi.FfiLiveKitJoinInfo
 import uniffi.chat_ffi.FfiMatrixSession
 import uniffi.chat_ffi.FfiNotificationListener
 import uniffi.chat_ffi.FfiPendingOidcLogin
+import uniffi.chat_ffi.FfiPinnedEventsListener
 import uniffi.chat_ffi.FfiPushNotification
 import uniffi.chat_ffi.FfiPushNotificationKind
 import uniffi.chat_ffi.FfiRoomListListener
@@ -168,6 +169,7 @@ class ChatRepository(context: Context? = null) {
     private val pendingOidcLogin = AtomicReference<FfiPendingOidcLogin?>(null)
 
     private val timelineSubscriptions = ConcurrentHashMap<String, FfiSubscription>()
+    private val pinnedSubscriptions = ConcurrentHashMap<String, FfiSubscription>()
     private val roomObserveJobs = ConcurrentHashMap<String, Job>()
     private val paginatingRooms = ConcurrentHashMap.newKeySet<String>()
     private val reachedStartRooms = ConcurrentHashMap.newKeySet<String>()
@@ -236,6 +238,9 @@ class ChatRepository(context: Context? = null) {
 
     private val _typingByRoom = MutableStateFlow<Map<String, ImmutableList<String>>>(emptyMap())
     val typingByRoom: StateFlow<Map<String, ImmutableList<String>>> = _typingByRoom.asStateFlow()
+
+    private val _pinnedEventIdsByRoom = MutableStateFlow<Map<String, ImmutableList<String>>>(emptyMap())
+    val pinnedEventIdsByRoom: StateFlow<Map<String, ImmutableList<String>>> = _pinnedEventIdsByRoom.asStateFlow()
 
     private val _mutedRoomIds = MutableStateFlow<Set<String>>(emptySet())
     val mutedRoomIds: StateFlow<Set<String>> = _mutedRoomIds.asStateFlow()
@@ -1038,6 +1043,8 @@ class ChatRepository(context: Context? = null) {
         roomObserveJobs.clear()
         timelineSubscriptions.values.forEach { it.cancel() }
         timelineSubscriptions.clear()
+        pinnedSubscriptions.values.forEach { it.cancel() }
+        pinnedSubscriptions.clear()
         paginatingRooms.clear()
         reachedStartRooms.clear()
 
@@ -1090,6 +1097,7 @@ class ChatRepository(context: Context? = null) {
         liveSession = null
         _rooms.value = persistentListOf()
         _typingByRoom.value = emptyMap()
+        _pinnedEventIdsByRoom.value = emptyMap()
         _mutedRoomIds.value = emptySet()
         _stickerPacks.value = seedStickerPacks()
         _recentStickers.value = persistentListOf()
@@ -1247,8 +1255,7 @@ class ChatRepository(context: Context? = null) {
                         .sorted()
                         .joinToString(",")
                     if (lastStickerPackRoomsSignature.getAndSet(joinedIdsSig) != joinedIdsSig) {
-                        val gen = signOutGeneration.get()
-                        scope.launch { loadMatrixRoomStickerPacks(session, gen) }
+                        scope.launch { loadMatrixRoomStickerPacks(session, sessionGen) }
                     }
                     if (_mutedRoomIds.value != serverMuted) {
                         _mutedRoomIds.value = serverMuted
@@ -1564,6 +1571,7 @@ class ChatRepository(context: Context? = null) {
         }
         val flow = timelines.getOrPut(roomId) { MutableStateFlow(persistentListOf()) }
         val session = liveSession ?: return
+        val startGen = signOutGeneration.get()
         // Cancel any previous in-flight open for this room to eliminate open/close races
         roomObserveJobs.remove(roomId)?.cancel()
         val job = scope.launch {
@@ -1582,6 +1590,32 @@ class ChatRepository(context: Context? = null) {
                     return@launch
                 }
                 timelineSubscriptions.put(roomId, sub)?.cancel()
+
+                // Subscribe to live Matrix `m.room.pinned_events` stream (hydrates from server if uncached)
+                val pinnedSub = runCatching {
+                    session.subscribePinnedEvents(
+                        roomId = roomId,
+                        listener = object : FfiPinnedEventsListener {
+                            override fun onPinnedEventsChanged(roomId: String, eventIds: List<String>) {
+                                if (liveSession !== session || signOutGeneration.get() != startGen) return
+                                val mapped = eventIds.toImmutableList()
+                                _pinnedEventIdsByRoom.update { current ->
+                                    if (current[roomId] == mapped) current
+                                    else if (mapped.isEmpty()) current - roomId
+                                    else current + (roomId to mapped)
+                                }
+                            }
+                        },
+                    )
+                }.getOrNull()
+                if (pinnedSub != null) {
+                    if (!isActive) {
+                        pinnedSub.cancel()
+                        return@launch
+                    }
+                    pinnedSubscriptions.put(roomId, pinnedSub)?.cancel()
+                }
+
                 ignoreNonCancellation { session.markRoomRead(roomId) }
             } catch (e: CancellationException) {
                 throw e
@@ -1590,6 +1624,91 @@ class ChatRepository(context: Context? = null) {
             }
         }
         roomObserveJobs[roomId] = job
+    }
+
+    fun pinMessage(roomId: String, eventId: String) {
+        val cleanId = eventId.trim()
+        if (cleanId.isEmpty()) return
+        val session = liveSession
+        if (session == null) {
+            _pinnedEventIdsByRoom.update { current ->
+                val list = current[roomId].orEmpty()
+                val next = (list.filterNot { it == cleanId } + cleanId).takeLast(50).toImmutableList()
+                current + (roomId to next)
+            }
+            _notices.tryEmit("Message pinned")
+            return
+        }
+        if (!cleanId.startsWith("$")) return
+        val startGen = signOutGeneration.get()
+        scope.launch {
+            try {
+                val updated = session.pinMessage(roomId, cleanId).toImmutableList()
+                if (liveSession === session && signOutGeneration.get() == startGen) {
+                    _pinnedEventIdsByRoom.update { current ->
+                        if (updated.isEmpty()) current - roomId else current + (roomId to updated)
+                    }
+                    _notices.tryEmit("Message pinned")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "pinMessage($roomId) failed: ${e.message}")
+                if (liveSession === session && signOutGeneration.get() == startGen) {
+                    val msg = e.message.orEmpty()
+                    val forbidden = msg.contains("M_FORBIDDEN", ignoreCase = true) ||
+                        msg.contains("403") ||
+                        msg.contains("power level", ignoreCase = true) ||
+                        msg.contains("permission", ignoreCase = true)
+                    _notices.tryEmit(
+                        if (forbidden) "You don't have permission to pin messages"
+                        else "Couldn't pin message",
+                    )
+                }
+            }
+        }
+    }
+
+    fun unpinMessage(roomId: String, eventId: String) {
+        val cleanId = eventId.trim()
+        if (cleanId.isEmpty()) return
+        val session = liveSession
+        if (session == null) {
+            _pinnedEventIdsByRoom.update { current ->
+                val next = current[roomId].orEmpty().filterNot { it == cleanId }.toImmutableList()
+                if (next.isEmpty()) current - roomId else current + (roomId to next)
+            }
+            _notices.tryEmit("Message unpinned")
+            return
+        }
+        if (!cleanId.startsWith("$")) return
+        val startGen = signOutGeneration.get()
+        scope.launch {
+            try {
+                val updated = session.unpinMessage(roomId, cleanId).toImmutableList()
+                if (liveSession === session && signOutGeneration.get() == startGen) {
+                    _pinnedEventIdsByRoom.update { current ->
+                        if (updated.isEmpty()) current - roomId else current + (roomId to updated)
+                    }
+                    _notices.tryEmit("Message unpinned")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "unpinMessage($roomId) failed: ${e.message}")
+                if (liveSession === session && signOutGeneration.get() == startGen) {
+                    val msg = e.message.orEmpty()
+                    val forbidden = msg.contains("M_FORBIDDEN", ignoreCase = true) ||
+                        msg.contains("403") ||
+                        msg.contains("power level", ignoreCase = true) ||
+                        msg.contains("permission", ignoreCase = true)
+                    _notices.tryEmit(
+                        if (forbidden) "You don't have permission to unpin messages"
+                        else "Couldn't unpin message",
+                    )
+                }
+            }
+        }
     }
 
     /**
@@ -1606,6 +1725,7 @@ class ChatRepository(context: Context? = null) {
     fun stopObservingRoom(roomId: String) {
         roomObserveJobs.remove(roomId)?.cancel()
         timelineSubscriptions.remove(roomId)?.cancel()
+        pinnedSubscriptions.remove(roomId)?.cancel()
     }
 
     /**
