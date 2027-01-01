@@ -34,7 +34,7 @@ root = sys.argv[1]
 errors = []
 
 env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null")
-if os.path.isdir(os.path.join(root, ".git")):
+if os.path.exists(os.path.join(root, ".git")):
     out = subprocess.check_output(
         ["git", "-C", root, "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         env=env,
