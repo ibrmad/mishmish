@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Repository uses Git SHA-256 object format
+  GIT_DEFAULT_HASH: sha256
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -18,7 +22,7 @@ jobs:
     name: Hygiene & Server Checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run global hygiene and server checks
         run: |
           ./scripts/check.sh hygiene
@@ -28,7 +32,7 @@ jobs:
     name: Rust Core (Clippy & Tests)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -37,12 +41,30 @@ jobs:
           workspaces: rust -> target
       - name: Run Rust checks
         run: ./scripts/check-rust.sh
+      - name: Generate Kotlin UniFFI bindings for Android CI
+        working-directory: rust
+        run: |
+          cargo build --locked -p chat-ffi --lib
+          cargo run --locked -p chat-ffi --bin uniffi-bindgen -- generate \
+            --library target/debug/libchat_ffi.so \
+            --language kotlin \
+            --out-dir ../android/core-rust/src/main/kotlin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uniffi-kotlin-bindings
+          path: android/core-rust/src/main/kotlin/uniffi
+          retention-days: 1
 
   android-static-and-unit:
     name: Android Static & Unit Tests
+    needs: rust
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: uniffi-kotlin-bindings
+          path: android/core-rust/src/main/kotlin/uniffi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
