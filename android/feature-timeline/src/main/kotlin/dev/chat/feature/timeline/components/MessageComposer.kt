@@ -49,11 +49,17 @@ import com.adamglin.phosphoricons.bold.ArrowBendUpLeft
 import com.adamglin.phosphoricons.bold.X
 import com.adamglin.phosphoricons.fill.Microphone
 import com.adamglin.phosphoricons.fill.PaperPlaneTilt
+import com.adamglin.phosphoricons.regular.Camera
+import com.adamglin.phosphoricons.regular.FileText
 import com.adamglin.phosphoricons.regular.Image
 import com.adamglin.phosphoricons.regular.Keyboard
+import com.adamglin.phosphoricons.regular.Paperclip
 import com.adamglin.phosphoricons.regular.PencilSimple
 import com.adamglin.phosphoricons.regular.Smiley
 import com.adamglin.phosphoricons.regular.Trash
+import com.adamglin.phosphoricons.regular.VideoCamera
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -62,7 +68,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -105,9 +113,13 @@ fun MessageComposer(
     onSendRecording: () -> Unit,
     onSendText: () -> Unit,
     onPickMedia: () -> Unit,
+    onTakePhoto: () -> Unit = {},
+    onRecordVideo: () -> Unit = {},
+    onPickFile: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalChatPalette.current
+    var showAttachMenu by remember { mutableStateOf(false) }
     val draftState = rememberTextFieldState(initialText = draft)
     LaunchedEffect(draft) {
         if (draftState.text.toString() != draft) {
@@ -355,16 +367,84 @@ fun MessageComposer(
                             enter = fadeIn() + scaleIn(initialScale = 0.75f),
                             exit = fadeOut() + scaleOut(targetScale = 0.75f),
                         ) {
-                            IconButton(
-                                onClick = onPickMedia,
-                                modifier = Modifier.size(48.dp),
-                            ) {
-                                Icon(
-                                    imageVector = PhosphorIcons.Regular.Image,
-                                    contentDescription = "Send photo or video",
-                                    tint = palette.secondaryText,
-                                    modifier = Modifier.size(22.dp),
-                                )
+                            Box {
+                                IconButton(
+                                    onClick = { showAttachMenu = true },
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = PhosphorIcons.Regular.Paperclip,
+                                        contentDescription = "Attach photo, video, or file",
+                                        tint = palette.secondaryText,
+                                        modifier = Modifier.size(21.dp),
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showAttachMenu,
+                                    onDismissRequest = { showAttachMenu = false },
+                                    containerColor = palette.cardSurface,
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Take photo") },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = PhosphorIcons.Regular.Camera,
+                                                contentDescription = null,
+                                                tint = palette.accentContent,
+                                                modifier = Modifier.size(19.dp),
+                                            )
+                                        },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            onTakePhoto()
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Record video") },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = PhosphorIcons.Regular.VideoCamera,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onSurface,
+                                                modifier = Modifier.size(19.dp),
+                                            )
+                                        },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            onRecordVideo()
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Photos & videos") },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = PhosphorIcons.Regular.Image,
+                                                contentDescription = null,
+                                                tint = palette.accentContent,
+                                                modifier = Modifier.size(19.dp),
+                                            )
+                                        },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            onPickMedia()
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Document or file") },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = PhosphorIcons.Regular.FileText,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onSurface,
+                                                modifier = Modifier.size(19.dp),
+                                            )
+                                        },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            onPickFile()
+                                        },
+                                    )
+                                }
                             }
                         }
 

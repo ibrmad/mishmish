@@ -104,6 +104,8 @@ fun ChatAppNavigation(
     onConsumeDeepLinkRoom: () -> Unit = {},
     deepLinkCall: DeepLinkCallIntent? = null,
     onConsumeDeepLinkCall: () -> Unit = {},
+    sharedContent: SharedContentIntent? = null,
+    onConsumeSharedContent: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -212,11 +214,20 @@ fun ChatAppNavigation(
         activeRoomId = selected.roomId
     }
 
+    var wasLiveSession by remember { mutableStateOf(false) }
     LaunchedEffect(authState) {
-        if (authState is AuthState.NeedsLogin) {
-            activeRoomId = null
-            fallbackActiveRoom = null
-            pendingInviteRoom = null
+        when (authState) {
+            is AuthState.Live -> wasLiveSession = true
+            is AuthState.NeedsLogin -> {
+                activeRoomId = null
+                fallbackActiveRoom = null
+                pendingInviteRoom = null
+                if (wasLiveSession) {
+                    wasLiveSession = false
+                    onConsumeSharedContent()
+                }
+            }
+            else -> Unit
         }
     }
 
@@ -430,7 +441,7 @@ fun ChatAppNavigation(
                         )
                     },
                     onDecline = {
-                        val declined = callManager.dismissIncomingCall()
+                        val declined = callManager.dismissIncomingCall(recordAsMissed = true)
                         if (declined != null) {
                             MishmishNotificationManager.cancelCallNotification(context, declined.callId)
                             repository.sendCallHangup(declined.roomId, declined.callId)
@@ -661,6 +672,31 @@ fun ChatAppNavigation(
                 onMismatch = { repository.mismatchVerificationEmojis(verification.flowId) },
                 onCancel = { repository.cancelVerification(verification.flowId) },
                 onDismiss = repository::dismissVerification,
+            )
+        }
+
+        val sharePayload = sharedContent
+        if (sharePayload != null && authState is AuthState.Live) {
+            ShareTargetBottomSheet(
+                payload = sharePayload,
+                rooms = rooms,
+                onSelectRoom = { targetRoom ->
+                    if (sharePayload.uris.isNotEmpty()) {
+                        repository.sendMediaUris(
+                            context = context,
+                            roomId = targetRoom.roomId,
+                            uris = sharePayload.uris,
+                            caption = sharePayload.text,
+                        )
+                    } else if (!sharePayload.text.isNullOrBlank()) {
+                        repository.sendTextOptimistic(targetRoom.roomId, sharePayload.text, null)
+                    }
+                    fallbackActiveRoom = targetRoom
+                    highlightEventId = null
+                    activeRoomId = targetRoom.roomId
+                    onConsumeSharedContent()
+                },
+                onDismiss = onConsumeSharedContent,
             )
         }
     }

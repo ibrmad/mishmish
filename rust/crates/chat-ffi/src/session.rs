@@ -9,8 +9,8 @@ use crate::listeners::{
     FfiVerificationListener,
 };
 use crate::types::{
-    FfiChatError, FfiDirectoryUser, FfiHomeserverInfo, FfiLiveKitJoinInfo, FfiPushNotification,
-    FfiRoomDetails, FfiRoomSummary, FfiSearchHit, FfiTimelineRow,
+    FfiChatError, FfiDirectoryUser, FfiHomeserverInfo, FfiLiveKitJoinInfo, FfiOwnProfile,
+    FfiPushNotification, FfiRoomDetails, FfiRoomSummary, FfiSearchHit, FfiTimelineRow,
 };
 
 /// Live authenticated Matrix 2.0 session exported across `UniFFI` to Kotlin & Swift.
@@ -246,6 +246,48 @@ impl FfiMatrixSession {
             .map_err(Into::into)
     }
 
+    pub async fn get_own_profile(&self) -> Result<FfiOwnProfile, FfiChatError> {
+        self.inner
+            .get_own_profile()
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub async fn set_own_display_name(&self, display_name: String) -> Result<(), FfiChatError> {
+        self.inner
+            .set_own_display_name(&display_name)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn upload_own_avatar(
+        &self,
+        file_path: String,
+        mime_type: String,
+    ) -> Result<String, FfiChatError> {
+        self.inner
+            .upload_own_avatar(Path::new(&file_path), &mime_type)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn remove_own_avatar(&self) -> Result<(), FfiChatError> {
+        self.inner.remove_own_avatar().await.map_err(Into::into)
+    }
+
+    pub async fn upload_room_avatar(
+        &self,
+        room_id: String,
+        file_path: String,
+        mime_type: String,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .upload_room_avatar(&room_id, Path::new(&file_path), &mime_type)
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn rename_room(
         &self,
         room_id: String,
@@ -283,6 +325,30 @@ impl FfiMatrixSession {
     ) -> Result<(), FfiChatError> {
         self.inner
             .kick_member(&room_id, &user_id, reason.as_deref())
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn ban_member(
+        &self,
+        room_id: String,
+        user_id: String,
+        reason: Option<String>,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .ban_member(&room_id, &user_id, reason.as_deref())
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn set_member_power_level(
+        &self,
+        room_id: String,
+        user_id: String,
+        power_level: i64,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .set_member_power_level(&room_id, &user_id, power_level)
             .await
             .map_err(Into::into)
     }
@@ -406,9 +472,17 @@ impl FfiMatrixSession {
         room_id: String,
         file_path: String,
         mime_type: String,
+        caption: Option<String>,
+        display_filename: Option<String>,
     ) -> Result<(), FfiChatError> {
         self.inner
-            .send_attachment_file(&room_id, Path::new(&file_path), &mime_type)
+            .send_attachment_file(
+                &room_id,
+                Path::new(&file_path),
+                &mime_type,
+                caption.as_deref(),
+                display_filename.as_deref(),
+            )
             .await
             .map_err(Into::into)
     }

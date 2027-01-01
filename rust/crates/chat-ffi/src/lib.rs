@@ -22,7 +22,7 @@ pub use tools::{
 pub use types::{
     FfiAlbumLayoutSlot, FfiCallKeyEvent, FfiCallSignalEvent, FfiCallSignalKind, FfiChatError,
     FfiDirectoryUser, FfiFolderId, FfiFolderSummary, FfiHomeserverInfo, FfiLiveKitJoinInfo,
-    FfiMediaAlbumItem, FfiMediaInfo, FfiMessageContent, FfiPushNotification,
+    FfiMediaAlbumItem, FfiMediaInfo, FfiMessageContent, FfiOwnProfile, FfiPushNotification,
     FfiPushNotificationKind, FfiReactionBadge, FfiReplyPreview, FfiRoomDetails, FfiRoomMemberInfo,
     FfiRoomSummary, FfiSearchHit, FfiSendState, FfiSpanKind, FfiStickerFormat, FfiStickerItem,
     FfiStickerPack, FfiStyledSpan, FfiSyncState, FfiTimelineRow, FfiVerificationEmoji,

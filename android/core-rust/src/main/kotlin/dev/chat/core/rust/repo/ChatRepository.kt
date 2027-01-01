@@ -1,9 +1,13 @@
 package dev.chat.core.rust.repo
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import dev.chat.core.rust.demo.seedRooms
 import dev.chat.core.rust.demo.seedStickerPacks
 import dev.chat.core.rust.demo.seedTimeline
@@ -13,6 +17,8 @@ import dev.chat.core.rust.media.MatrixMediaRequest
 import dev.chat.core.rust.media.MediaTransferManager
 import dev.chat.core.rust.media.VideoThumbnailStore
 import dev.chat.core.rust.model.ActiveVerificationUi
+import dev.chat.core.rust.model.CallHistoryDirection
+import dev.chat.core.rust.model.CallHistoryEntryUi
 import dev.chat.core.rust.model.DirectoryUserUi
 import dev.chat.core.rust.model.FolderId
 import dev.chat.core.rust.model.FolderTabUi
@@ -21,6 +27,7 @@ import dev.chat.core.rust.model.IncomingCallKeyUi
 import dev.chat.core.rust.model.IncomingCallSignalUi
 import dev.chat.core.rust.model.MessageContentUi
 import dev.chat.core.rust.model.MessageSearchHitUi
+import dev.chat.core.rust.model.OwnProfileUi
 import dev.chat.core.rust.model.PushNotificationKindUi
 import dev.chat.core.rust.model.PushNotificationUi
 import dev.chat.core.rust.model.PushStatusUi
@@ -84,8 +91,10 @@ import uniffi.chat_ffi.FfiTypingListener
 import uniffi.chat_ffi.FfiVerificationListener
 import uniffi.chat_ffi.FfiVerificationStage
 import uniffi.chat_ffi.FfiVerificationUpdate
+import uniffi.chat_ffi.ffiDecodeTgsSticker
 import uniffi.chat_ffi.ffiDiscoverHomeserver
 import java.io.File
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -200,6 +209,12 @@ class ChatRepository(context: Context? = null) {
     private val _activeVerification = MutableStateFlow<ActiveVerificationUi?>(null)
     val activeVerification: StateFlow<ActiveVerificationUi?> = _activeVerification.asStateFlow()
 
+    private val _ownProfile = MutableStateFlow<OwnProfileUi?>(null)
+    val ownProfile: StateFlow<OwnProfileUi?> = _ownProfile.asStateFlow()
+
+    private val _callHistory = MutableStateFlow<ImmutableList<CallHistoryEntryUi>>(persistentListOf())
+    val callHistory: StateFlow<ImmutableList<CallHistoryEntryUi>> = _callHistory.asStateFlow()
+
     @Volatile
     private var activeVisibleRoomId: String? = null
 
@@ -213,8 +228,11 @@ class ChatRepository(context: Context? = null) {
 
     private val sessionRestoreLock = kotlinx.coroutines.sync.Mutex()
     private val pushRegistrationLock = kotlinx.coroutines.sync.Mutex()
+    private val callHistoryLock = kotlinx.coroutines.sync.Mutex()
 
     private val timelines = ConcurrentHashMap<String, MutableStateFlow<ImmutableList<TimelineRowUi>>>()
+    private val lottieStickerCache = LinkedHashMap<String, String>(32, 0.75f, true)
+    private var lottieStickerCacheChars = 0L
 
     init {
         tryRestoreSavedSession()
@@ -772,6 +790,8 @@ class ChatRepository(context: Context? = null) {
             File(ctx.cacheDir, "coil_image_cache"),
             File(ctx.cacheDir, "rendered_stickers"),
             File(ctx.cacheDir, "outgoing_media"),
+            File(ctx.cacheDir, "opened_files"),
+            File(ctx.cacheDir, "camera_captures"),
             File(ctx.cacheDir, "custom_stickers"),
             File(ctx.cacheDir, "voice_notes"),
             File(ctx.cacheDir, "voice_recordings"),
@@ -790,6 +810,8 @@ class ChatRepository(context: Context? = null) {
             File(ctx.cacheDir, "coil_image_cache"),
             File(ctx.cacheDir, "rendered_stickers"),
             File(ctx.cacheDir, "outgoing_media"),
+            File(ctx.cacheDir, "opened_files"),
+            File(ctx.cacheDir, "camera_captures"),
             File(ctx.cacheDir, "custom_stickers"),
             File(ctx.cacheDir, "voice_notes"),
             File(ctx.cacheDir, "voice_recordings"),
@@ -835,6 +857,8 @@ class ChatRepository(context: Context? = null) {
         dismissedVerificationFlowIds.clear()
         _activeVerification.value = null
         _deviceVerificationState.value = "Unknown"
+        _ownProfile.value = null
+        _callHistory.value = persistentListOf()
         roomObserveJobs.values.forEach { it.cancel() }
         roomObserveJobs.clear()
         timelineSubscriptions.values.forEach { it.cancel() }
@@ -875,6 +899,8 @@ class ChatRepository(context: Context? = null) {
                     } catch (_: Exception) {
                         // Best-effort FFI resource release
                     }
+                    // Wait for any in-flight call history disk write before wiping persisted storage
+                    callHistoryLock.withLock { }
                     // Always wipe all persisted account data before any subsequent login/register can run
                     // (loginWithPassword/registerWithToken/restore join pendingSignOutJob first).
                     store?.clearAllData()
@@ -892,6 +918,10 @@ class ChatRepository(context: Context? = null) {
         _pushStatus.update { it.copy(registered = false, statusDetail = "Signed out") }
         recomputeFolders(emptyList())
         timelines.clear()
+        synchronized(lottieStickerCache) {
+            lottieStickerCache.clear()
+            lottieStickerCacheChars = 0L
+        }
         _syncStatus.value = SyncStatusUi.Idle
         _authError.value = null
         _authState.value = AuthState.NeedsLogin
@@ -1042,8 +1072,184 @@ class ChatRepository(context: Context? = null) {
             },
         )
 
-        scope.launch { loadCustomStickerPacks(session) }
+        scope.launch {
+            loadCustomStickerPacks(session)
+            loadOwnProfileInternal(session)
+            val savedCalls = secureStore?.loadCallHistoryJson()
+            if (liveSession === session) {
+                _callHistory.value = CallHistoryCodec.decode(savedCalls).toImmutableList()
+            }
+        }
         _authState.value = AuthState.Live(session.userId() ?: "@user")
+    }
+
+    private suspend fun loadOwnProfileInternal(session: FfiMatrixSession) {
+        try {
+            val profile = session.getOwnProfile()
+            if (liveSession === session) {
+                _ownProfile.value = OwnProfileUi(
+                    userId = profile.userId,
+                    displayName = profile.displayName,
+                    avatarMxc = profile.avatarMxc,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "getOwnProfile failed: ${e.message}")
+        }
+    }
+
+    fun refreshOwnProfile() {
+        launchWithSession(logOp = "refreshOwnProfile") { session ->
+            loadOwnProfileInternal(session)
+        }
+    }
+
+    suspend fun updateOwnDisplayName(displayName: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val session = liveSession ?: return@withContext Result.failure(IllegalStateException("Not signed in"))
+        try {
+            val clean = displayName.trim()
+            session.setOwnDisplayName(clean)
+            if (liveSession === session) {
+                _ownProfile.update { current ->
+                    OwnProfileUi(
+                        userId = current?.userId ?: session.userId().orEmpty(),
+                        displayName = clean.ifEmpty { null },
+                        avatarMxc = current?.avatarMxc,
+                    )
+                }
+                _notices.tryEmit("Display name updated")
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "setOwnDisplayName failed: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun uploadOwnAvatar(context: Context, uri: Uri): Result<String> = withContext(Dispatchers.IO) {
+        val session = liveSession ?: return@withContext Result.failure(IllegalStateException("Not signed in"))
+        val jpeg = mediaTransferManager.prepareAvatarJpeg(context, uri)
+            ?: return@withContext Result.failure(IllegalArgumentException("Couldn't read selected photo"))
+        try {
+            val mxc = session.uploadOwnAvatar(jpeg.absolutePath, "image/jpeg")
+            if (liveSession === session) {
+                _ownProfile.update { current ->
+                    OwnProfileUi(
+                        userId = current?.userId ?: session.userId().orEmpty(),
+                        displayName = current?.displayName,
+                        avatarMxc = mxc,
+                    )
+                }
+                _notices.tryEmit("Profile photo updated")
+            }
+            Result.success(mxc)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "uploadOwnAvatar failed: ${e.message}")
+            Result.failure(e)
+        } finally {
+            jpeg.delete()
+        }
+    }
+
+    suspend fun removeOwnAvatar(): Result<Unit> = withContext(Dispatchers.IO) {
+        val session = liveSession ?: return@withContext Result.failure(IllegalStateException("Not signed in"))
+        try {
+            session.removeOwnAvatar()
+            if (liveSession === session) {
+                _ownProfile.update { current -> current?.copy(avatarMxc = null) }
+                _notices.tryEmit("Profile photo removed")
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "removeOwnAvatar failed: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    fun uploadRoomAvatar(context: Context, roomId: String, uri: Uri, onDone: () -> Unit = {}) {
+        launchWithSession(noticeOnError = "Couldn't update group photo", logOp = "uploadRoomAvatar") { session ->
+            val jpeg = mediaTransferManager.prepareAvatarJpeg(context, uri)
+            if (jpeg == null) {
+                _notices.tryEmit("Couldn't read selected photo")
+                return@launchWithSession
+            }
+            try {
+                session.uploadRoomAvatar(roomId, jpeg.absolutePath, "image/jpeg")
+                refreshRoomsSnapshot(session)
+                _notices.tryEmit("Group photo updated")
+                withContext(Dispatchers.Main) { onDone() }
+            } finally {
+                jpeg.delete()
+            }
+        }
+    }
+
+    fun recordCallHistory(
+        callId: String,
+        roomId: String,
+        roomName: String,
+        isVideo: Boolean,
+        direction: CallHistoryDirection,
+        durationMs: Long = 0L,
+        timestampMs: Long = System.currentTimeMillis(),
+    ) {
+        val session = liveSession ?: return
+        if (_authState.value !is AuthState.Live) return
+        val avatar = _rooms.value.find { it.roomId == roomId }?.avatarMxc
+        val entry = CallHistoryEntryUi(
+            id = callId.ifBlank { UUID.randomUUID().toString() },
+            roomId = roomId,
+            roomName = roomName.trim().ifBlank { "Chat" },
+            avatarMxc = avatar,
+            isVideo = isVideo,
+            direction = direction,
+            timestampMs = timestampMs,
+            durationMs = durationMs.coerceAtLeast(0L),
+        )
+        _callHistory.update { current ->
+            CallHistoryCodec.append(current, entry).toImmutableList()
+        }
+        scope.launch {
+            callHistoryLock.withLock {
+                if (liveSession !== session) return@withLock
+                val latest = _callHistory.value
+                secureStore?.saveCallHistoryJson(CallHistoryCodec.encode(latest))
+            }
+        }
+    }
+
+    fun clearCallHistory() {
+        val session = liveSession
+        _callHistory.value = persistentListOf()
+        scope.launch {
+            callHistoryLock.withLock {
+                if (liveSession === session) {
+                    secureStore?.saveCallHistoryJson("")
+                }
+            }
+        }
+        _notices.tryEmit("Call history cleared")
+    }
+
+    fun markRoomAsReadNow(roomId: String) {
+        _rooms.update { list ->
+            val updated = list.map {
+                if (it.roomId == roomId) it.copy(unreadCount = 0, highlightCount = 0) else it
+            }.toImmutableList()
+            recomputeFolders(updated)
+            updated
+        }
+        launchWithSession(logOp = "markRoomAsReadNow") { session ->
+            session.markRoomRead(roomId)
+        }
     }
 
     private fun recomputeFolders(rooms: List<RoomSummaryUi>) {
@@ -1382,6 +1588,66 @@ class ChatRepository(context: Context? = null) {
     suspend fun resolveVideoThumbnailFile(request: MatrixMediaRequest): File? =
         videoThumbnailStore.resolveOrExtract(request, ::resolveMediaFile)
 
+    /**
+     * Resolves and safely decompresses a Telegram `.tgs` (gzipped Lottie JSON) or raw Lottie JSON
+     * Matrix sticker through Rust's gzip-bomb-protected `ffiDecodeTgsSticker`, caching decoded JSON
+     * strings in a bounded RAM LRU (max 32 items / 3M chars) cleared on sign-out.
+     */
+    suspend fun resolveLottieStickerJson(request: MatrixMediaRequest): String? {
+        val encTag = request.encryptedFileJson?.let { sha256ShortHex(it) } ?: "plain"
+        val cacheKey = "${request.mxcUri}|$encTag"
+        synchronized(lottieStickerCache) {
+            lottieStickerCache[cacheKey]?.let { return it }
+        }
+        val session = liveSession ?: return null
+        val file = resolveMediaFile(request) ?: return null
+        if (liveSession !== session) return null
+        return withContext(Dispatchers.IO) {
+            try {
+                if (!file.exists() || file.length() <= 0L || file.length() > MAX_LOTTIE_STICKER_BYTES) {
+                    return@withContext null
+                }
+                val bytes = file.readBytes()
+                val json = ffiDecodeTgsSticker(bytes)
+                if (json.length <= MAX_LOTTIE_CACHE_CHARS) {
+                    synchronized(lottieStickerCache) {
+                        if (liveSession !== session) return@synchronized
+                        lottieStickerCache.remove(cacheKey)?.let { prev ->
+                            lottieStickerCacheChars -= prev.length
+                        }
+                        val iter = lottieStickerCache.entries.iterator()
+                        while (iter.hasNext() &&
+                            (lottieStickerCache.size >= MAX_LOTTIE_CACHE_ENTRIES ||
+                                lottieStickerCacheChars + json.length > MAX_LOTTIE_CACHE_CHARS)
+                        ) {
+                            val oldest = iter.next()
+                            lottieStickerCacheChars -= oldest.value.length
+                            iter.remove()
+                        }
+                        lottieStickerCache[cacheKey] = json
+                        lottieStickerCacheChars += json.length
+                    }
+                }
+                json
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    private fun sha256ShortHex(value: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        return buildString(16) {
+            for (i in 0 until 8) {
+                val b = digest[i].toInt() and 0xFF
+                append(HEX_CHARS[b ushr 4])
+                append(HEX_CHARS[b and 0x0F])
+            }
+        }
+    }
+
     fun sendStickerOptimistic(roomId: String, sticker: StickerUi, packName: String) {
         if (liveSession != null) {
             val isCustomPack = _stickerPacks.value.any { it.isCustom && it.stickers.any { s -> s.shortcode == sticker.shortcode } }
@@ -1450,7 +1716,9 @@ class ChatRepository(context: Context? = null) {
                 RoomDetailsUi(
                     roomId = details.roomId,
                     displayName = details.displayName,
+                    avatarMxc = details.avatarMxc,
                     topic = details.topic,
+                    inviteLink = details.inviteLink,
                     isDirect = details.isDirect,
                     isEncrypted = details.isEncrypted,
                     isPinned = details.isPinned,
@@ -1527,7 +1795,35 @@ class ChatRepository(context: Context? = null) {
     fun kickMemberFromRoom(roomId: String, userId: String, onDone: () -> Unit = {}) {
         launchWithSession(noticeOnError = "Couldn't remove member") { session ->
             session.kickMember(roomId, userId, null)
-            withContext(Dispatchers.Main) { onDone() }
+            if (liveSession === session) {
+                _notices.tryEmit("Member removed")
+                withContext(Dispatchers.Main) { onDone() }
+            }
+        }
+    }
+
+    fun banMemberFromRoom(roomId: String, userId: String, onDone: () -> Unit = {}) {
+        launchWithSession(noticeOnError = "Couldn't ban member", logOp = "banMember") { session ->
+            session.banMember(roomId, userId, null)
+            if (liveSession === session) {
+                _notices.tryEmit("Member banned")
+                withContext(Dispatchers.Main) { onDone() }
+            }
+        }
+    }
+
+    fun setMemberPowerLevel(
+        roomId: String,
+        userId: String,
+        powerLevel: Long,
+        onDone: () -> Unit = {},
+    ) {
+        launchWithSession(noticeOnError = "Couldn't update role", logOp = "setMemberPowerLevel") { session ->
+            session.setMemberPowerLevel(roomId, userId, powerLevel)
+            if (liveSession === session) {
+                _notices.tryEmit(if (powerLevel >= 50L) "Updated role to moderator" else "Updated role to member")
+                withContext(Dispatchers.Main) { onDone() }
+            }
         }
     }
 
@@ -1655,18 +1951,470 @@ class ChatRepository(context: Context? = null) {
         }
     }
 
-    fun sendMediaUri(context: Context, roomId: String, uri: Uri) {
+    fun sendMediaUri(
+        context: Context,
+        roomId: String,
+        uri: Uri,
+        caption: String? = null,
+    ) {
         launchWithSession(noticeOnError = "Couldn't send attachment", logOp = "sendMediaUri") { session ->
             val staged = mediaTransferManager.copyUriToTempFile(context, uri)
             if (staged == null) {
-                _notices.tryEmit("Couldn't read selected media")
+                _notices.tryEmit("Couldn't read selected file (50 MB max)")
                 return@launchWithSession
             }
-            val (file, mimeType) = staged
             try {
-                session.sendAttachmentFile(roomId, file.absolutePath, mimeType)
+                session.sendAttachmentFile(
+                    roomId = roomId,
+                    filePath = staged.file.absolutePath,
+                    mimeType = staged.mimeType,
+                    caption = caption?.trim()?.takeIf { it.isNotEmpty() },
+                    displayFilename = staged.displayName,
+                )
             } finally {
-                file.delete()
+                staged.file.delete()
+            }
+        }
+    }
+
+    fun sendMediaUris(
+        context: Context,
+        roomId: String,
+        uris: List<Uri>,
+        caption: String? = null,
+        cleanupFiles: List<File> = emptyList(),
+    ) {
+        if (uris.isEmpty() || liveSession == null) {
+            cleanupFiles.forEach { it.delete() }
+            return
+        }
+        launchWithSession(noticeOnError = "Couldn't send attachments", logOp = "sendMediaUris") { session ->
+            try {
+                uris.forEachIndexed { idx, uri ->
+                    val staged = mediaTransferManager.copyUriToTempFile(context, uri)
+                    if (staged == null) {
+                        _notices.tryEmit("Skipped unreadable or oversized file")
+                        return@forEachIndexed
+                    }
+                    try {
+                        session.sendAttachmentFile(
+                            roomId = roomId,
+                            filePath = staged.file.absolutePath,
+                            mimeType = staged.mimeType,
+                            caption = if (idx == 0) caption?.trim()?.takeIf { it.isNotEmpty() } else null,
+                            displayFilename = staged.displayName,
+                        )
+                    } finally {
+                        staged.file.delete()
+                    }
+                }
+            } finally {
+                cleanupFiles.forEach { it.delete() }
+            }
+        }
+    }
+
+    fun createCameraCaptureTarget(context: Context, isVideo: Boolean): Pair<File, Uri>? =
+        mediaTransferManager.createCameraCaptureTarget(context, isVideo)
+
+    /**
+     * Resolves and decrypts a Matrix photo or video and saves it to the device gallery
+     * (`Pictures/Mishmish` or `Movies/Mishmish`) via scoped `MediaStore` APIs.
+     */
+    fun saveMediaToGallery(
+        context: Context,
+        mxcUri: String,
+        encryptedFileJson: String?,
+        isVideo: Boolean,
+    ) {
+        val session = liveSession ?: return
+        scope.launch {
+            val resolved = resolveMediaFile(
+                MatrixMediaRequest(
+                    mxcUri = mxcUri,
+                    encryptedFileJson = encryptedFileJson,
+                    isThumbnail = false,
+                ),
+            )
+            if (liveSession !== session) return@launch
+            if (resolved == null || !resolved.exists()) {
+                _notices.tryEmit("Couldn't download media")
+                return@launch
+            }
+            val saved = try {
+                mediaTransferManager.saveFileToGallery(context, resolved, isVideo)
+            } catch (_: Exception) {
+                false
+            }
+            if (liveSession === session) {
+                _notices.tryEmit(if (saved) "Saved to gallery" else "Couldn't save to gallery")
+            }
+        }
+    }
+
+    /**
+     * Resolves and decrypts a Matrix photo or video into a bounded `opened_files/` cache copy
+     * and opens the Android share chooser with scoped read-only `FileProvider` permission.
+     */
+    fun shareMediaFile(
+        context: Context,
+        mxcUri: String,
+        encryptedFileJson: String?,
+        isVideo: Boolean,
+    ) {
+        val session = liveSession ?: return
+        scope.launch {
+            val resolved = resolveMediaFile(
+                MatrixMediaRequest(
+                    mxcUri = mxcUri,
+                    encryptedFileJson = encryptedFileJson,
+                    isThumbnail = false,
+                ),
+            )
+            if (liveSession !== session) return@launch
+            if (resolved == null || !resolved.exists()) {
+                _notices.tryEmit("Couldn't download media")
+                return@launch
+            }
+            val (mime, ext) = mediaTransferManager.sniffMediaMimeAndExt(resolved, isVideo)
+            val openDir = File(context.cacheDir, "opened_files").apply { mkdirs() }
+            openDir.listFiles()
+                ?.sortedBy { it.lastModified() }
+                ?.dropLast(12)
+                ?.forEach { it.delete() }
+            val filename = "mishmish_${System.currentTimeMillis()}.$ext"
+            val dest = File(openDir, filename)
+            if (!dest.canonicalPath.startsWith(openDir.canonicalPath + File.separator)) {
+                _notices.tryEmit("Couldn't share media")
+                return@launch
+            }
+            try {
+                resolved.copyTo(dest, overwrite = true)
+            } catch (_: Exception) {
+                _notices.tryEmit("Couldn't share media")
+                return@launch
+            }
+            if (liveSession !== session) {
+                dest.delete()
+                return@launch
+            }
+            val uri = try {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dest)
+            } catch (e: Exception) {
+                Log.w(TAG, "FileProvider URI failed for share: ${e.message}")
+                dest.delete()
+                _notices.tryEmit("Couldn't share media")
+                return@launch
+            }
+            withContext(Dispatchers.Main) {
+                if (liveSession !== session) return@withContext
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = mime
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val chooser = Intent.createChooser(shareIntent, "Share media").apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                try {
+                    context.startActivity(chooser)
+                } catch (_: Exception) {
+                    _notices.tryEmit("No app found to share this media")
+                }
+            }
+        }
+    }
+
+    /**
+     * Forwards a message into [targetRoomId]. Encrypted media is decrypted and re-uploaded fresh
+     * to the target room so per-file encryption keys are never reused across rooms.
+     */
+    fun forwardMessage(targetRoomId: String, row: TimelineRowUi) {
+        val targetName = _rooms.value.find { it.roomId == targetRoomId }?.displayName ?: "chat"
+        if (liveSession == null) {
+            val flow = timelines.getOrPut(targetRoomId) { MutableStateFlow(seedTimeline(targetRoomId)) }
+            val copy = row.copy(
+                stableId = "local:${UUID.randomUUID()}",
+                eventId = null,
+                senderName = "You",
+                isOwn = true,
+                timeLabel = "now",
+                sendState = SendStateUi.Sent,
+                showSenderHeader = false,
+                replyTo = null,
+                reactions = persistentListOf(),
+            )
+            flow.update { list -> (listOf(copy) + list).toImmutableList() }
+            _notices.tryEmit("Forwarded to $targetName")
+            return
+        }
+
+        launchWithSession(noticeOnError = "Couldn't forward message", logOp = "forwardMessage") { session ->
+            when (val c = row.content) {
+                is MessageContentUi.Text -> {
+                    val body = c.plainBody.trim()
+                    if (body.isEmpty() ||
+                        body == "Message deleted" ||
+                        body.startsWith("Unable to decrypt") ||
+                        body == "Unencrypted media blocked in this private chat"
+                    ) {
+                        return@launchWithSession
+                    }
+                    session.sendText(targetRoomId, body, null)
+                }
+
+                is MessageContentUi.MediaAlbum -> {
+                    if (c.items.isEmpty()) return@launchWithSession
+                    var sentAny = false
+                    for (item in c.items) {
+                        if (!item.mxcUri.startsWith("mxc://")) continue
+                        val resolved = resolveMediaFile(
+                            MatrixMediaRequest(
+                                mxcUri = item.mxcUri,
+                                encryptedFileJson = item.encryptedFileJson,
+                                isThumbnail = false,
+                            ),
+                        ) ?: continue
+                        if (liveSession !== session) return@launchWithSession
+                        val (mime, ext) = mediaTransferManager.sniffMediaMimeAndExt(resolved, item.isVideo)
+                        session.sendAttachmentFile(
+                            roomId = targetRoomId,
+                            filePath = resolved.absolutePath,
+                            mimeType = mime,
+                            caption = item.caption,
+                            displayFilename = "media_${System.currentTimeMillis()}_fwd.$ext",
+                        )
+                        sentAny = true
+                    }
+                    if (!sentAny) {
+                        if (liveSession === session) _notices.tryEmit("Couldn't download media to forward")
+                        return@launchWithSession
+                    }
+                }
+
+                is MessageContentUi.FileAttachment -> {
+                    val resolved = resolveMediaFile(
+                        MatrixMediaRequest(
+                            mxcUri = c.mxcUri,
+                            encryptedFileJson = c.encryptedFileJson,
+                            isThumbnail = false,
+                        ),
+                    )
+                    if (liveSession !== session) return@launchWithSession
+                    if (resolved == null || !resolved.exists()) {
+                        _notices.tryEmit("Couldn't download file to forward")
+                        return@launchWithSession
+                    }
+                    session.sendAttachmentFile(
+                        roomId = targetRoomId,
+                        filePath = resolved.absolutePath,
+                        mimeType = c.mimeType.ifBlank { "application/octet-stream" },
+                        caption = null,
+                        displayFilename = c.filename,
+                    )
+                }
+
+                is MessageContentUi.VoiceNote -> {
+                    val resolved = resolveMediaFile(
+                        MatrixMediaRequest(
+                            mxcUri = c.mxcUri,
+                            encryptedFileJson = c.encryptedFileJson,
+                            isThumbnail = false,
+                        ),
+                    )
+                    if (liveSession !== session) return@launchWithSession
+                    if (resolved == null || !resolved.exists()) {
+                        _notices.tryEmit("Couldn't download voice note to forward")
+                        return@launchWithSession
+                    }
+                    val (audioMime, audioExt) = mediaTransferManager.sniffAudioMimeAndExt(resolved)
+                    val ctx = appContext ?: return@launchWithSession
+                    val tempDir = File(ctx.cacheDir, "outgoing_media").apply { mkdirs() }
+                    val stagedVoice = File(
+                        tempDir,
+                        "voice_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.$audioExt",
+                    )
+                    try {
+                        resolved.copyTo(stagedVoice, overwrite = true)
+                        val durationMs = parseDurationLabelMs(c.durationLabel)
+                        val waveBytes = ByteArray(c.waveform.size) { i -> c.waveform[i].coerceIn(5, 100).toByte() }
+                        session.sendVoiceNoteFile(
+                            roomId = targetRoomId,
+                            filePath = stagedVoice.absolutePath,
+                            mimeType = audioMime,
+                            durationMs = durationMs.toULong(),
+                            waveform = waveBytes,
+                        )
+                    } finally {
+                        stagedVoice.delete()
+                    }
+                }
+
+                is MessageContentUi.VideoNote -> {
+                    val resolved = resolveMediaFile(
+                        MatrixMediaRequest(
+                            mxcUri = c.mxcUri,
+                            encryptedFileJson = c.encryptedFileJson,
+                            isThumbnail = false,
+                        ),
+                    )
+                    if (liveSession !== session) return@launchWithSession
+                    if (resolved == null || !resolved.exists()) {
+                        _notices.tryEmit("Couldn't download video to forward")
+                        return@launchWithSession
+                    }
+                    val (mime, ext) = mediaTransferManager.sniffMediaMimeAndExt(resolved, isVideoHint = true)
+                    session.sendAttachmentFile(
+                        roomId = targetRoomId,
+                        filePath = resolved.absolutePath,
+                        mimeType = mime,
+                        caption = null,
+                        displayFilename = "media_${System.currentTimeMillis()}_fwd.$ext",
+                    )
+                }
+
+                is MessageContentUi.Sticker -> {
+                    if (c.mxcUri.startsWith("mxc://")) {
+                        val resolved = resolveMediaFile(
+                            MatrixMediaRequest(
+                                mxcUri = c.mxcUri,
+                                encryptedFileJson = c.encryptedFileJson,
+                                isThumbnail = false,
+                            ),
+                        )
+                        if (liveSession !== session) return@launchWithSession
+                        if (resolved == null || !resolved.exists()) {
+                            _notices.tryEmit("Couldn't download sticker to forward")
+                            return@launchWithSession
+                        }
+                        session.sendStickerFile(
+                            roomId = targetRoomId,
+                            body = c.shortcode.ifBlank { c.emoji },
+                            filePath = resolved.absolutePath,
+                            mimeType = c.mimeType.ifBlank { "image/png" },
+                            width = 512u,
+                            height = 512u,
+                        )
+                    } else {
+                        session.sendText(targetRoomId, c.emoji, null)
+                    }
+                }
+            }
+            if (liveSession === session) {
+                _notices.tryEmit("Forwarded to $targetName")
+            }
+        }
+    }
+
+    private fun parseDurationLabelMs(label: String): Long {
+        val parts = label.trim().split(":")
+        val secs = if (parts.size == 2) {
+            (parts[0].toLongOrNull() ?: 0L) * 60L + (parts[1].toLongOrNull() ?: 0L)
+        } else {
+            1L
+        }
+        return (secs * 1_000L).coerceAtLeast(1_000L)
+    }
+
+    /**
+     * Resolves and decrypts an encrypted Matrix file attachment into an app-private cache copy,
+     * then opens it via `FileProvider` with read-only URI permission.
+     */
+    fun openFileAttachment(context: Context, attachment: MessageContentUi.FileAttachment) {
+        val session = liveSession ?: return
+        val safeName = attachment.filename
+            .trim()
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("[^a-zA-Z0-9._ -]"), "_")
+            .trim()
+            .takeIf { it.isNotEmpty() && it != "." && it != ".." }
+            ?.take(120)
+            ?: "attachment"
+        val ext = safeName.substringAfterLast('.', "")
+            .takeIf { safeName.contains('.') }
+            ?.lowercase(Locale.ROOT)
+            .orEmpty()
+        val declaredMime = attachment.mimeType.trim().lowercase(Locale.ROOT).substringBefore(';').trim()
+        val derivedMime = if (ext.isNotEmpty()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.lowercase(Locale.ROOT)
+        } else {
+            null
+        }
+        if (ext in BLOCKED_OPEN_EXTENSIONS ||
+            declaredMime in BLOCKED_OPEN_MIME_TYPES ||
+            (derivedMime != null && derivedMime in BLOCKED_OPEN_MIME_TYPES)
+        ) {
+            _notices.tryEmit("This file type can't be opened directly")
+            return
+        }
+        val safeMime = when {
+            !derivedMime.isNullOrBlank() -> derivedMime
+            declaredMime.isNotBlank() && declaredMime != "*/*" && !declaredMime.endsWith("/*") -> declaredMime
+            else -> "application/octet-stream"
+        }
+
+        scope.launch {
+            val resolved = resolveMediaFile(
+                MatrixMediaRequest(
+                    mxcUri = attachment.mxcUri,
+                    encryptedFileJson = attachment.encryptedFileJson,
+                    isThumbnail = false,
+                ),
+            )
+            if (liveSession !== session) return@launch
+            if (resolved == null || !resolved.exists()) {
+                _notices.tryEmit("Couldn't download file")
+                return@launch
+            }
+            val openDir = File(context.cacheDir, "opened_files").apply { mkdirs() }
+            // Keep opened_files bounded so viewing many files never balloons cache
+            openDir.listFiles()
+                ?.sortedBy { it.lastModified() }
+                ?.dropLast(12)
+                ?.forEach { it.delete() }
+            val dest = File(openDir, "${System.currentTimeMillis()}_$safeName")
+            val canonicalDir = openDir.canonicalPath
+            if (!dest.canonicalPath.startsWith(canonicalDir + File.separator)) {
+                _notices.tryEmit("Couldn't open file")
+                return@launch
+            }
+            try {
+                resolved.copyTo(dest, overwrite = true)
+            } catch (_: Exception) {
+                _notices.tryEmit("Couldn't open file")
+                return@launch
+            }
+            if (liveSession !== session) {
+                dest.delete()
+                return@launch
+            }
+            val uri = try {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dest)
+            } catch (e: Exception) {
+                Log.w(TAG, "FileProvider URI failed: ${e.message}")
+                dest.delete()
+                _notices.tryEmit("Couldn't open file")
+                return@launch
+            }
+            withContext(Dispatchers.Main) {
+                if (liveSession !== session) return@withContext
+                val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, safeMime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val chooser = Intent.createChooser(viewIntent, safeName).apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                try {
+                    context.startActivity(chooser)
+                } catch (_: Exception) {
+                    _notices.tryEmit("No app found to open $safeName")
+                }
             }
         }
     }
@@ -1867,5 +2615,20 @@ class ChatRepository(context: Context? = null) {
     private companion object {
         const val TAG = "ChatSync"
         const val PUSH_APP_ID = "sh.mishmi.app"
+        const val MAX_LOTTIE_STICKER_BYTES = 512L * 1024L
+        const val MAX_LOTTIE_CACHE_ENTRIES = 32
+        const val MAX_LOTTIE_CACHE_CHARS = 3_000_000L // ~6 MiB UTF-16 RAM cap
+        const val HEX_CHARS = "0123456789abcdef"
+        val BLOCKED_OPEN_EXTENSIONS = setOf(
+            "apk", "apks", "xapk", "aab", "dex", "jar", "html", "htm", "xhtml", "svg",
+        )
+        val BLOCKED_OPEN_MIME_TYPES = setOf(
+            "application/vnd.android.package-archive",
+            "application/vnd.android.dex",
+            "application/java-archive",
+            "text/html",
+            "application/xhtml+xml",
+            "image/svg+xml",
+        )
     }
 }

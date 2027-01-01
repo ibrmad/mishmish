@@ -34,4 +34,5 @@ dependencies {
     api(libs.phosphor.icons)
     api(libs.haze)
     api(libs.kotlinx.collections.immutable)
+    implementation(libs.coil.compose)
 }

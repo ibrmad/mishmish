@@ -92,6 +92,16 @@ class SecureSessionStore(context: Context) {
 
     fun loadPushEnabled(): Boolean = prefs.getBoolean(KEY_PUSH_ENABLED, true)
 
+    fun saveCallHistoryJson(json: String) {
+        if (json.isBlank()) {
+            prefs.edit().remove(KEY_CALL_HISTORY).commit()
+        } else {
+            writeEncrypted(KEY_CALL_HISTORY, json)
+        }
+    }
+
+    fun loadCallHistoryJson(): String? = readDecrypted(KEY_CALL_HISTORY)
+
     fun clearSession() {
         prefs.edit()
             .remove(KEY_SESSION_JSON)
@@ -99,6 +109,7 @@ class SecureSessionStore(context: Context) {
             .remove(KEY_MUTED_ROOMS)
             .remove(KEY_PUSH_ENDPOINT)
             .remove(KEY_PUSH_GATEWAY)
+            .remove(KEY_CALL_HISTORY)
             .commit()
     }
 
@@ -111,6 +122,7 @@ class SecureSessionStore(context: Context) {
             .remove(KEY_MUTED_ROOMS)
             .remove(KEY_PUSH_ENDPOINT)
             .remove(KEY_PUSH_GATEWAY)
+            .remove(KEY_CALL_HISTORY)
             .commit()
         File(appContext.filesDir, "matrix_core").deleteRecursively()
         SENSITIVE_CACHE_DIRS.forEach { dirName ->
@@ -196,11 +208,14 @@ class SecureSessionStore(context: Context) {
         const val KEY_PUSH_ENDPOINT = "push_endpoint_v1"
         const val KEY_PUSH_GATEWAY = "push_gateway_v1"
         const val KEY_PUSH_ENABLED = "push_enabled_v1"
+        const val KEY_CALL_HISTORY = "call_history_v1"
         val SENSITIVE_CACHE_DIRS = listOf(
             "video_thumbs",
             "coil_image_cache",
             "custom_stickers",
             "outgoing_media",
+            "opened_files",
+            "camera_captures",
             "rendered_stickers",
             "voice_notes",
             "voice_recordings",

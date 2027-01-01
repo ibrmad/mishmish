@@ -21,7 +21,10 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import com.adamglin.PhosphorIcons
 import com.adamglin.phosphoricons.Bold
+import com.adamglin.phosphoricons.Regular
 import com.adamglin.phosphoricons.bold.X
+import com.adamglin.phosphoricons.regular.DownloadSimple
+import com.adamglin.phosphoricons.regular.ShareNetwork
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -66,6 +69,8 @@ data class HeroPhotoPayload(
 @Composable
 fun HeroMediaViewer(
     photo: HeroPhotoPayload,
+    onSave: () -> Unit = {},
+    onShare: () -> Unit = {},
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -221,27 +226,25 @@ fun HeroMediaViewer(
                 )
             }
 
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .tactileClickable(onClick = ::dismissSmoothly, pressedScale = 0.88f),
-                contentAlignment = Alignment.Center,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.14f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = PhosphorIcons.Bold.X,
-                        contentDescription = "Close photo",
-                        tint = Color(0xFFFAF7F2),
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
+                ViewerHeaderActionButton(
+                    icon = PhosphorIcons.Regular.DownloadSimple,
+                    contentDescription = "Save photo to gallery",
+                    onClick = onSave,
+                )
+                ViewerHeaderActionButton(
+                    icon = PhosphorIcons.Regular.ShareNetwork,
+                    contentDescription = "Share photo",
+                    onClick = onShare,
+                )
+                ViewerHeaderActionButton(
+                    icon = PhosphorIcons.Bold.X,
+                    contentDescription = "Close photo",
+                    onClick = ::dismissSmoothly,
+                )
             }
         }
 
@@ -258,5 +261,35 @@ fun HeroMediaViewer(
                     alpha = if (zoomScale.value > 1.05f) 0f else (entrance.value * (1f - dragFraction * 2f)).coerceIn(0f, 1f)
                 },
         )
+    }
+}
+
+@Composable
+internal fun ViewerHeaderActionButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .tactileClickable(onClick = onClick, pressedScale = 0.88f),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = Color(0xFFFAF7F2),
+                modifier = Modifier.size(19.dp),
+            )
+        }
     }
 }

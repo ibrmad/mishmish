@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -61,6 +62,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.chatMotionSpec
@@ -73,10 +75,12 @@ import dev.chat.core.rust.model.TimelineRowUi
 import dev.chat.core.rust.repo.ChatRepository
 import dev.chat.feature.timeline.audio.VoicePlaybackController
 import dev.chat.feature.timeline.audio.VoiceRecorderController
+import dev.chat.feature.timeline.components.ForwardTargetBottomSheet
 import dev.chat.feature.timeline.components.HeroMediaViewer
 import dev.chat.feature.timeline.components.HeroPhotoPayload
 import dev.chat.feature.timeline.components.HeroVideoPayload
 import dev.chat.feature.timeline.components.HeroVideoPlayer
+import dev.chat.feature.timeline.components.MediaSendPreviewSheet
 import dev.chat.feature.timeline.components.MessageActionSheet
 import dev.chat.feature.timeline.components.MessageComposer
 import dev.chat.feature.timeline.components.RoomInfoScreen
@@ -84,9 +88,18 @@ import dev.chat.feature.timeline.components.TimelineBubbleRow
 import dev.chat.feature.timeline.components.TimelineJumpToLatestPill
 import dev.chat.feature.timeline.components.TimelineTopBar
 import dev.chat.feature.timeline.components.previewSnippet
+import java.io.File
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private val TimelineHeaderHeight = 64.dp
+
+private fun TimelineRowUi.matchesTargetEventId(targetId: String): Boolean {
+    if (eventId == targetId || stableId == targetId) return true
+    val album = content as? MessageContentUi.MediaAlbum ?: return false
+    return album.items.any { it.eventId == targetId }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -102,6 +115,7 @@ fun TimelineScreen(
 ) {
     val rows by remember(room.roomId) { repository.observeTimeline(room.roomId) }
         .collectAsStateWithLifecycle()
+    val allRooms by repository.rooms.collectAsStateWithLifecycle()
     val stickerPacks by repository.stickerPacks.collectAsStateWithLifecycle()
     val syncStatus by repository.syncStatus.collectAsStateWithLifecycle()
     val typingByRoom by repository.typingByRoom.collectAsStateWithLifecycle()
@@ -189,8 +203,108 @@ fun TimelineScreen(
         if (nearOldestItem) repository.paginateOlderMessages(room.roomId)
     }
 
+    var pendingMediaPreviewUris by remember(room.roomId) { mutableStateOf<List<Uri>>(emptyList()) }
+    var pendingCameraPath by rememberSaveable(room.roomId) { mutableStateOf<String?>(null) }
+    var previewCameraPath by rememberSaveable(room.roomId) { mutableStateOf<String?>(null) }
+    var pendingCameraVideoRequest by rememberSaveable(room.roomId) { mutableStateOf<Boolean?>(null) }
+
+    DisposableEffect(room.roomId) {
+        onDispose {
+            val isConfigChange = (context as? android.app.Activity)?.isChangingConfigurations == true
+            if (!isConfigChange) {
+                // Delete unsent camera capture preview file when leaving this chat
+                previewCameraPath?.let { path -> File(path).delete() }
+            }
+        }
+    }
+
     val mediaPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia(),
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 8),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            previewCameraPath?.let { File(it).delete() }
+            previewCameraPath = null
+            pendingMediaPreviewUris = uris
+        }
+    }
+
+    fun handleCameraCaptureResult(success: Boolean) {
+        val path = pendingCameraPath
+        pendingCameraPath = null
+        val file = path?.let(::File)
+        if (success && file != null && file.exists() && file.length() > 0L) {
+            val uri = try {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            } catch (_: Exception) {
+                file.delete()
+                null
+            }
+            if (uri != null) {
+                previewCameraPath?.let { File(it).delete() }
+                previewCameraPath = file.absolutePath
+                pendingMediaPreviewUris = listOf(uri)
+            }
+        } else {
+            file?.delete()
+        }
+    }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture(),
+    ) { success -> handleCameraCaptureResult(success) }
+
+    val captureVideoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CaptureVideo(),
+    ) { success -> handleCameraCaptureResult(success) }
+
+    fun launchCameraCapture(isVideo: Boolean) {
+        val target = repository.createCameraCaptureTarget(context, isVideo)
+        if (target == null) {
+            repository.emitNoticeMessage("Couldn't open camera")
+            return
+        }
+        pendingCameraPath?.let { File(it).delete() }
+        pendingCameraPath = target.first.absolutePath
+        try {
+            if (isVideo) {
+                captureVideoLauncher.launch(target.second)
+            } else {
+                takePictureLauncher.launch(target.second)
+            }
+        } catch (_: Exception) {
+            target.first.delete()
+            pendingCameraPath = null
+            repository.emitNoticeMessage("No camera app available")
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val isVideo = pendingCameraVideoRequest
+        pendingCameraVideoRequest = null
+        if (granted && isVideo != null) {
+            launchCameraCapture(isVideo)
+        } else if (!granted) {
+            repository.emitNoticeMessage("Camera permission is needed to capture media")
+        }
+    }
+
+    fun requestCameraAndCapture(isVideo: Boolean) {
+        val hasCamera = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasCamera) {
+            launchCameraCapture(isVideo)
+        } else {
+            pendingCameraVideoRequest = isVideo
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
             repository.sendMediaUri(context, room.roomId, uri)
@@ -208,6 +322,7 @@ fun TimelineScreen(
     var replyTarget by remember(room.roomId) { mutableStateOf<ReplyPreviewUi?>(null) }
     var editTarget by remember(room.roomId) { mutableStateOf<Pair<String, String>?>(null) }
     var actionMenuRow by remember(room.roomId) { mutableStateOf<TimelineRowUi?>(null) }
+    var forwardTargetRow by remember(room.roomId) { mutableStateOf<TimelineRowUi?>(null) }
     var activeHeroPhoto by remember(room.roomId) { mutableStateOf<HeroPhotoPayload?>(null) }
     var activeHeroVideo by remember(room.roomId) { mutableStateOf<HeroVideoPayload?>(null) }
     var showRoomInfo by rememberSaveable(room.roomId) { mutableStateOf(false) }
@@ -220,6 +335,17 @@ fun TimelineScreen(
     var activeMatchCursor by remember(room.roomId) { mutableIntStateOf(0) }
     var externalHighlightId by remember(room.roomId, initialHighlightEventId) {
         mutableStateOf(initialHighlightEventId)
+    }
+    var consumedInitialHighlight by remember(room.roomId, initialHighlightEventId) {
+        mutableStateOf(false)
+    }
+
+    LaunchedEffect(externalHighlightId) {
+        val current = externalHighlightId ?: return@LaunchedEffect
+        delay(1_800L)
+        if (externalHighlightId == current) {
+            externalHighlightId = null
+        }
     }
 
     BackHandler(enabled = isSearchOpen || stickerDrawerOpen) {
@@ -275,8 +401,10 @@ fun TimelineScreen(
 
     LaunchedEffect(initialHighlightEventId, rows.size) {
         val target = initialHighlightEventId ?: return@LaunchedEffect
-        val idx = rows.indexOfFirst { it.eventId == target || it.stableId == target }
+        if (consumedInitialHighlight) return@LaunchedEffect
+        val idx = rows.indexOfFirst { it.matchesTargetEventId(target) }
         if (idx >= 0) {
+            consumedInitialHighlight = true
             externalHighlightId = target
             listState.animateScrollToItem(idx)
         }
@@ -383,7 +511,7 @@ fun TimelineScreen(
                                 groupedWithPrevious = groupedWithPrevious,
                                 groupedWithNext = groupedWithNext,
                                 highlighted = activeHighlightKey != null &&
-                                    (row.eventId == activeHighlightKey || row.stableId == activeHighlightKey),
+                                    row.matchesTargetEventId(activeHighlightKey),
                                 playbackState = playbackState,
                                 onToggleVoicePlay = { stableId, mxcUri, encryptedFileJson ->
                                     playbackController.togglePlay(
@@ -394,6 +522,7 @@ fun TimelineScreen(
                                     )
                                 },
                                 onSeekVoice = playbackController::seekTo,
+                                onCycleVoiceSpeed = playbackController::cycleSpeed,
                                 onPhotoClick = { item ->
                                     if (item.mxcUri.startsWith("mxc://")) {
                                         if (item.isVideo) {
@@ -413,6 +542,9 @@ fun TimelineScreen(
                                         }
                                     }
                                 },
+                                onFileClick = { attachment ->
+                                    repository.openFileAttachment(context, attachment)
+                                },
                                 onVideoNoteClick = { mxcUri, encryptedFileJson ->
                                     if (mxcUri.startsWith("mxc://")) {
                                         activeHeroVideo = HeroVideoPayload(
@@ -424,6 +556,7 @@ fun TimelineScreen(
                                     }
                                 },
                                 resolveVideoThumbnailFile = repository::resolveVideoThumbnailFile,
+                                resolveLottieStickerJson = repository::resolveLottieStickerJson,
                                 onReply = {
                                     editTarget = null
                                     replyTarget = ReplyPreviewUi(
@@ -431,6 +564,17 @@ fun TimelineScreen(
                                         senderName = row.senderName,
                                         snippet = row.previewSnippet(),
                                     )
+                                },
+                                onReplyQuoteClick = { targetEventId ->
+                                    val targetIdx = rows.indexOfFirst { it.matchesTargetEventId(targetEventId) }
+                                    if (targetIdx >= 0) {
+                                        externalHighlightId = targetEventId
+                                        scope.launch {
+                                            listState.animateScrollToItem(targetIdx)
+                                        }
+                                    } else {
+                                        repository.emitNoticeMessage("Original message is earlier in history")
+                                    }
                                 },
                                 onDoubleTapReact = {
                                     repository.toggleReaction(room.roomId, row.eventId ?: row.stableId, "❤️")
@@ -582,6 +726,11 @@ fun TimelineScreen(
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
                     )
                 },
+                onTakePhoto = { requestCameraAndCapture(isVideo = false) },
+                onRecordVideo = { requestCameraAndCapture(isVideo = true) },
+                onPickFile = {
+                    filePickerLauncher.launch(arrayOf("*/*"))
+                },
             )
 
             AnimatedVisibility(
@@ -623,6 +772,7 @@ fun TimelineScreen(
                     },
                     onCreateCustomPack = repository::createCustomStickerPack,
                     onRemoveCustomSticker = repository::removeCustomSticker,
+                    resolveLottieStickerJson = repository::resolveLottieStickerJson,
                 )
             }
         }
@@ -671,6 +821,22 @@ fun TimelineScreen(
         activeHeroPhoto?.let { photo ->
             HeroMediaViewer(
                 photo = photo,
+                onSave = {
+                    repository.saveMediaToGallery(
+                        context = context,
+                        mxcUri = photo.mxcUri,
+                        encryptedFileJson = photo.encryptedFileJson,
+                        isVideo = false,
+                    )
+                },
+                onShare = {
+                    repository.shareMediaFile(
+                        context = context,
+                        mxcUri = photo.mxcUri,
+                        encryptedFileJson = photo.encryptedFileJson,
+                        isVideo = false,
+                    )
+                },
                 onDismiss = { activeHeroPhoto = null },
             )
         }
@@ -679,7 +845,55 @@ fun TimelineScreen(
             HeroVideoPlayer(
                 video = video,
                 resolveMediaFile = repository::resolveMediaFile,
+                onSave = {
+                    repository.saveMediaToGallery(
+                        context = context,
+                        mxcUri = video.mxcUri,
+                        encryptedFileJson = video.encryptedFileJson,
+                        isVideo = true,
+                    )
+                },
+                onShare = {
+                    repository.shareMediaFile(
+                        context = context,
+                        mxcUri = video.mxcUri,
+                        encryptedFileJson = video.encryptedFileJson,
+                        isVideo = true,
+                    )
+                },
                 onDismiss = { activeHeroVideo = null },
+            )
+        }
+
+        if (pendingMediaPreviewUris.isNotEmpty()) {
+            MediaSendPreviewSheet(
+                uris = pendingMediaPreviewUris.toImmutableList(),
+                onRemoveAt = { idx ->
+                    val next = pendingMediaPreviewUris.filterIndexed { i, _ -> i != idx }
+                    pendingMediaPreviewUris = next
+                    if (next.isEmpty()) {
+                        previewCameraPath?.let { File(it).delete() }
+                        previewCameraPath = null
+                    }
+                },
+                onSend = { urisToSend, caption ->
+                    val cleanup = previewCameraPath?.let { listOf(File(it)) }.orEmpty()
+                    pendingMediaPreviewUris = emptyList()
+                    previewCameraPath = null
+                    repository.sendMediaUris(
+                        context = context,
+                        roomId = room.roomId,
+                        uris = urisToSend,
+                        caption = caption,
+                        cleanupFiles = cleanup,
+                    )
+                    pendingAutoScroll++
+                },
+                onDismiss = {
+                    pendingMediaPreviewUris = emptyList()
+                    previewCameraPath?.let { File(it).delete() }
+                    previewCameraPath = null
+                },
             )
         }
 
@@ -702,6 +916,9 @@ fun TimelineScreen(
                         snippet = selectedRow.previewSnippet(),
                     )
                 },
+                onForward = {
+                    forwardTargetRow = selectedRow
+                },
                 onCopy = { text ->
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     clipboard.setPrimaryClip(ClipData.newPlainText("Message", text))
@@ -714,6 +931,19 @@ fun TimelineScreen(
                 onDelete = { eventId ->
                     repository.deleteMessage(room.roomId, eventId)
                 },
+            )
+        }
+
+        forwardTargetRow?.let { rowToForward ->
+            ForwardTargetBottomSheet(
+                row = rowToForward,
+                currentRoomId = room.roomId,
+                rooms = allRooms,
+                onSelectRoom = { targetRoom ->
+                    forwardTargetRow = null
+                    repository.forwardMessage(targetRoom.roomId, rowToForward)
+                },
+                onDismiss = { forwardTargetRow = null },
             )
         }
     }

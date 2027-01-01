@@ -22,6 +22,7 @@ import com.adamglin.PhosphorIcons
 import com.adamglin.phosphoricons.Bold
 import com.adamglin.phosphoricons.Regular
 import com.adamglin.phosphoricons.bold.ArrowBendUpLeft
+import com.adamglin.phosphoricons.bold.ArrowBendUpRight
 import com.adamglin.phosphoricons.regular.Copy
 import com.adamglin.phosphoricons.regular.PencilSimple
 import com.adamglin.phosphoricons.regular.Trash
@@ -62,6 +63,7 @@ fun MessageActionSheet(
     onDismiss: () -> Unit,
     onReact: (String) -> Unit,
     onReply: () -> Unit,
+    onForward: () -> Unit = {},
     onCopy: (String) -> Unit,
     onEdit: (eventId: String, currentText: String) -> Unit,
     onDelete: (eventId: String) -> Unit,
@@ -69,6 +71,11 @@ fun MessageActionSheet(
     val palette = LocalChatPalette.current
     val textContent = row.content as? MessageContentUi.Text
     val serverEventId = row.eventId?.takeIf { it.startsWith("$") }
+    val canForward = textContent == null ||
+        (textContent.plainBody.isNotBlank() &&
+            textContent.plainBody != "Message deleted" &&
+            !textContent.plainBody.startsWith("Unable to decrypt") &&
+            textContent.plainBody != "Unencrypted media blocked in this private chat")
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -158,6 +165,22 @@ fun MessageActionSheet(
                             onDismiss()
                         },
                     )
+
+                    if (canForward) {
+                        HorizontalDivider(
+                            color = palette.divider,
+                            thickness = 1.dp,
+                            modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                        )
+                        ActionSheetRow(
+                            icon = PhosphorIcons.Bold.ArrowBendUpRight,
+                            label = "Forward",
+                            onClick = {
+                                onForward()
+                                onDismiss()
+                            },
+                        )
+                    }
 
                     if (textContent != null && textContent.plainBody.isNotBlank()) {
                         HorizontalDivider(

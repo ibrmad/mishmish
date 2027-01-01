@@ -72,6 +72,7 @@ import dev.chat.core.rust.media.MatrixMediaRequest
 import dev.chat.core.rust.model.StickerPackUi
 import dev.chat.core.rust.model.StickerShape
 import dev.chat.core.rust.model.StickerUi
+import dev.chat.feature.timeline.components.LottieStickerView
 import kotlinx.collections.immutable.ImmutableList
 
 @Composable
@@ -82,6 +83,7 @@ fun StickerDrawer(
     onAddCustomSticker: (packId: String, packName: String, emoji: String, label: String, uri: Uri, shape: StickerShape) -> Unit = { _, _, _, _, _, _ -> },
     onCreateCustomPack: (displayName: String, iconEmoji: String) -> Unit = { _, _ -> },
     onRemoveCustomSticker: (packId: String, shortcode: String) -> Unit = { _, _ -> },
+    resolveLottieStickerJson: (suspend (MatrixMediaRequest) -> String?)? = null,
     modifier: Modifier = Modifier,
 ) {
     var selectedPackIdx by remember { mutableIntStateOf(0) }
@@ -335,7 +337,19 @@ fun StickerDrawer(
                             modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            if (imageModel != null) {
+                            val isLottie = sticker.mimeType.equals("application/x-tgsticker", ignoreCase = true) ||
+                                sticker.mimeType.equals("application/lottie+json", ignoreCase = true)
+                            if (isLottie && imageModel is MatrixMediaRequest && resolveLottieStickerJson != null) {
+                                LottieStickerView(
+                                    request = imageModel,
+                                    fallbackEmoji = sticker.emoji,
+                                    resolveLottieStickerJson = resolveLottieStickerJson,
+                                    fallbackFontSize = 32.sp,
+                                    modifier = Modifier
+                                        .size(54.dp)
+                                        .clip(RoundedCornerShape(10.dp)),
+                                )
+                            } else if (imageModel != null) {
                                 AsyncImage(
                                     model = imageModel,
                                     contentDescription = sticker.label,

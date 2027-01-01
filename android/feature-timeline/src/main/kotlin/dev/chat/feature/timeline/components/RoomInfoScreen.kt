@@ -1,6 +1,14 @@
 package dev.chat.feature.timeline.components
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -40,6 +48,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,7 +66,11 @@ import com.adamglin.phosphoricons.fill.Phone
 import com.adamglin.phosphoricons.fill.Play
 import com.adamglin.phosphoricons.fill.PushPin
 import com.adamglin.phosphoricons.fill.VideoCamera
+import com.adamglin.phosphoricons.regular.Camera
+import com.adamglin.phosphoricons.regular.Copy
+import com.adamglin.phosphoricons.regular.Link
 import com.adamglin.phosphoricons.regular.PencilSimple
+import com.adamglin.phosphoricons.regular.ShareNetwork
 import com.adamglin.phosphoricons.regular.SignOut
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chat.core.design.components.IconMedallion
@@ -68,6 +81,7 @@ import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
 import dev.chat.core.rust.media.MatrixMediaRequest
+import dev.chat.core.rust.media.matrixAvatarRequest
 import dev.chat.core.rust.model.MediaAlbumItemUi
 import dev.chat.core.rust.model.MessageContentUi
 import dev.chat.core.rust.model.RoomDetailsUi
@@ -99,6 +113,7 @@ fun RoomInfoScreen(
 ) {
     BackHandler(onBack = onBack)
     val palette = LocalChatPalette.current
+    val context = LocalContext.current
 
     var details by remember(room.roomId) { mutableStateOf<RoomDetailsUi?>(null) }
     var reloadNonce by remember(room.roomId) { mutableIntStateOf(0) }
@@ -106,6 +121,17 @@ fun RoomInfoScreen(
     var showEditDialog by remember { mutableStateOf(false) }
     var showInviteDialog by remember { mutableStateOf(false) }
     var showLeaveDialog by remember { mutableStateOf(false) }
+    var selectedMemberForAction by remember { mutableStateOf<RoomMemberUi?>(null) }
+
+    val roomAvatarPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            repository.uploadRoomAvatar(context, room.roomId, uri) {
+                reloadNonce++
+            }
+        }
+    }
 
     LaunchedEffect(activeVerification?.stage) {
         if (activeVerification?.stage == VerificationStageUi.Done) {
@@ -137,6 +163,10 @@ fun RoomInfoScreen(
     val isMuted = room.isMuted
     val displayTitle = details?.displayName ?: room.displayName
     val displayTopic = details?.topic
+    val selfPowerLevel = remember(details) {
+        details?.members?.find { it.isSelf }?.powerLevel ?: 0L
+    }
+    val canEditGroup = !room.isDirect && selfPowerLevel >= 50L
 
     Box(
         modifier = modifier
@@ -166,7 +196,7 @@ fun RoomInfoScreen(
                         iconSize = 19.dp,
                         onClick = onBack,
                     )
-                    if (!room.isDirect) {
+                    if (canEditGroup) {
                         IconMedallion(
                             icon = PhosphorIcons.Regular.PencilSimple,
                             contentDescription = "Edit group",
@@ -187,11 +217,47 @@ fun RoomInfoScreen(
                         .padding(vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    TactileAvatar(
-                        seedKey = room.roomId,
-                        displayName = displayTitle,
-                        size = 86.dp,
-                    )
+                    val roomAvatarMxc = details?.avatarMxc ?: room.avatarMxc
+                    Box(
+                        modifier = if (canEditGroup) {
+                            Modifier.tactileClickable(
+                                onClick = {
+                                    roomAvatarPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                    )
+                                },
+                                pressedScale = 0.94f,
+                            )
+                        } else {
+                            Modifier
+                        },
+                    ) {
+                        TactileAvatar(
+                            seedKey = room.roomId,
+                            displayName = displayTitle,
+                            avatarModel = matrixAvatarRequest(roomAvatarMxc, sizePx = 280),
+                            size = 86.dp,
+                        )
+                        if (canEditGroup) {
+                            Surface(
+                                shape = CircleShape,
+                                color = palette.cardSurface,
+                                border = BorderStroke(1.dp, palette.cardBorder),
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .size(30.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = PhosphorIcons.Regular.Camera,
+                                        contentDescription = "Change group photo",
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(12.dp))
                     Text(
                         text = displayTitle,
@@ -264,6 +330,76 @@ fun RoomInfoScreen(
                             onClick = { repository.toggleRoomMuted(room.roomId) },
                             modifier = Modifier.weight(1f),
                         )
+                    }
+                }
+            }
+
+            val inviteLink = details?.inviteLink
+            if (!room.isDirect && !inviteLink.isNullOrBlank()) {
+                item(key = "group_invite_link") {
+                    TactileCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            IconMedallion(
+                                icon = PhosphorIcons.Regular.Link,
+                                contentDescription = null,
+                                tint = palette.accentContent,
+                                containerColor = palette.accentSoft,
+                                visualSize = 38.dp,
+                                iconSize = 18.dp,
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Group link",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = inviteLink,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.secondaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            IconMedallion(
+                                icon = PhosphorIcons.Regular.Copy,
+                                contentDescription = "Copy group link",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                containerColor = palette.subtleSurface,
+                                visualSize = 36.dp,
+                                iconSize = 17.dp,
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("Group link", inviteLink))
+                                    repository.emitNoticeMessage("Group link copied")
+                                },
+                            )
+                            IconMedallion(
+                                icon = PhosphorIcons.Regular.ShareNetwork,
+                                contentDescription = "Share group link",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                containerColor = palette.subtleSurface,
+                                visualSize = 36.dp,
+                                iconSize = 17.dp,
+                                onClick = {
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, inviteLink)
+                                    }
+                                    try {
+                                        context.startActivity(Intent.createChooser(shareIntent, "Share group link"))
+                                    } catch (_: Exception) {
+                                        repository.emitNoticeMessage("Couldn't share link")
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -397,6 +533,10 @@ fun RoomInfoScreen(
                         idx == members.lastIndex -> RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp, bottomStart = 20.dp, bottomEnd = 20.dp)
                         else -> RoundedCornerShape(4.dp)
                     }
+                    val canManageMember = !room.isDirect &&
+                        !member.isSelf &&
+                        selfPowerLevel >= 50L &&
+                        selfPowerLevel > member.powerLevel
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = rowShape,
@@ -405,6 +545,11 @@ fun RoomInfoScreen(
                         Column {
                             MemberRowItem(
                                 member = member,
+                                onClick = if (canManageMember) {
+                                    { selectedMemberForAction = member }
+                                } else {
+                                    null
+                                },
                                 onVerifyMember = if (!member.isSelf && !member.isInvited && !member.isVerified) {
                                     { repository.startUserVerification(member.userId) }
                                 } else {
@@ -493,6 +638,32 @@ fun RoomInfoScreen(
             onConfirmLeave = {
                 showLeaveDialog = false
                 repository.leaveRoom(room.roomId, onLeft = onRoomLeft)
+            },
+        )
+    }
+
+    selectedMemberForAction?.let { member ->
+        MemberActionsBottomSheet(
+            member = member,
+            canChangeRole = selfPowerLevel >= 100L && selfPowerLevel > member.powerLevel,
+            onDismiss = { selectedMemberForAction = null },
+            onSetPowerLevel = { nextLevel ->
+                selectedMemberForAction = null
+                repository.setMemberPowerLevel(room.roomId, member.userId, nextLevel) {
+                    reloadNonce++
+                }
+            },
+            onKick = {
+                selectedMemberForAction = null
+                repository.kickMemberFromRoom(room.roomId, member.userId) {
+                    reloadNonce++
+                }
+            },
+            onBan = {
+                selectedMemberForAction = null
+                repository.banMemberFromRoom(room.roomId, member.userId) {
+                    reloadNonce++
+                }
             },
         )
     }
@@ -601,18 +772,27 @@ private fun SharedMediaThumb(
 @Composable
 private fun MemberRowItem(
     member: RoomMemberUi,
+    onClick: (() -> Unit)? = null,
     onVerifyMember: (() -> Unit)? = null,
 ) {
     val palette = LocalChatPalette.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(
+                if (onClick != null) {
+                    Modifier.tactileClickable(onClick = onClick, pressedScale = 0.985f)
+                } else {
+                    Modifier
+                },
+            )
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         TactileAvatar(
             seedKey = member.userId,
             displayName = member.displayName,
+            avatarModel = matrixAvatarRequest(member.avatarMxc),
             size = 42.dp,
         )
         Spacer(Modifier.width(12.dp))

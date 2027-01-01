@@ -103,7 +103,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                             val roomId = intent.getStringExtra(MishmishNotificationManager.EXTRA_CALL_ROOM_ID)
                             withContext(Dispatchers.Main.immediate) {
                                 if (app.telecomCallManager.incomingCall.value?.callId == callId) {
-                                    app.telecomCallManager.dismissIncomingCall()
+                                    app.telecomCallManager.dismissIncomingCall(recordAsMissed = true)
                                 }
                             }
                             MishmishNotificationManager.cancelCallNotification(appContext, callId)

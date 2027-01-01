@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,22 +13,24 @@ use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::events::room::power_levels::UserPowerLevel;
 use matrix_sdk::ruma::events::typing::SyncTypingEvent;
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
+use matrix_sdk::ruma::{Int, OwnedRoomId, OwnedUserId};
 use matrix_sdk::{Client, Room, RoomMemberships, RoomState};
 use matrix_sdk_ui::timeline::{
     LatestEventValue as UiLatestEventValue, MsgLikeKind, RoomExt, TimelineDetails,
     TimelineItemContent,
 };
+use tokio::io::AsyncReadExt;
 use tokio::task::JoinHandle;
 
 use crate::error::{ChatError, ChatResult};
-use crate::models::{DirectoryUser, RoomDetails, RoomMemberInfo, RoomSummary};
+use crate::models::{DirectoryUser, OwnProfile, RoomDetails, RoomMemberInfo, RoomSummary};
 use crate::search::SearchCommand;
 
 use super::LiveMatrixSession;
 
 const MAX_ROOM_DETAILS_MEMBERS: usize = 500;
 const MAX_TYPING_USERS: usize = 20;
+const MAX_AVATAR_UPLOAD_BYTES: usize = 10 * 1024 * 1024; // 10 MiB cap for profile/room avatars
 
 impl LiveMatrixSession {
     /// Creates a new encrypted or unencrypted Matrix room on the homeserver and returns its room ID.
@@ -237,15 +240,116 @@ impl LiveMatrixSession {
             .map(|(_, m)| m)
             .collect();
 
+        let invite_link = if is_direct {
+            None
+        } else {
+            room.matrix_to_permalink()
+                .await
+                .ok()
+                .map(|uri| uri.to_string())
+        };
+
         Ok(RoomDetails {
             room_id: room.room_id().to_string(),
             display_name,
+            avatar_mxc: room.avatar_url().map(Into::into),
             topic,
+            invite_link,
             is_direct,
             is_encrypted,
             is_pinned,
             members,
         })
+    }
+
+    /// Loads the signed-in user's Matrix profile (display name and avatar `mxc://` URI).
+    pub async fn get_own_profile(&self) -> ChatResult<OwnProfile> {
+        let user_id = self
+            .client
+            .user_id()
+            .ok_or(ChatError::NotAuthenticated)?
+            .to_string();
+        let display_name = self
+            .client
+            .account()
+            .get_display_name()
+            .await
+            .map_err(|e| ChatError::Network(format!("failed to load display name: {e}")))?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let avatar_mxc = self
+            .client
+            .account()
+            .get_avatar_url()
+            .await
+            .map_err(|e| ChatError::Network(format!("failed to load avatar: {e}")))?
+            .map(Into::into);
+        Ok(OwnProfile {
+            user_id,
+            display_name,
+            avatar_mxc,
+        })
+    }
+
+    /// Updates the signed-in user's Matrix display name (clears it if blank).
+    pub async fn set_own_display_name(&self, display_name: &str) -> ChatResult<()> {
+        let trimmed = display_name.trim();
+        let next = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        self.client
+            .account()
+            .set_display_name(next)
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to update display name: {e}")))
+    }
+
+    /// Uploads and sets the signed-in user's Matrix profile avatar image (`image/*`, <= 10 MiB).
+    pub async fn upload_own_avatar(
+        &self,
+        file_path: &Path,
+        mime_type: &str,
+    ) -> ChatResult<String> {
+        let (clean_mime, bytes) = read_avatar_image_bytes(file_path, mime_type).await?;
+        let mime = clean_mime
+            .parse()
+            .map_err(|e| ChatError::Media(format!("invalid avatar mime type: {e}")))?;
+        let uri = self
+            .client
+            .account()
+            .upload_avatar(&mime, bytes)
+            .await
+            .map_err(|e| ChatError::Media(format!("failed to upload avatar: {e}")))?;
+        Ok(uri.to_string())
+    }
+
+    /// Clears the signed-in user's Matrix profile avatar.
+    pub async fn remove_own_avatar(&self) -> ChatResult<()> {
+        self.client
+            .account()
+            .set_avatar_url(None)
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to remove avatar: {e}")))
+    }
+
+    /// Uploads and sets a group room's avatar image (`image/*`, <= 10 MiB).
+    pub async fn upload_room_avatar(
+        &self,
+        room_id_str: &str,
+        file_path: &Path,
+        mime_type: &str,
+    ) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        let (clean_mime, bytes) = read_avatar_image_bytes(file_path, mime_type).await?;
+        let mime = clean_mime
+            .parse()
+            .map_err(|e| ChatError::Media(format!("invalid avatar mime type: {e}")))?;
+        room.upload_avatar(&mime, bytes, None)
+            .await
+            .map_err(|e| ChatError::Media(format!("failed to update room avatar: {e}")))?;
+        Ok(())
     }
 
     pub async fn rename_room(&self, room_id_str: &str, new_name: &str) -> ChatResult<()> {
@@ -283,6 +387,45 @@ impl LiveMatrixSession {
             .parse()
             .map_err(|_| ChatError::InvalidAddress(format!("invalid user_id: {user_id_str}")))?;
         room.kick_user(&uid, reason)
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn ban_member(
+        &self,
+        room_id_str: &str,
+        user_id_str: &str,
+        reason: Option<&str>,
+    ) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        let uid: OwnedUserId = user_id_str
+            .parse()
+            .map_err(|_| ChatError::InvalidAddress(format!("invalid user_id: {user_id_str}")))?;
+        room.ban_user(&uid, reason)
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn set_member_power_level(
+        &self,
+        room_id_str: &str,
+        user_id_str: &str,
+        power_level: i64,
+    ) -> ChatResult<()> {
+        if !(0..=100).contains(&power_level) {
+            return Err(ChatError::Protocol(
+                "power level must be between 0 and 100".to_string(),
+            ));
+        }
+        let room = self.get_joined_room(room_id_str)?;
+        let uid: OwnedUserId = user_id_str
+            .parse()
+            .map_err(|_| ChatError::InvalidAddress(format!("invalid user_id: {user_id_str}")))?;
+        let ruma_level = Int::try_from(power_level)
+            .map_err(|_| ChatError::Protocol("invalid power level".to_string()))?;
+        room.update_power_levels(vec![(uid.as_ref(), ruma_level)])
             .await
             .map_err(|e| ChatError::Protocol(e.to_string()))?;
         Ok(())
@@ -620,7 +763,37 @@ fn preview_for_msgtype(msgtype: &MessageType) -> String {
         MessageType::Image(_) => "📷 Photo".to_string(),
         MessageType::Video(_) => "🎬 Video".to_string(),
         MessageType::Audio(_) => "🎤 Voice message".to_string(),
-        MessageType::File(f) => format!("📎 {}", f.body),
+        MessageType::File(f) => format!("📎 {}", f.filename.as_deref().unwrap_or(&f.body)),
         _ => msgtype.body().to_string(),
     }
+}
+
+async fn read_avatar_image_bytes(
+    file_path: &Path,
+    mime_type: &str,
+) -> ChatResult<(String, Vec<u8>)> {
+    let clean_mime = mime_type.trim().to_ascii_lowercase();
+    if !matches!(
+        clean_mime.as_str(),
+        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+    ) {
+        return Err(ChatError::Media(
+            "avatar must be a JPEG, PNG, WebP, or GIF image".to_string(),
+        ));
+    }
+    let file = tokio::fs::File::open(file_path)
+        .await
+        .map_err(|e| ChatError::Media(format!("failed to open avatar file: {e}")))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_AVATAR_UPLOAD_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| ChatError::Media(format!("failed to read avatar file: {e}")))?;
+    if bytes.len() > MAX_AVATAR_UPLOAD_BYTES {
+        return Err(ChatError::Media("avatar image exceeds 10 MiB limit".to_string()));
+    }
+    if bytes.is_empty() {
+        return Err(ChatError::Media("avatar file is empty".to_string()));
+    }
+    Ok((clean_mime, bytes))
 }

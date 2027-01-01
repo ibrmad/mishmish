@@ -11,38 +11,55 @@ use matrix_sdk::attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo};
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
 use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
 use matrix_sdk::ruma::events::GlobalAccountDataEventType;
+use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
 use matrix_sdk::ruma::events::room::{EncryptedFile, ImageInfo, MediaSource};
 use matrix_sdk::ruma::events::sticker::{StickerEventContent, StickerMediaSource};
 use matrix_sdk::ruma::{OwnedMxcUri, UInt};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 
 use crate::error::{ChatError, ChatResult};
 
 use super::LiveMatrixSession;
 
 impl LiveMatrixSession {
-    /// Uploads and sends a local image/audio/file attachment (automatically E2EE-encrypted in encrypted rooms).
+    /// Uploads and sends a local image/video/audio/file attachment (automatically E2EE-encrypted
+    /// in encrypted rooms), optionally attaching a user caption and explicit filename.
     pub async fn send_attachment_file(
         &self,
         room_id_str: &str,
         file_path: &Path,
         mime_type: &str,
+        caption: Option<&str>,
+        display_filename: Option<&str>,
     ) -> ChatResult<()> {
         let room = self.get_joined_room(room_id_str)?;
-        let bytes = tokio::fs::read(file_path)
+        let file = tokio::fs::File::open(file_path)
+            .await
+            .map_err(|e| ChatError::Media(format!("failed to open attachment: {e}")))?;
+        let mut bytes = Vec::new();
+        file.take((MAX_SINGLE_MEDIA_DOWNLOAD_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
             .await
             .map_err(|e| ChatError::Media(format!("failed to read attachment: {e}")))?;
-        let filename = file_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("attachment")
-            .to_string();
+        if bytes.len() > MAX_SINGLE_MEDIA_DOWNLOAD_BYTES {
+            return Err(ChatError::Media(format!(
+                "attachment exceeds {} MiB limit",
+                MAX_SINGLE_MEDIA_DOWNLOAD_BYTES / (1024 * 1024)
+            )));
+        }
+        let filename = sanitize_attachment_filename(display_filename, file_path);
         let mime = mime_type
             .parse()
             .map_err(|e| ChatError::Media(format!("invalid mime_type {mime_type}: {e}")))?;
 
-        room.send_attachment(filename, &mime, bytes, AttachmentConfig::new())
+        let mut config = AttachmentConfig::new();
+        if let Some(clean_caption) = caption.map(str::trim).filter(|s| !s.is_empty()) {
+            config = config.caption(Some(TextMessageEventContent::plain(clean_caption)));
+        }
+
+        room.send_attachment(filename, &mime, bytes, config)
             .await
             .map_err(|e| ChatError::Media(e.to_string()))?;
         Ok(())
@@ -478,4 +495,60 @@ mod tests {
         assert_ne!(key_plain, key_a, "plain and encrypted cache keys must never collide");
         assert_ne!(key_a, key_b, "distinct EncryptedFile descriptors must not share cache key");
     }
+
+    #[test]
+    fn sanitizes_attachment_filenames_against_traversal() {
+        assert_eq!(
+            sanitize_attachment_filename(Some("../../secret/report.pdf"), Path::new("/tmp/x")),
+            "report.pdf"
+        );
+        assert_eq!(
+            sanitize_attachment_filename(Some("  "), Path::new("/tmp/photo.jpg")),
+            "photo.jpg"
+        );
+        assert_eq!(
+            sanitize_attachment_filename(Some(".."), Path::new("/tmp/doc.txt")),
+            "doc.txt"
+        );
+        // Strip ASCII control chars and Unicode bidi override characters (extension spoofing)
+        assert_eq!(
+            sanitize_attachment_filename(Some("inv\u{202E}fdp.exe\r\n"), Path::new("/tmp/a")),
+            "invfdp.exe"
+        );
+    }
+}
+
+fn is_unsafe_filename_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{061C}'
+                | '\u{FEFF}'
+        )
+}
+
+fn sanitize_attachment_filename(display_filename: Option<&str>, file_path: &Path) -> String {
+    if let Some(raw) = display_filename {
+        let base = raw
+            .trim()
+            .rsplit(['/', '\\'])
+            .next()
+            .map(|s| s.chars().filter(|&c| !is_unsafe_filename_char(c)).collect::<String>())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "." && s != "..");
+        if let Some(clean) = base {
+            return clean.chars().take(180).collect();
+        }
+    }
+    file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.chars().filter(|&c| !is_unsafe_filename_char(c)).collect::<String>())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "attachment".to_string())
 }

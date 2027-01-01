@@ -24,6 +24,7 @@ data class VoicePlaybackState(
     val activeId: String? = null,
     val isPlaying: Boolean = false,
     val progress: Float = 0f,
+    val speed: Float = 1.0f,
 )
 
 /**
@@ -57,7 +58,7 @@ class VoicePlaybackController(
 
         override fun onPlayerError(error: PlaybackException) {
             stopProgressPolling()
-            _state.value = VoicePlaybackState()
+            _state.value = VoicePlaybackState(speed = _state.value.speed)
         }
     }
 
@@ -79,7 +80,7 @@ class VoicePlaybackController(
             if (loadJob?.isActive == true) {
                 loadJob?.cancel()
                 loadJob = null
-                _state.value = VoicePlaybackState()
+                _state.value = VoicePlaybackState(speed = current.speed)
                 return
             }
 
@@ -114,6 +115,7 @@ class VoicePlaybackController(
                 activeId = stableId,
                 isPlaying = true,
                 progress = 0f,
+                speed = current.speed,
             )
             return
         }
@@ -122,6 +124,7 @@ class VoicePlaybackController(
             activeId = stableId,
             isPlaying = false,
             progress = 0f,
+            speed = current.speed,
         )
 
         loadJob = scope.launch {
@@ -141,21 +144,34 @@ class VoicePlaybackController(
 
             if (released || _state.value.activeId != stableId) return@launch
             if (file == null || !file.exists()) {
-                _state.value = VoicePlaybackState()
+                _state.value = VoicePlaybackState(speed = _state.value.speed)
                 return@launch
             }
 
             val player = getOrCreatePlayer()
             player.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+            player.setPlaybackSpeed(_state.value.speed)
             player.prepare()
             player.play()
             _state.value = VoicePlaybackState(
                 activeId = stableId,
                 isPlaying = true,
                 progress = 0f,
+                speed = _state.value.speed,
             )
             startProgressPolling()
         }
+    }
+
+    fun cycleSpeed() {
+        if (released) return
+        val nextSpeed = when {
+            _state.value.speed < 1.25f -> 1.5f
+            _state.value.speed < 1.75f -> 2.0f
+            else -> 1.0f
+        }
+        _state.value = _state.value.copy(speed = nextSpeed)
+        exoPlayer?.setPlaybackSpeed(nextSpeed)
     }
 
     fun seekTo(stableId: String, fraction: Float) {
@@ -175,7 +191,7 @@ class VoicePlaybackController(
         stopProgressPolling()
         exoPlayer?.stop()
         exoPlayer?.clearMediaItems()
-        _state.value = VoicePlaybackState()
+        _state.value = VoicePlaybackState(speed = _state.value.speed)
     }
 
     fun release() {

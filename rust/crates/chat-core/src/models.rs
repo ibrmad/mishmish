@@ -262,9 +262,18 @@ pub struct RoomMemberInfo {
 pub struct RoomDetails {
     pub room_id: String,
     pub display_name: String,
+    pub avatar_mxc: Option<String>,
     pub topic: Option<String>,
+    pub invite_link: Option<String>,
     pub is_direct: bool,
     pub is_encrypted: bool,
     pub is_pinned: bool,
     pub members: Vec<RoomMemberInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnProfile {
+    pub user_id: String,
+    pub display_name: Option<String>,
+    pub avatar_mxc: Option<String>,
 }

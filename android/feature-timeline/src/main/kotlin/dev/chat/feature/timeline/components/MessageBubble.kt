@@ -65,10 +65,14 @@ fun TimelineBubbleRow(
     playbackState: VoicePlaybackState,
     onToggleVoicePlay: (stableId: String, mxcUri: String, encryptedFileJson: String?) -> Unit,
     onSeekVoice: (stableId: String, fraction: Float) -> Unit,
+    onCycleVoiceSpeed: () -> Unit = {},
     onPhotoClick: (MediaAlbumItemUi) -> Unit,
+    onFileClick: (MessageContentUi.FileAttachment) -> Unit = {},
     onVideoNoteClick: (mxcUri: String, encryptedFileJson: String?) -> Unit = { _, _ -> },
     resolveVideoThumbnailFile: (suspend (MatrixMediaRequest) -> java.io.File?)? = null,
+    resolveLottieStickerJson: (suspend (MatrixMediaRequest) -> String?)? = null,
     onReply: () -> Unit,
+    onReplyQuoteClick: (eventId: String) -> Unit = {},
     onDoubleTapReact: () -> Unit,
     onLongPress: () -> Unit,
     onReactionClick: (String) -> Unit,
@@ -188,6 +192,7 @@ fun TimelineBubbleRow(
                             content = content,
                             isOwn = row.isOwn,
                             timeLabel = row.timeLabel,
+                            resolveLottieStickerJson = resolveLottieStickerJson,
                             onDoubleTapReact = triggerDoubleTap,
                             onLongPress = triggerLongPress,
                         )
@@ -277,6 +282,8 @@ fun TimelineBubbleRow(
                                 it.spans.size == 1 &&
                                 it.spans.first().kind == SpanKindUi.Plain &&
                                 !it.spans.first().text.contains('\n') &&
+                                !it.spans.first().text.contains("http://", ignoreCase = true) &&
+                                !it.spans.first().text.contains("https://", ignoreCase = true) &&
                                 it.spans.first().text.length <= 22
                         }
 
@@ -337,6 +344,7 @@ fun TimelineBubbleRow(
                                             reply = reply,
                                             isOwn = row.isOwn,
                                             textColor = textColor,
+                                            onClick = { onReplyQuoteClick(reply.eventId) },
                                         )
                                         Spacer(Modifier.height(6.dp))
                                     }
@@ -347,6 +355,16 @@ fun TimelineBubbleRow(
                                                 spans = content.spans,
                                                 textColor = textColor,
                                                 isOwn = row.isOwn,
+                                            )
+                                        }
+
+                                        is MessageContentUi.FileAttachment -> {
+                                            FileAttachmentBubble(
+                                                content = content,
+                                                isOwn = row.isOwn,
+                                                textColor = textColor,
+                                                metaColor = metaColor,
+                                                onClick = { onFileClick(content) },
                                             )
                                         }
 
@@ -364,6 +382,7 @@ fun TimelineBubbleRow(
                                                     )
                                                 },
                                                 onSeek = { pct -> onSeekVoice(row.stableId, pct) },
+                                                onCycleSpeed = onCycleVoiceSpeed,
                                             )
                                         }
 

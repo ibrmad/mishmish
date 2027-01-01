@@ -17,6 +17,8 @@ import dev.chat.app.notifications.MishmishNotificationManager
 import dev.chat.app.notifications.NotificationChannels
 import dev.chat.app.notifications.UnifiedPushController
 import dev.chat.core.rust.media.MatrixMediaFetcher
+import dev.chat.core.rust.media.MatrixMediaRequestKeyer
+import dev.chat.core.rust.model.CallHistoryDirection
 import dev.chat.core.rust.model.PushNotificationKindUi
 import dev.chat.core.rust.model.PushNotificationUi
 import dev.chat.core.rust.repo.AuthState
@@ -83,6 +85,32 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
             onSystemCallEnded = { roomId, callId ->
                 repository.sendCallHangup(roomId, callId)
             }
+            onCallFinished = { ended ->
+                val duration = ended.connectedSinceMs?.let { (System.currentTimeMillis() - it).coerceAtLeast(0L) } ?: 0L
+                val direction = when {
+                    ended.isOutgoing -> CallHistoryDirection.Outgoing
+                    ended.connectedSinceMs != null -> CallHistoryDirection.Incoming
+                    else -> CallHistoryDirection.Missed
+                }
+                repository.recordCallHistory(
+                    callId = ended.callId,
+                    roomId = ended.roomId,
+                    roomName = ended.roomTitle,
+                    isVideo = ended.isVideo,
+                    direction = direction,
+                    durationMs = duration,
+                )
+            }
+            onIncomingCallMissed = { missed ->
+                repository.recordCallHistory(
+                    callId = missed.callId,
+                    roomId = missed.roomId,
+                    roomName = missed.roomTitle,
+                    isVideo = missed.isVideo,
+                    direction = CallHistoryDirection.Missed,
+                    durationMs = 0L,
+                )
+            }
             onDistributeCallKey = { roomId, callId, participantId, keyIndex, keyGeneration, keyBase64, targetParticipantIds ->
                 repository.distributeCallKey(
                     roomId = roomId,
@@ -132,8 +160,8 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                     is AuthState.NeedsLogin -> {
                         if (wasLive) {
                             wasLive = false
-                            telecomCallManager.dismissIncomingCall()
-                            telecomCallManager.endCall()
+                            telecomCallManager.dismissIncomingCall(recordAsMissed = false)
+                            telecomCallManager.endCall(recordHistory = false)
                             telecomCallManager.clearCallKeyBuffers()
                             MishmishNotificationManager.cancelAll(this@ChatApplication)
                             UnifiedPushController.unregisterOnSignOut(this@ChatApplication)
@@ -213,7 +241,8 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
             }
             .crossfade(140)
             .components {
-                // Authenticated MSC3916 + E2EE Rust media cache fetcher
+                // Stable Coil 3 memory-cache keyer + authenticated MSC3916/E2EE Rust media cache fetcher
+                add(MatrixMediaRequestKeyer())
                 add(MatrixMediaFetcher.Factory { req -> repository.resolveMediaFile(req) })
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     add(AnimatedImageDecoder.Factory())

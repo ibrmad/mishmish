@@ -12,7 +12,7 @@ use matrix_sdk::ruma::events::room::message::{
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId};
 use matrix_sdk_ui::timeline::{
     EventSendState, MsgLikeKind, RoomExt, Timeline, TimelineDetails, TimelineEventItemId,
-    TimelineItem, TimelineItemContent,
+    TimelineItem, TimelineItemContent, TimelineReadReceiptTracking,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -56,7 +56,7 @@ impl Drop for ActiveRoomGuard {
 /// `eyeball_im::Vector<Arc<TimelineItem>>` diffs never re-run HTML parsing or field mapping.
 struct TimelineProjectionCache {
     is_encrypted_room: bool,
-    entries: HashMap<usize, (Arc<TimelineItem>, Option<RawTimelineMessage>)>,
+    entries: HashMap<usize, (Arc<TimelineItem>, Option<RawTimelineMessage>, bool)>,
 }
 
 impl TimelineProjectionCache {
@@ -243,7 +243,9 @@ impl LiveMatrixSession {
 
         let room = self.get_joined_room(room_id_str)?;
         let timeline = Arc::new(
-            room.timeline()
+            room.timeline_builder()
+                .track_read_marker_and_receipts(TimelineReadReceiptTracking::AllEvents)
+                .build()
                 .await
                 .map_err(|e| ChatError::Protocol(e.to_string()))?,
         );
@@ -388,17 +390,26 @@ fn project_timeline_items(
         cache.entries.clear();
     }
 
-    let mut raw_messages = Vec::with_capacity(items.len());
+    let mut raw_messages: Vec<(usize, RawTimelineMessage)> = Vec::with_capacity(items.len());
     let mut upserts = Vec::new();
     let mut removals = Vec::new();
     let mut next_cache = HashMap::with_capacity(items.len());
+    let mut last_remote_read_idx: Option<usize> = None;
 
-    for item in items {
+    for (item_idx, item) in items.iter().enumerate() {
         let ptr_key = Arc::as_ptr(item) as usize;
-        let mapped = match cache.entries.get(&ptr_key) {
-            Some((cached_arc, cached_val)) if Arc::ptr_eq(cached_arc, item) => cached_val.clone(),
-            _ => map_timeline_item(item, own_user_id, is_encrypted_room),
+        let (mapped, has_remote_receipt) = match cache.entries.get(&ptr_key) {
+            Some((cached_arc, cached_val, cached_receipt)) if Arc::ptr_eq(cached_arc, item) => {
+                (cached_val.clone(), *cached_receipt)
+            }
+            _ => (
+                map_timeline_item(item, own_user_id, is_encrypted_room),
+                item_has_remote_read_receipt(item, own_user_id),
+            ),
         };
+        if has_remote_receipt {
+            last_remote_read_idx = Some(item_idx);
+        }
         if let Some(ref raw) = mapped {
             record_search_delta(
                 raw,
@@ -408,16 +419,45 @@ fn project_timeline_items(
                 &mut upserts,
                 &mut removals,
             );
-            raw_messages.push(raw.clone());
+            raw_messages.push((item_idx, raw.clone()));
         }
-        next_cache.insert(ptr_key, (Arc::clone(item), mapped));
+        next_cache.insert(ptr_key, (Arc::clone(item), mapped, has_remote_receipt));
     }
     cache.entries = next_cache;
 
-    let mut rows = reduce_timeline(&raw_messages);
+    apply_read_receipt_watermark(&mut raw_messages, last_remote_read_idx);
+    let ordered_messages: Vec<RawTimelineMessage> =
+        raw_messages.into_iter().map(|(_, msg)| msg).collect();
+    let mut rows = reduce_timeline(&ordered_messages);
     // Reverse so index 0 is newest for Android LazyColumn(reverseLayout = true)
     rows.reverse();
     (rows, upserts, removals)
+}
+
+fn item_has_remote_read_receipt(item: &TimelineItem, own_user_id: Option<&str>) -> bool {
+    let Some(me) = own_user_id else {
+        return false;
+    };
+    item.as_event().is_some_and(|ev| {
+        ev.read_receipts()
+            .keys()
+            .any(|uid| uid.as_str() != me)
+    })
+}
+
+/// Promotes our own `Sent` messages at or before `last_remote_read_idx` to `SendState::Read`.
+fn apply_read_receipt_watermark(
+    messages: &mut [(usize, RawTimelineMessage)],
+    last_remote_read_idx: Option<usize>,
+) {
+    let Some(watermark) = last_remote_read_idx else {
+        return;
+    };
+    for (item_idx, msg) in messages {
+        if *item_idx <= watermark && msg.is_own && msg.send_state == SendState::Sent {
+            msg.send_state = SendState::Read;
+        }
+    }
 }
 
 fn record_search_delta(
@@ -762,7 +802,7 @@ fn map_message_type(
                 return blocked_unencrypted_media_placeholder();
             }
             MessageContent::File {
-                filename: file.body.clone(),
+                filename: file.filename.clone().unwrap_or_else(|| file.body.clone()),
                 media: MediaInfo {
                     mxc_uri,
                     encrypted_file_json,
@@ -886,5 +926,44 @@ mod tests {
 
         let allowed_in_plain_room = map_message_type(&plain_img, false, false);
         assert!(matches!(allowed_in_plain_room, MessageContent::Image { .. }));
+    }
+
+    #[test]
+    fn read_receipt_watermark_promotes_only_own_sent_messages_up_to_watermark() {
+        let mut own_old = sample_raw("$e1", MessageContent::Redacted);
+        own_old.is_own = true;
+        own_old.send_state = SendState::Sent;
+
+        let mut remote_mid = sample_raw("$e2", MessageContent::Redacted);
+        remote_mid.is_own = false;
+        remote_mid.send_state = SendState::Sent;
+
+        let mut own_at_watermark = sample_raw("$e3", MessageContent::Redacted);
+        own_at_watermark.is_own = true;
+        own_at_watermark.send_state = SendState::Sent;
+
+        let mut own_sending = sample_raw("$e4", MessageContent::Redacted);
+        own_sending.is_own = true;
+        own_sending.send_state = SendState::Sending;
+
+        let mut own_after = sample_raw("$e5", MessageContent::Redacted);
+        own_after.is_own = true;
+        own_after.send_state = SendState::Sent;
+
+        let mut msgs = vec![
+            (0, own_old),
+            (1, remote_mid),
+            (2, own_at_watermark),
+            (3, own_sending),
+            (5, own_after),
+        ];
+
+        apply_read_receipt_watermark(&mut msgs, Some(3));
+
+        assert_eq!(msgs[0].1.send_state, SendState::Read);
+        assert_eq!(msgs[1].1.send_state, SendState::Sent);
+        assert_eq!(msgs[2].1.send_state, SendState::Read);
+        assert_eq!(msgs[3].1.send_state, SendState::Sending);
+        assert_eq!(msgs[4].1.send_state, SendState::Sent);
     }
 }

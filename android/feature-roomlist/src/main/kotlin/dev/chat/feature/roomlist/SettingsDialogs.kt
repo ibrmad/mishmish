@@ -405,3 +405,102 @@ internal fun AboutMishmishDialog(
         },
     )
 }
+
+@Composable
+internal fun EditProfileDialog(
+    userId: String,
+    initialDisplayName: String,
+    avatarMxc: String?,
+    onPickPhoto: () -> Unit,
+    onRemovePhoto: () -> Unit,
+    onSaveDisplayName: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalChatPalette.current
+    var nameDraft by remember(initialDisplayName) { mutableStateOf(initialDisplayName) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.cardSurface,
+        shape = RoundedCornerShape(26.dp),
+        title = {
+            BlurBehindWindow()
+            Text(
+                text = "Edit profile",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                dev.chat.core.design.components.TactileAvatar(
+                    seedKey = userId,
+                    displayName = nameDraft.ifBlank { userId },
+                    avatarModel = dev.chat.core.rust.media.matrixAvatarRequest(avatarMxc, sizePx = 256),
+                    size = 76.dp,
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = onPickPhoto,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = if (avatarMxc != null) "Change photo" else "Add photo",
+                            color = palette.accentContent,
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                    if (avatarMxc != null) {
+                        TextButton(
+                            onClick = onRemovePhoto,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text(
+                                text = "Remove",
+                                color = palette.destructive,
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = nameDraft,
+                    onValueChange = { if (it.length <= 64) nameDraft = it },
+                    label = { Text("Display name") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = palette.accent,
+                        unfocusedBorderColor = palette.cardBorder,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSaveDisplayName(nameDraft) },
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.White),
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text("Save", style = MaterialTheme.typography.labelLarge)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text("Cancel", color = palette.secondaryText)
+            }
+        },
+    )
+}

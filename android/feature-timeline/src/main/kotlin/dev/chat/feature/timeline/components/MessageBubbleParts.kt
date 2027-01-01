@@ -14,9 +14,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -31,6 +33,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -49,6 +56,7 @@ import com.adamglin.phosphoricons.bold.Checks
 import com.adamglin.phosphoricons.fill.Pause
 import com.adamglin.phosphoricons.fill.Play
 import com.adamglin.phosphoricons.regular.Clock
+import com.adamglin.phosphoricons.regular.FileText
 import com.adamglin.phosphoricons.regular.WarningCircle
 import dev.chat.core.design.components.SpoilerSpanPill
 import dev.chat.core.design.components.TactileFeedback
@@ -73,6 +81,7 @@ internal fun StickerBubbleContent(
     content: MessageContentUi.Sticker,
     isOwn: Boolean,
     timeLabel: String,
+    resolveLottieStickerJson: (suspend (MatrixMediaRequest) -> String?)? = null,
     onDoubleTapReact: () -> Unit,
     onLongPress: () -> Unit,
 ) {
@@ -98,7 +107,14 @@ internal fun StickerBubbleContent(
             )
             .padding(4.dp),
     ) {
-        if (stickerReq != null) {
+        if (stickerReq != null && content.isLottieTgs && resolveLottieStickerJson != null) {
+            LottieStickerView(
+                request = stickerReq,
+                fallbackEmoji = content.emoji,
+                resolveLottieStickerJson = resolveLottieStickerJson,
+                modifier = Modifier.size(148.dp),
+            )
+        } else if (stickerReq != null) {
             AsyncImage(
                 model = stickerReq,
                 contentDescription = content.shortcode,
@@ -184,6 +200,7 @@ internal fun ReplyQuoteHeader(
     reply: ReplyPreviewUi,
     isOwn: Boolean,
     textColor: Color,
+    onClick: () -> Unit = {},
 ) {
     val palette = LocalChatPalette.current
     val pillBg = if (isOwn) Color.White.copy(alpha = 0.10f) else palette.subtleSurface
@@ -192,8 +209,10 @@ internal fun ReplyQuoteHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(pillBg)
+            .tactileClickable(onClick = onClick, feedback = TactileFeedback.Tap, pressedScale = 0.98f)
             .padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -224,6 +243,49 @@ internal fun ReplyQuoteHeader(
     }
 }
 
+private val SAFE_URL_REGEX = Regex("""https?://[^\s<>()\[\]"']+""", RegexOption.IGNORE_CASE)
+
+private fun sanitizeClickableUrl(raw: String?, trimTrailingPunct: Boolean): String? {
+    val base = raw?.trim() ?: return null
+    val candidate = if (trimTrailingPunct) {
+        base.trimEnd('.', ',', ';', '!', '?', ')', ':')
+    } else {
+        base
+    }
+    if (candidate.isEmpty()) return null
+    if (candidate.any { it.isWhitespace() || it.isISOControl() || it == '\\' }) return null
+    val parsed = try {
+        android.net.Uri.parse(candidate)
+    } catch (_: Exception) {
+        return null
+    }
+    val scheme = parsed.scheme?.lowercase() ?: return null
+    if (scheme != "https" && scheme != "http") return null
+    val host = parsed.host?.trim().orEmpty()
+    if (host.isEmpty()) return null
+    return candidate
+}
+
+private fun isSpoofedLinkLabel(label: String, targetUrl: String): Boolean {
+    val trimmed = label.trim()
+    if (!trimmed.startsWith("http://", ignoreCase = true) &&
+        !trimmed.startsWith("https://", ignoreCase = true)
+    ) {
+        return false
+    }
+    val labelHost = try {
+        android.net.Uri.parse(trimmed).host?.lowercase()
+    } catch (_: Exception) {
+        null
+    }
+    val targetHost = try {
+        android.net.Uri.parse(targetUrl).host?.lowercase()
+    } catch (_: Exception) {
+        null
+    }
+    return labelHost != null && targetHost != null && labelHost != targetHost
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun RichTextContent(
@@ -231,7 +293,132 @@ internal fun RichTextContent(
     textColor: Color,
     isOwn: Boolean,
 ) {
-    val codeBg = if (isOwn) Color.White.copy(alpha = 0.12f) else LocalChatPalette.current.subtleSurface
+    val palette = LocalChatPalette.current
+    val uriHandler = LocalUriHandler.current
+    val codeBg = if (isOwn) Color.White.copy(alpha = 0.14f) else palette.subtleSurface
+    val linkTint = if (isOwn) Color(0xFFF7A688) else palette.accentContent
+    val hasSpoiler = remember(spans) { spans.any { it.kind == SpanKindUi.Spoiler } }
+
+    if (!hasSpoiler) {
+        val annotated = remember(spans, textColor, codeBg, linkTint) {
+            val linkStyles = TextLinkStyles(
+                style = SpanStyle(
+                    color = linkTint,
+                    textDecoration = TextDecoration.Underline,
+                    fontWeight = FontWeight.Medium,
+                ),
+            )
+            buildAnnotatedString {
+                spans.forEach { span ->
+                    when (span.kind) {
+                        SpanKindUi.Bold -> {
+                            pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
+                            append(span.text)
+                            pop()
+                        }
+
+                        SpanKindUi.Italic -> {
+                            pushStyle(SpanStyle(fontStyle = FontStyle.Italic))
+                            append(span.text)
+                            pop()
+                        }
+
+                        SpanKindUi.Strikethrough -> {
+                            pushStyle(SpanStyle(textDecoration = TextDecoration.LineThrough))
+                            append(span.text)
+                            pop()
+                        }
+
+                        SpanKindUi.InlineCode, SpanKindUi.CodeBlock -> {
+                            pushStyle(
+                                SpanStyle(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 13.5.sp,
+                                    background = codeBg,
+                                ),
+                            )
+                            append(span.text)
+                            pop()
+                        }
+
+                        SpanKindUi.Link -> {
+                            val safeHref = sanitizeClickableUrl(
+                                raw = span.href ?: span.text,
+                                trimTrailingPunct = span.href == null,
+                            )
+                            if (safeHref != null && !isSpoofedLinkLabel(span.text, safeHref)) {
+                                pushLink(
+                                    LinkAnnotation.Url(
+                                        url = safeHref,
+                                        styles = linkStyles,
+                                        linkInteractionListener = {
+                                            try {
+                                                uriHandler.openUri(safeHref)
+                                            } catch (_: Exception) {
+                                            }
+                                        },
+                                    ),
+                                )
+                                append(span.text)
+                                pop()
+                            } else {
+                                append(span.text)
+                            }
+                        }
+
+                        SpanKindUi.UserMention -> {
+                            pushStyle(SpanStyle(color = linkTint, fontWeight = FontWeight.SemiBold))
+                            append(span.text)
+                            pop()
+                        }
+
+                        else -> {
+                            var cursor = 0
+                            for (match in SAFE_URL_REGEX.findAll(span.text)) {
+                                if (match.range.first > cursor) {
+                                    append(span.text.substring(cursor, match.range.first))
+                                }
+                                val matchedText = match.value
+                                val safeUrl = sanitizeClickableUrl(matchedText, trimTrailingPunct = true)
+                                if (safeUrl != null) {
+                                    pushLink(
+                                        LinkAnnotation.Url(
+                                            url = safeUrl,
+                                            styles = linkStyles,
+                                            linkInteractionListener = {
+                                                try {
+                                                    uriHandler.openUri(safeUrl)
+                                                } catch (_: Exception) {
+                                                }
+                                            },
+                                        ),
+                                    )
+                                    append(safeUrl)
+                                    pop()
+                                    if (safeUrl.length < matchedText.length) {
+                                        append(matchedText.substring(safeUrl.length))
+                                    }
+                                } else {
+                                    append(matchedText)
+                                }
+                                cursor = match.range.last + 1
+                            }
+                            if (cursor < span.text.length) {
+                                append(span.text.substring(cursor))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Text(
+            text = annotated,
+            color = textColor,
+            style = MaterialTheme.typography.bodyLarge,
+        )
+        return
+    }
+
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(0.dp),
         verticalArrangement = Arrangement.Center,
@@ -275,12 +462,119 @@ internal fun RichTextContent(
                         .padding(horizontal = 5.dp, vertical = 1.dp),
                 )
 
+                SpanKindUi.Link -> {
+                    val safeHref = sanitizeClickableUrl(
+                        raw = span.href ?: span.text,
+                        trimTrailingPunct = span.href == null,
+                    )
+                    if (safeHref != null && !isSpoofedLinkLabel(span.text, safeHref)) {
+                        Text(
+                            text = span.text,
+                            color = linkTint,
+                            style = MaterialTheme.typography.bodyLarge,
+                            textDecoration = TextDecoration.Underline,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.tactileClickable(
+                                onClick = {
+                                    try {
+                                        uriHandler.openUri(safeHref)
+                                    } catch (_: Exception) {
+                                    }
+                                },
+                                pressedScale = 0.96f,
+                            ),
+                        )
+                    } else {
+                        Text(
+                            text = span.text,
+                            color = textColor,
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                    }
+                }
+
+                SpanKindUi.UserMention -> Text(
+                    text = span.text,
+                    color = linkTint,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+
                 else -> Text(
                     text = span.text,
                     color = textColor,
                     style = MaterialTheme.typography.bodyLarge,
                 )
             }
+        }
+    }
+}
+
+@Composable
+internal fun FileAttachmentBubble(
+    content: MessageContentUi.FileAttachment,
+    isOwn: Boolean,
+    textColor: Color,
+    metaColor: Color,
+    onClick: () -> Unit,
+) {
+    val palette = LocalChatPalette.current
+    val tileBg = if (isOwn) Color.White.copy(alpha = 0.12f) else palette.subtleSurface
+    val extLabel = remember(content.filename, content.mimeType) {
+        content.filename.substringAfterLast('.', "")
+            .takeIf { it.length in 1..6 && it != content.filename }
+            ?.uppercase()
+            ?: content.mimeType.substringAfter('/').uppercase().take(6).ifBlank { "FILE" }
+    }
+    val sizeLabel = remember(content.sizeBytes) {
+        val bytes = content.sizeBytes ?: return@remember null
+        when {
+            bytes < 1024L -> "$bytes B"
+            bytes < 1024L * 1024L -> "%.1f KB".format(bytes / 1024.0)
+            else -> "%.1f MB".format(bytes / (1024.0 * 1024.0))
+        }
+    }
+    val subtitle = if (sizeLabel != null) "$extLabel · $sizeLabel" else extLabel
+
+    Row(
+        modifier = Modifier
+            .width(236.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(tileBg)
+            .tactileClickable(onClick = onClick, feedback = TactileFeedback.Tap, pressedScale = 0.97f)
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(palette.accent.copy(alpha = if (isOwn) 0.85f else 0.14f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = PhosphorIcons.Regular.FileText,
+                contentDescription = "Open file",
+                tint = if (isOwn) Color.White else palette.accentContent,
+                modifier = Modifier.size(21.dp),
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = content.filename,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = textColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall.tabular(),
+                color = metaColor,
+                maxLines = 1,
+            )
         }
     }
 }
@@ -293,6 +587,7 @@ fun VoiceNoteBubble(
     playbackState: VoicePlaybackState,
     onTogglePlay: () -> Unit,
     onSeek: (Float) -> Unit,
+    onCycleSpeed: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalChatPalette.current
@@ -306,10 +601,15 @@ fun VoiceNoteBubble(
     }
     val activeWave = if (isOwn) Color(0xFFF2734B) else palette.accent
     val durationTint = if (isOwn) palette.outgoingSecondaryText else palette.secondaryText
+    val speedLabel = when {
+        playbackState.speed < 1.25f -> "1x"
+        playbackState.speed < 1.75f -> "1.5x"
+        else -> "2x"
+    }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = modifier.width(244.dp),
+        modifier = modifier.width(248.dp),
     ) {
         Box(
             modifier = Modifier
@@ -344,11 +644,40 @@ fun VoiceNoteBubble(
                 onSeek = onSeek,
             )
             Spacer(Modifier.height(2.dp))
-            Text(
-                text = content.durationLabel,
-                style = MaterialTheme.typography.labelSmall.tabular(),
-                color = durationTint,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = content.durationLabel,
+                    style = MaterialTheme.typography.labelSmall.tabular(),
+                    color = durationTint,
+                )
+                if (isActive) {
+                    Box(
+                        modifier = Modifier
+                            .widthIn(min = 48.dp)
+                            .heightIn(min = 48.dp)
+                            .clip(CircleShape)
+                            .tactileClickable(onClick = onCycleSpeed, pressedScale = 0.90f),
+                        contentAlignment = Alignment.CenterEnd,
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isOwn) Color.White.copy(alpha = 0.14f) else palette.subtleSurface,
+                        ) {
+                            Text(
+                                text = speedLabel,
+                                style = MaterialTheme.typography.labelSmall.tabular(),
+                                fontWeight = FontWeight.Bold,
+                                color = if (isOwn) Color.White else palette.accentContent,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -443,4 +772,5 @@ fun TimelineRowUi.previewSnippet(): String = when (val c = content) {
     is MessageContentUi.VoiceNote -> "Voice message (${c.durationLabel})"
     is MessageContentUi.VideoNote -> "Video note (${c.durationLabel})"
     is MessageContentUi.Sticker -> "${c.emoji} Sticker"
+    is MessageContentUi.FileAttachment -> "File · ${c.filename}"
 }

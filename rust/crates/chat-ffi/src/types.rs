@@ -6,9 +6,9 @@ use chat_core::matrix::{
 };
 use chat_core::models::{
     AlbumLayoutSlot, DirectoryUser, FolderId, FolderSummary, HomeserverInfo, MediaAlbumItem,
-    MediaInfo, MessageContent, ReactionBadge, ReplyPreview, RoomDetails, RoomMemberInfo,
-    RoomSummary, SearchHit, SendState, SpanKind, StickerFormat, StickerPack, StyledSpan,
-    TimelineRow,
+    MediaInfo, MessageContent, OwnProfile, ReactionBadge, ReplyPreview, RoomDetails,
+    RoomMemberInfo, RoomSummary, SearchHit, SendState, SpanKind, StickerFormat, StickerPack,
+    StyledSpan, TimelineRow,
 };
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -614,7 +614,9 @@ impl From<RoomMemberInfo> for FfiRoomMemberInfo {
 pub struct FfiRoomDetails {
     pub room_id: String,
     pub display_name: String,
+    pub avatar_mxc: Option<String>,
     pub topic: Option<String>,
+    pub invite_link: Option<String>,
     pub is_direct: bool,
     pub is_encrypted: bool,
     pub is_pinned: bool,
@@ -626,11 +628,30 @@ impl From<RoomDetails> for FfiRoomDetails {
         Self {
             room_id: v.room_id,
             display_name: v.display_name,
+            avatar_mxc: v.avatar_mxc,
             topic: v.topic,
+            invite_link: v.invite_link,
             is_direct: v.is_direct,
             is_encrypted: v.is_encrypted,
             is_pinned: v.is_pinned,
             members: v.members.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiOwnProfile {
+    pub user_id: String,
+    pub display_name: Option<String>,
+    pub avatar_mxc: Option<String>,
+}
+
+impl From<OwnProfile> for FfiOwnProfile {
+    fn from(v: OwnProfile) -> Self {
+        Self {
+            user_id: v.user_id,
+            display_name: v.display_name,
+            avatar_mxc: v.avatar_mxc,
         }
     }
 }

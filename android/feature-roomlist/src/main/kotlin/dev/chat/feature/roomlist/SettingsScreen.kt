@@ -3,6 +3,9 @@ package dev.chat.feature.roomlist
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -57,6 +60,7 @@ import com.adamglin.phosphoricons.regular.Info
 import com.adamglin.phosphoricons.regular.MagnifyingGlass
 import com.adamglin.phosphoricons.regular.Moon
 import com.adamglin.phosphoricons.regular.PaperPlaneTilt
+import com.adamglin.phosphoricons.regular.PencilSimple
 import com.adamglin.phosphoricons.regular.SignOut
 import com.adamglin.phosphoricons.regular.Sun
 import com.adamglin.phosphoricons.regular.Trash
@@ -67,6 +71,7 @@ import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
+import dev.chat.core.rust.media.matrixAvatarRequest
 import dev.chat.core.rust.model.SyncStatusUi
 import dev.chat.core.rust.model.ThemeMode
 import dev.chat.core.rust.repo.AuthState
@@ -92,17 +97,35 @@ internal fun SettingsDestinationContent(
     val themeMode by repository.themeMode.collectAsStateWithLifecycle()
     val pushStatus by repository.pushStatus.collectAsStateWithLifecycle()
     val deviceVerificationState by repository.deviceVerificationState.collectAsStateWithLifecycle()
+    val ownProfile by repository.ownProfile.collectAsStateWithLifecycle()
 
     var cacheBytes by remember { mutableLongStateOf(0L) }
     var recoveryState by remember(authState) { mutableStateOf(repository.getE2eeRecoveryState()) }
     var showKeyBackupDialog by remember { mutableStateOf(false) }
     var showClearCacheDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
+    var showEditProfileDialog by remember { mutableStateOf(false) }
+
+    val avatarPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = repository.uploadOwnAvatar(context, uri)
+                if (res.isFailure) {
+                    repository.emitNoticeMessage("Couldn't update photo")
+                }
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         cacheBytes = repository.computeMediaCacheBytes()
         recoveryState = repository.getE2eeRecoveryState()
         repository.refreshDeviceVerificationState()
+        if (authState is AuthState.Live) {
+            repository.refreshOwnProfile()
+        }
     }
 
     val identityLabel = when (authState) {
@@ -110,9 +133,10 @@ internal fun SettingsDestinationContent(
         AuthState.OfflineDemo -> "Offline mode"
         else -> "Not signed in"
     }
-    val displayHandleName = remember(authState, identityLabel) {
+    val displayHandleName = remember(authState, identityLabel, ownProfile) {
         when (authState) {
-            is AuthState.Live -> identityLabel.removePrefix("@").substringBefore(":").replaceFirstChar { it.uppercase() }
+            is AuthState.Live -> ownProfile?.displayName?.takeIf { it.isNotBlank() }
+                ?: identityLabel.removePrefix("@").substringBefore(":").replaceFirstChar { it.uppercase() }
             AuthState.OfflineDemo -> "Preview"
             else -> "Not signed in"
         }
@@ -168,6 +192,7 @@ internal fun SettingsDestinationContent(
                     TactileAvatar(
                         seedKey = identityLabel,
                         displayName = displayHandleName,
+                        avatarModel = matrixAvatarRequest(ownProfile?.avatarMxc, sizePx = 220),
                         size = 58.dp,
                     )
                     Spacer(Modifier.width(14.dp))
@@ -210,6 +235,15 @@ internal fun SettingsDestinationContent(
                         }
                     }
                     if (authState is AuthState.Live) {
+                        IconMedallion(
+                            icon = PhosphorIcons.Regular.PencilSimple,
+                            contentDescription = "Edit profile",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            containerColor = palette.subtleSurface,
+                            visualSize = 38.dp,
+                            iconSize = 18.dp,
+                            onClick = { showEditProfileDialog = true },
+                        )
                         IconMedallion(
                             icon = PhosphorIcons.Regular.Copy,
                             contentDescription = "Copy Matrix handle",
@@ -534,6 +568,37 @@ internal fun SettingsDestinationContent(
 
     if (showAboutDialog) {
         AboutMishmishDialog(onDismiss = { showAboutDialog = false })
+    }
+
+    if (showEditProfileDialog && authState is AuthState.Live) {
+        EditProfileDialog(
+            userId = identityLabel,
+            initialDisplayName = ownProfile?.displayName.orEmpty(),
+            avatarMxc = ownProfile?.avatarMxc,
+            onPickPhoto = {
+                avatarPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                )
+            },
+            onRemovePhoto = {
+                scope.launch {
+                    val res = repository.removeOwnAvatar()
+                    if (res.isFailure) {
+                        repository.emitNoticeMessage("Couldn't remove photo")
+                    }
+                }
+            },
+            onSaveDisplayName = { newName ->
+                showEditProfileDialog = false
+                scope.launch {
+                    val res = repository.updateOwnDisplayName(newName)
+                    if (res.isFailure) {
+                        repository.emitNoticeMessage("Couldn't update display name")
+                    }
+                }
+            },
+            onDismiss = { showEditProfileDialog = false },
+        )
     }
 }
 

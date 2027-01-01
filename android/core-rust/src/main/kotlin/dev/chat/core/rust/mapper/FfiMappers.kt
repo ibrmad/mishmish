@@ -16,6 +16,7 @@ import uniffi.chat_ffi.FfiMessageContent
 import uniffi.chat_ffi.FfiRoomSummary
 import uniffi.chat_ffi.FfiSendState
 import uniffi.chat_ffi.FfiSpanKind
+import uniffi.chat_ffi.FfiStickerFormat
 import uniffi.chat_ffi.FfiTimelineRow
 import java.text.SimpleDateFormat
 import java.time.Instant
@@ -88,7 +89,12 @@ internal fun FfiTimelineRow.toUi(): TimelineRowUi {
             emoji = c.body.trim().takeIf { it.isNotEmpty() && it.length <= 4 } ?: "✨",
             mxcUri = c.media.mxcUri,
             encryptedFileJson = c.media.encryptedFileJson,
-            isAnimated = false,
+            isAnimated = c.format == FfiStickerFormat.LOTTIE_TGS ||
+                c.format == FfiStickerFormat.ANIMATED_WEBP ||
+                c.media.mimeType.equals("image/gif", ignoreCase = true) ||
+                c.media.mimeType.equals("image/apng", ignoreCase = true),
+            isLottieTgs = c.format == FfiStickerFormat.LOTTIE_TGS,
+            mimeType = c.media.mimeType,
             packName = null,
         )
         is FfiMessageContent.Image -> MessageContentUi.MediaAlbum(
@@ -119,9 +125,12 @@ internal fun FfiTimelineRow.toUi(): TimelineRowUi {
             ),
             aspectRatio = 1.2f,
         )
-        is FfiMessageContent.File -> MessageContentUi.Text(
-            plainBody = "📎 ${c.filename}",
-            spans = persistentListOf(StyledSpanUi("📎 ${c.filename}", SpanKindUi.Plain)),
+        is FfiMessageContent.File -> MessageContentUi.FileAttachment(
+            filename = c.filename,
+            mxcUri = c.media.mxcUri,
+            encryptedFileJson = c.media.encryptedFileJson,
+            mimeType = c.media.mimeType,
+            sizeBytes = c.media.sizeBytes?.toLong(),
         )
         FfiMessageContent.Redacted -> MessageContentUi.Text(
             plainBody = "Message deleted",
@@ -192,8 +201,8 @@ internal fun formatDateGroup(
 
 internal fun sanitizeMediaCaption(raw: String?): String? {
     val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    // Hide auto-generated upload filenames (e.g., media_1700000000_abcd1234.jpg)
-    if (trimmed.matches(Regex("^media_\\d+_[a-zA-Z0-9]+\\.[a-z0-9]{2,5}$"))) return null
+    // Hide auto-generated upload/camera filenames (e.g., media_1700000000_abcd1234.jpg)
+    if (trimmed.matches(Regex("^(media|capture)_\\d+_[a-zA-Z0-9]+\\.[a-z0-9]{2,5}$"))) return null
     return trimmed
 }
 

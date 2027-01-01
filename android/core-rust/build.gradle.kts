@@ -20,6 +20,7 @@ android {
 }
 
 dependencies {
+    implementation(libs.androidx.core.ktx)
     api(platform(libs.compose.bom))
     api(libs.compose.runtime)
     api(libs.kotlinx.coroutines.android)

@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -109,6 +110,12 @@ class TelecomCallManager(context: Context) {
      * disconnects an active call so the app layer can send the Matrix hangup signal to peers.
      */
     var onSystemCallEnded: ((roomId: String, callId: String) -> Unit)? = null
+
+    /** Invoked whenever an active call ends (local, remote, or system) for call history logging. */
+    var onCallFinished: ((ActiveCallUiState) -> Unit)? = null
+
+    /** Invoked when a ringing incoming call is missed (timed out or cancelled by caller before answer). */
+    var onIncomingCallMissed: ((IncomingCallUiState) -> Unit)? = null
 
     /**
      * Distributes this participant's ephemeral SFrame media key over Olm-encrypted Matrix to-device
@@ -188,19 +195,23 @@ class TelecomCallManager(context: Context) {
             ringTimeoutJob?.cancel()
             ringTimeoutJob = scope.launch {
                 delay(RING_TIMEOUT_MS)
-                if (_incomingCall.value?.callId == signal.callId) {
+                val timedOut = _incomingCall.value
+                if (timedOut != null && timedOut.callId == signal.callId) {
                     stopRingtone()
                     _incomingCall.value = null
+                    onIncomingCallMissed?.invoke(timedOut)
                 }
             }
         } else {
             recentRingsByRoom.remove(signal.roomId)
             // Peer hung up or declined — stop ringing only for the matching callId;
             // auto-end an active call only for 1:1 DMs
-            if (_incomingCall.value?.callId == signal.callId) {
+            val currentRinging = _incomingCall.value
+            if (currentRinging != null && currentRinging.callId == signal.callId) {
                 ringTimeoutJob?.cancel()
                 stopRingtone()
                 _incomingCall.value = null
+                onIncomingCallMissed?.invoke(currentRinging)
             }
             val currentActive = _activeCall.value
             if (currentActive != null &&
@@ -265,12 +276,14 @@ class TelecomCallManager(context: Context) {
         return ring
     }
 
-    fun dismissIncomingCall(): IncomingCallUiState? {
+    fun dismissIncomingCall(recordAsMissed: Boolean = false): IncomingCallUiState? {
         ringTimeoutJob?.cancel()
         ringTimeoutJob = null
         stopRingtone()
-        val current = _incomingCall.value
-        _incomingCall.value = null
+        val current = _incomingCall.getAndUpdate { null }
+        if (recordAsMissed && current != null) {
+            onIncomingCallMissed?.invoke(current)
+        }
         return current
     }
 
@@ -367,10 +380,7 @@ class TelecomCallManager(context: Context) {
                         // Already joining LiveKit room once accepted
                     },
                     onDisconnect = { cause ->
-                        val current = _activeCall.value
-                        if (current != null && current.callId == callId) {
-                            cleanupAfterSystemDisconnect(current)
-                        }
+                        cleanupAfterSystemDisconnect(callId)
                         disconnectSignal.complete(
                             TelecomDisconnectRequest(cause = cause, initiatedBySystem = true),
                         )
@@ -523,18 +533,22 @@ class TelecomCallManager(context: Context) {
         }
     }
 
-    private fun cleanupAfterSystemDisconnect(ended: ActiveCallUiState) {
-        recentRingsByRoom.remove(ended.roomId)
+    private fun cleanupAfterSystemDisconnect(callId: String) {
+        val claimed = _activeCall.getAndUpdate { current ->
+            if (current?.callId == callId) null else current
+        }
+        if (claimed == null || claimed.callId != callId) return
+        recentRingsByRoom.remove(claimed.roomId)
         stopRingtone()
-        cleanupLiveKit(clearPendingRoomId = ended.roomId)
+        cleanupLiveKit(clearPendingRoomId = claimed.roomId)
         if (usingFallbackAudio) {
             usingFallbackAudio = false
             applyFallbackSpeakerphone(false)
         }
-        _activeCall.value = null
         activeCallControlScope = null
         telecomEndpoints = emptyList()
-        onSystemCallEnded?.invoke(ended.roomId, ended.callId)
+        onCallFinished?.invoke(claimed)
+        onSystemCallEnded?.invoke(claimed.roomId, claimed.callId)
     }
 
     fun connectToLiveKit(
@@ -1136,8 +1150,11 @@ class TelecomCallManager(context: Context) {
         }
     }
 
-    fun endCall(disconnectCauseCode: Int = DisconnectCause.LOCAL): ActiveCallUiState? {
-        val ended = _activeCall.value
+    fun endCall(
+        disconnectCauseCode: Int = DisconnectCause.LOCAL,
+        recordHistory: Boolean = true,
+    ): ActiveCallUiState? {
+        val ended = _activeCall.getAndUpdate { null }
         ended?.roomId?.let { recentRingsByRoom.remove(it) }
         stopRingtone()
         cleanupLiveKit(clearPendingRoomId = ended?.roomId)
@@ -1146,7 +1163,9 @@ class TelecomCallManager(context: Context) {
             usingFallbackAudio = false
             applyFallbackSpeakerphone(false)
         }
-        _activeCall.value = null
+        if (ended != null && recordHistory) {
+            onCallFinished?.invoke(ended)
+        }
         return ended
     }
 

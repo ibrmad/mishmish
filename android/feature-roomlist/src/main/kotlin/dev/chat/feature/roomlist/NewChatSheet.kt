@@ -460,6 +460,7 @@ private fun DirectoryUserRow(
         TactileAvatar(
             seedKey = user.userId,
             displayName = user.displayName,
+            avatarModel = dev.chat.core.rust.media.matrixAvatarRequest(user.avatarMxc),
             size = 42.dp,
         )
         Spacer(Modifier.width(12.dp))

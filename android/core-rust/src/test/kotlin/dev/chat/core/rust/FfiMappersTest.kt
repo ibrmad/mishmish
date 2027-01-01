@@ -49,6 +49,7 @@ class FfiMappersTest {
         assertNull(sanitizeMediaCaption(null))
         assertNull(sanitizeMediaCaption("   "))
         assertNull(sanitizeMediaCaption("media_1735689012_a1b2c3d4.jpg"))
+        assertNull(sanitizeMediaCaption("capture_1735689012_a1b2c3d4.mp4"))
         assertEquals("Sunset at the beach", sanitizeMediaCaption("  Sunset at the beach  "))
     }
 }

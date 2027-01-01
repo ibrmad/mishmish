@@ -70,6 +70,7 @@ import dev.chat.core.design.components.coralGlow
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
+import dev.chat.core.rust.media.matrixAvatarRequest
 import dev.chat.core.rust.model.RoomSummaryUi
 import dev.chat.core.rust.model.SyncStatusUi
 
@@ -157,6 +158,7 @@ internal fun TimelineTopBar(
                             TactileAvatar(
                                 seedKey = room.roomId,
                                 displayName = room.displayName,
+                                avatarModel = matrixAvatarRequest(room.avatarMxc),
                                 size = 40.dp,
                                 modifier = Modifier.chatSharedElement("room_avatar_${room.roomId}"),
                             )

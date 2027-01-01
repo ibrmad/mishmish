@@ -26,5 +26,6 @@ android {
 dependencies {
     implementation(project(":core-design"))
     implementation(project(":core-rust"))
+    implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)
 }

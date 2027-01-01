@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
@@ -13,7 +14,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -28,13 +32,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.adamglin.PhosphorIcons
+import com.adamglin.phosphoricons.Regular
+import com.adamglin.phosphoricons.regular.Prohibit
+import com.adamglin.phosphoricons.regular.ShieldCheck
+import com.adamglin.phosphoricons.regular.UserMinus
 import dev.chat.core.design.components.BlurBehindWindow
+import dev.chat.core.design.components.IconMedallion
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
+import dev.chat.core.rust.media.matrixAvatarRequest
 import dev.chat.core.rust.model.DirectoryUserUi
+import dev.chat.core.rust.model.RoomMemberUi
 import dev.chat.core.rust.repo.ChatRepository
 import kotlinx.coroutines.delay
 
@@ -212,7 +226,12 @@ internal fun InviteMemberDialog(
                             .padding(horizontal = 6.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        TactileAvatar(seedKey = user.userId, displayName = user.displayName, size = 34.dp)
+                        TactileAvatar(
+                            seedKey = user.userId,
+                            displayName = user.displayName,
+                            avatarModel = matrixAvatarRequest(user.avatarMxc),
+                            size = 34.dp,
+                        )
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -256,4 +275,171 @@ internal fun InviteMemberDialog(
             }
         },
     )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun MemberActionsBottomSheet(
+    member: RoomMemberUi,
+    canChangeRole: Boolean,
+    onDismiss: () -> Unit,
+    onSetPowerLevel: (Long) -> Unit,
+    onKick: () -> Unit,
+    onBan: () -> Unit,
+) {
+    val palette = LocalChatPalette.current
+    var confirmBan by remember { mutableStateOf(false) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = palette.cardSurface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(bottom = 10.dp),
+            ) {
+                TactileAvatar(
+                    seedKey = member.userId,
+                    displayName = member.displayName,
+                    avatarModel = matrixAvatarRequest(member.avatarMxc),
+                    size = 44.dp,
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = member.displayName,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = member.userId,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (canChangeRole && !member.isInvited) {
+                val isMod = member.powerLevel >= 50L
+                MemberActionSheetRow(
+                    icon = PhosphorIcons.Regular.ShieldCheck,
+                    label = if (isMod) "Remove moderator role" else "Make moderator",
+                    tint = palette.accentContent,
+                    medallionBg = palette.accentSoft,
+                    onClick = { onSetPowerLevel(if (isMod) 0L else 50L) },
+                )
+                HorizontalDivider(
+                    color = palette.divider,
+                    thickness = 1.dp,
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
+            }
+
+            MemberActionSheetRow(
+                icon = PhosphorIcons.Regular.UserMinus,
+                label = if (member.isInvited) "Cancel invite" else "Remove from group",
+                tint = palette.destructive,
+                medallionBg = palette.destructiveSoft,
+                onClick = onKick,
+            )
+
+            MemberActionSheetRow(
+                icon = PhosphorIcons.Regular.Prohibit,
+                label = "Ban from group",
+                tint = palette.destructive,
+                medallionBg = palette.destructiveSoft,
+                onClick = { confirmBan = true },
+            )
+        }
+    }
+
+    if (confirmBan) {
+        AlertDialog(
+            onDismissRequest = { confirmBan = false },
+            containerColor = palette.cardSurface,
+            shape = RoundedCornerShape(26.dp),
+            title = {
+                BlurBehindWindow()
+                Text("Ban ${member.displayName}?", style = MaterialTheme.typography.titleLarge)
+            },
+            text = {
+                Text(
+                    text = "They will be removed and prevented from rejoining this group unless unbanned.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.secondaryText,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmBan = false
+                        onBan()
+                    },
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.destructive,
+                        contentColor = Color.White,
+                    ),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Ban", style = MaterialTheme.typography.labelLarge)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { confirmBan = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = palette.secondaryText)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun MemberActionSheetRow(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    medallionBg: Color,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 54.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .tactileClickable(onClick = onClick, pressedScale = 0.98f)
+            .padding(horizontal = 8.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconMedallion(
+            icon = icon,
+            contentDescription = null,
+            tint = tint,
+            containerColor = medallionBg,
+            visualSize = 38.dp,
+            iconSize = 18.dp,
+        )
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.Medium,
+            color = tint,
+        )
+    }
 }

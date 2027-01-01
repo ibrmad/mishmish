@@ -3,6 +3,7 @@ package dev.chat.app
 import android.app.PictureInPictureParams
 import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
@@ -16,15 +17,18 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chat.app.navigation.ChatAppNavigation
 import dev.chat.app.navigation.DeepLinkCallIntent
 import dev.chat.app.navigation.DeepLinkRoomIntent
+import dev.chat.app.navigation.SharedContentIntent
 import dev.chat.app.notifications.MishmishNotificationManager
 import dev.chat.core.design.theme.ChatTheme
 import dev.chat.core.rust.model.ThemeMode
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
 
     private val pendingOpenRoom = MutableStateFlow<DeepLinkRoomIntent?>(null)
     private val pendingIncomingCall = MutableStateFlow<DeepLinkCallIntent?>(null)
+    private val pendingSharedContent = MutableStateFlow<SharedContentIntent?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -32,7 +36,7 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
         )
-        handleNotificationIntent(intent)
+        handleNotificationIntent(intent, allowShare = savedInstanceState == null)
 
         val app = application as ChatApplication
         val repository = app.repository
@@ -42,6 +46,7 @@ class MainActivity : ComponentActivity() {
             val themeMode by repository.themeMode.collectAsStateWithLifecycle()
             val openRoom by pendingOpenRoom.collectAsStateWithLifecycle()
             val deepLinkCall by pendingIncomingCall.collectAsStateWithLifecycle()
+            val sharedContent by pendingSharedContent.collectAsStateWithLifecycle()
             val darkTheme = when (themeMode) {
                 ThemeMode.System -> isSystemInDarkTheme()
                 ThemeMode.Light -> false
@@ -55,6 +60,8 @@ class MainActivity : ComponentActivity() {
                     onConsumeDeepLinkRoom = { pendingOpenRoom.value = null },
                     deepLinkCall = deepLinkCall,
                     onConsumeDeepLinkCall = { pendingIncomingCall.value = null },
+                    sharedContent = sharedContent,
+                    onConsumeSharedContent = { pendingSharedContent.value = null },
                 )
             }
         }
@@ -63,7 +70,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleNotificationIntent(intent)
+        handleNotificationIntent(intent, allowShare = true)
     }
 
     override fun onResume() {
@@ -84,7 +91,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleNotificationIntent(intent: Intent?) {
+    private fun handleNotificationIntent(intent: Intent?, allowShare: Boolean) {
         intent ?: return
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
 
@@ -135,6 +142,101 @@ class MainActivity : ComponentActivity() {
                     accountUserId = payload.accountUserId,
                 )
             }
+            return
+        }
+
+        // External Android Share Sheet (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`)
+        if (allowShare) {
+            handleShareIntent(intent)
+        }
+    }
+
+    private fun handleShareIntent(intent: Intent) {
+        val action = intent.action ?: return
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.take(8_000)
+
+        val ownAuthority = "$packageName.fileprovider"
+        fun isAllowedExternalUri(uri: Uri): Boolean {
+            if (!uri.scheme.equals("content", ignoreCase = true)) return false
+            if (uri.userInfo != null) return false
+            val hostAuth = uri.authority
+                ?.substringAfterLast('@')
+                ?.takeIf { it.isNotBlank() }
+                ?: return false
+            if (hostAuth.equals(ownAuthority, ignoreCase = true)) return false
+            if (hostAuth.startsWith("$packageName.", ignoreCase = true)) return false
+            val providerInfo = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    packageManager.resolveContentProvider(
+                        hostAuth,
+                        android.content.pm.PackageManager.ComponentInfoFlags.of(0L),
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    packageManager.resolveContentProvider(hostAuth, 0)
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (providerInfo?.packageName == packageName) return false
+            return true
+        }
+
+        val uris = buildList {
+            if (action == Intent.ACTION_SEND) {
+                val stream = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (stream != null && isAllowedExternalUri(stream)) {
+                    add(stream)
+                }
+            } else {
+                val streams = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                streams?.asSequence()
+                    ?.filter(::isAllowedExternalUri)
+                    ?.distinct()
+                    ?.take(10)
+                    ?.forEach(::add)
+            }
+            // Fallback to ClipData when callers attach shared content via clipData instead of EXTRA_STREAM
+            if (isEmpty()) {
+                val clip = intent.clipData
+                if (clip != null) {
+                    for (i in 0 until clip.itemCount) {
+                        if (size >= 10) break
+                        val uri = clip.getItemAt(i)?.uri ?: continue
+                        if (isAllowedExternalUri(uri) && uri !in this) {
+                            add(uri)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Consume immediately so activity recreation or re-delivery never replays the share sheet
+        intent.action = Intent.ACTION_MAIN
+        intent.removeExtra(Intent.EXTRA_TEXT)
+        intent.removeExtra(Intent.EXTRA_STREAM)
+        intent.clipData = null
+
+        if (sharedText != null || uris.isNotEmpty()) {
+            pendingSharedContent.value = SharedContentIntent(
+                text = sharedText,
+                uris = uris.toImmutableList(),
+            )
         }
     }
 }

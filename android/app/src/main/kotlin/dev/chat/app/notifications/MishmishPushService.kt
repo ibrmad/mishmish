@@ -67,7 +67,7 @@ class MishmishPushService : PushService() {
                             MishmishNotificationManager.cancelCallNotification(appContext, callId)
                             withContext(Dispatchers.Main.immediate) {
                                 if (app.telecomCallManager.incomingCall.value?.callId == callId) {
-                                    app.telecomCallManager.dismissIncomingCall()
+                                    app.telecomCallManager.dismissIncomingCall(recordAsMissed = true)
                                 }
                             }
                         }

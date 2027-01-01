@@ -23,6 +23,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -46,9 +47,12 @@ import androidx.media3.ui.PlayerView
 import com.adamglin.PhosphorIcons
 import com.adamglin.phosphoricons.Bold
 import com.adamglin.phosphoricons.Fill
+import com.adamglin.phosphoricons.Regular
 import com.adamglin.phosphoricons.bold.X
 import com.adamglin.phosphoricons.fill.SpeakerHigh
 import com.adamglin.phosphoricons.fill.SpeakerSlash
+import com.adamglin.phosphoricons.regular.DownloadSimple
+import com.adamglin.phosphoricons.regular.ShareNetwork
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -56,6 +60,7 @@ import dev.chat.core.rust.media.MatrixMediaRequest
 import java.io.File
 import kotlin.math.abs
 
+@Immutable
 data class HeroVideoPayload(
     val mxcUri: String,
     val encryptedFileJson: String?,
@@ -71,6 +76,8 @@ data class HeroVideoPayload(
 fun HeroVideoPlayer(
     video: HeroVideoPayload,
     resolveMediaFile: suspend (MatrixMediaRequest) -> File?,
+    onSave: () -> Unit = {},
+    onShare: () -> Unit = {},
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -78,8 +85,8 @@ fun HeroVideoPlayer(
     val context = LocalContext.current
     val palette = LocalChatPalette.current
 
-    var localFile by remember(video.mxcUri) { mutableStateOf<File?>(null) }
-    var loadError by remember(video.mxcUri) { mutableStateOf<String?>(null) }
+    var localFile by remember(video.mxcUri, video.encryptedFileJson) { mutableStateOf<File?>(null) }
+    var loadError by remember(video.mxcUri, video.encryptedFileJson) { mutableStateOf<String?>(null) }
     var isMuted by remember { mutableStateOf(false) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
 
@@ -208,43 +215,30 @@ fun HeroVideoPlayer(
                     color = Color(0xFFC2B8AE),
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.14f))
-                        .tactileClickable(
-                            onClick = { isMuted = !isMuted },
-                            pressedScale = 0.88f,
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = if (isMuted) PhosphorIcons.Fill.SpeakerSlash else PhosphorIcons.Fill.SpeakerHigh,
-                        contentDescription = if (isMuted) "Unmute" else "Mute",
-                        tint = Color.White,
-                        modifier = Modifier.size(19.dp),
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.14f))
-                        .tactileClickable(
-                            onClick = onDismiss,
-                            pressedScale = 0.88f,
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = PhosphorIcons.Bold.X,
-                        contentDescription = "Close video",
-                        tint = Color.White,
-                        modifier = Modifier.size(19.dp),
-                    )
-                }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                ViewerHeaderActionButton(
+                    icon = PhosphorIcons.Regular.DownloadSimple,
+                    contentDescription = "Save video to gallery",
+                    onClick = onSave,
+                )
+                ViewerHeaderActionButton(
+                    icon = PhosphorIcons.Regular.ShareNetwork,
+                    contentDescription = "Share video",
+                    onClick = onShare,
+                )
+                ViewerHeaderActionButton(
+                    icon = if (isMuted) PhosphorIcons.Fill.SpeakerSlash else PhosphorIcons.Fill.SpeakerHigh,
+                    contentDescription = if (isMuted) "Unmute" else "Mute",
+                    onClick = { isMuted = !isMuted },
+                )
+                ViewerHeaderActionButton(
+                    icon = PhosphorIcons.Bold.X,
+                    contentDescription = "Close video",
+                    onClick = onDismiss,
+                )
             }
         }
     }

@@ -101,6 +101,7 @@ fun RoomListScreen(
     val typingByRoom by repository.typingByRoom.collectAsStateWithLifecycle()
     val syncStatus by repository.syncStatus.collectAsStateWithLifecycle()
     val authState by repository.authState.collectAsStateWithLifecycle()
+    val callHistory by repository.callHistory.collectAsStateWithLifecycle()
 
     var selectedDestinationIdx by rememberSaveable { mutableIntStateOf(0) }
     val selectedDestination = HomeDestination.entries[selectedDestinationIdx]
@@ -256,12 +257,18 @@ fun RoomListScreen(
                                 }
                             },
                             onJoinActiveCall = onJoinActiveCall,
+                            onStartVideoCall = onStartVideoCall,
+                            onTogglePin = { room -> repository.toggleRoomPinned(room.roomId, !room.isPinned) },
+                            onToggleMute = { room -> repository.toggleRoomMuted(room.roomId) },
+                            onMarkRead = { room -> repository.markRoomAsReadNow(room.roomId) },
                         )
 
                         HomeDestination.Calls -> CallsDestinationContent(
                             rooms = allRooms,
+                            callHistory = callHistory,
                             onStartVoiceCall = onJoinActiveCall,
                             onStartVideoCall = onStartVideoCall,
+                            onClearCallHistory = repository::clearCallHistory,
                         )
 
                         HomeDestination.Settings -> SettingsDestinationContent(

@@ -42,8 +42,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,6 +64,7 @@ import com.adamglin.phosphoricons.Fill
 import com.adamglin.phosphoricons.Regular
 import com.adamglin.phosphoricons.bold.Plus
 import com.adamglin.phosphoricons.bold.X
+import com.adamglin.phosphoricons.fill.BellSlash
 import com.adamglin.phosphoricons.fill.Phone
 import com.adamglin.phosphoricons.fill.PushPin
 import com.adamglin.phosphoricons.regular.ChatCircleText
@@ -80,6 +83,7 @@ import dev.chat.core.design.components.chatSharedElement
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
+import dev.chat.core.rust.media.matrixAvatarRequest
 import dev.chat.core.rust.model.FolderId
 import dev.chat.core.rust.model.FolderTabUi
 import dev.chat.core.rust.model.MessageSearchHitUi
@@ -103,10 +107,15 @@ internal fun ChatsDestinationContent(
     onRoomClick: (RoomSummaryUi) -> Unit,
     onSearchHitClick: (MessageSearchHitUi) -> Unit,
     onJoinActiveCall: (RoomSummaryUi) -> Unit,
+    onStartVideoCall: (RoomSummaryUi) -> Unit = onJoinActiveCall,
+    onTogglePin: (RoomSummaryUi) -> Unit = {},
+    onToggleMute: (RoomSummaryUi) -> Unit = {},
+    onMarkRead: (RoomSummaryUi) -> Unit = {},
 ) {
     val palette = LocalChatPalette.current
     val pagerState = rememberPagerState(pageCount = { folders.size.coerceAtLeast(1) })
     val scope = rememberCoroutineScope()
+    var quickActionRoom by remember { mutableStateOf<RoomSummaryUi?>(null) }
     val activeCallRooms = remember(allRooms) { allRooms.filter { it.activeCallParticipants > 0 } }
     val capsuleOptions = remember(folders) {
         folders.map { CapsuleTabOption(it.title, it.unreadCount) }
@@ -272,6 +281,7 @@ internal fun ChatsDestinationContent(
                                         room = room,
                                         typingNames = typingByRoom[room.roomId].orEmpty(),
                                         onClick = { onRoomClick(room) },
+                                        onLongPress = { if (!room.isInvited) quickActionRoom = room },
                                         onJoinCall = { onJoinActiveCall(room) },
                                     )
                                     if (index < filteredRooms.lastIndex) {
@@ -319,6 +329,34 @@ internal fun ChatsDestinationContent(
                 }
             }
         }
+    }
+
+    val actionTarget = quickActionRoom
+    if (actionTarget != null) {
+        RoomQuickActionsBottomSheet(
+            room = actionTarget,
+            onDismiss = { quickActionRoom = null },
+            onTogglePin = {
+                quickActionRoom = null
+                onTogglePin(actionTarget)
+            },
+            onToggleMute = {
+                quickActionRoom = null
+                onToggleMute(actionTarget)
+            },
+            onMarkRead = {
+                quickActionRoom = null
+                onMarkRead(actionTarget)
+            },
+            onVoiceCall = {
+                quickActionRoom = null
+                onJoinActiveCall(actionTarget)
+            },
+            onVideoCall = {
+                quickActionRoom = null
+                onStartVideoCall(actionTarget)
+            },
+        )
     }
 }
 
@@ -489,6 +527,7 @@ private fun RoomRowItem(
     room: RoomSummaryUi,
     typingNames: List<String> = emptyList(),
     onClick: () -> Unit,
+    onLongPress: () -> Unit = {},
     onJoinCall: () -> Unit,
 ) {
     val palette = LocalChatPalette.current
@@ -506,6 +545,7 @@ private fun RoomRowItem(
             .tactileClickable(
                 onClick = onClick,
                 pressedScale = 0.985f,
+                onLongClick = if (!room.isInvited) onLongPress else null,
             )
             .padding(horizontal = 15.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -513,6 +553,7 @@ private fun RoomRowItem(
         TactileAvatar(
             seedKey = room.roomId,
             displayName = room.displayName,
+            avatarModel = matrixAvatarRequest(room.avatarMxc),
             size = 52.dp,
             modifier = Modifier.chatSharedElement("room_avatar_${room.roomId}"),
         )
@@ -602,7 +643,31 @@ private fun RoomRowItem(
                     }
                 }
 
-                if (room.isPinned && room.unreadCount == 0) {
+                if (room.isInvited) {
+                    Surface(
+                        color = palette.accentSoft,
+                        shape = CircleShape,
+                    ) {
+                        Text(
+                            text = "Invite",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.accentContent,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+
+                if (room.isMuted && room.unreadCount == 0 && !room.isInvited) {
+                    Icon(
+                        imageVector = PhosphorIcons.Fill.BellSlash,
+                        contentDescription = "Muted",
+                        tint = palette.secondaryText.copy(alpha = 0.72f),
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+
+                if (room.isPinned && room.unreadCount == 0 && !room.isInvited) {
                     Icon(
                         imageVector = PhosphorIcons.Fill.PushPin,
                         contentDescription = "Pinned",

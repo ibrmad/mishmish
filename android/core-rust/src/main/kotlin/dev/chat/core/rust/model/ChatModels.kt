@@ -132,7 +132,18 @@ sealed interface MessageContentUi {
         val mxcUri: String,
         val encryptedFileJson: String? = null,
         val isAnimated: Boolean,
+        val isLottieTgs: Boolean = false,
+        val mimeType: String = "image/png",
         val packName: String?,
+    ) : MessageContentUi
+
+    @Immutable
+    data class FileAttachment(
+        val filename: String,
+        val mxcUri: String,
+        val encryptedFileJson: String? = null,
+        val mimeType: String,
+        val sizeBytes: Long? = null,
     ) : MessageContentUi
 }
 
@@ -157,6 +168,7 @@ data class TimelineRowUi(
             is MessageContentUi.VoiceNote -> "voice"
             is MessageContentUi.VideoNote -> "video_note"
             is MessageContentUi.Sticker -> "sticker"
+            is MessageContentUi.FileAttachment -> "file"
         }
 }
 
@@ -201,11 +213,38 @@ data class RoomMemberUi(
 data class RoomDetailsUi(
     val roomId: String,
     val displayName: String,
+    val avatarMxc: String? = null,
     val topic: String? = null,
+    val inviteLink: String? = null,
     val isDirect: Boolean = false,
     val isEncrypted: Boolean = true,
     val isPinned: Boolean = false,
     val members: ImmutableList<RoomMemberUi> = persistentListOf(),
+)
+
+@Immutable
+data class OwnProfileUi(
+    val userId: String,
+    val displayName: String? = null,
+    val avatarMxc: String? = null,
+)
+
+enum class CallHistoryDirection {
+    Outgoing,
+    Incoming,
+    Missed,
+}
+
+@Immutable
+data class CallHistoryEntryUi(
+    val id: String,
+    val roomId: String,
+    val roomName: String,
+    val avatarMxc: String? = null,
+    val isVideo: Boolean,
+    val direction: CallHistoryDirection,
+    val timestampMs: Long,
+    val durationMs: Long = 0L,
 )
 
 enum class StickerShape(val label: String) {
