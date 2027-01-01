@@ -1,6 +1,7 @@
 package dev.chat.app.notifications
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
@@ -106,18 +107,18 @@ object MishmishNotificationManager {
         context: Context,
         payload: PushNotificationUi,
         accountUserId: String? = null,
-    ) {
+    ): Boolean {
         if (payload.kind == PushNotificationKindUi.CallHangup) {
             payload.callId?.takeIf { it.isNotBlank() }?.let { cancelCallNotification(context, it) }
-            return
+            return false
         }
-        if (!hasNotificationPermission(context)) return
+        if (!hasNotificationPermission(context)) return false
         val dedupeKey = when (payload.kind) {
             PushNotificationKindUi.VoiceCall, PushNotificationKindUi.VideoCall ->
-                "call:${payload.callId?.takeIf { it.isNotBlank() } ?: payload.eventId}"
+                "call:${payload.callId?.trim()?.takeIf { it.isNotEmpty() } ?: payload.eventId}"
             else -> payload.eventId
         }
-        if (!markEventNotifiedIfNew(dedupeKey)) return
+        if (!markEventNotifiedIfNew(dedupeKey)) return false
         NotificationChannels.ensureCreated(context)
         when (payload.kind) {
             PushNotificationKindUi.VoiceCall, PushNotificationKindUi.VideoCall ->
@@ -126,6 +127,7 @@ object MishmishNotificationManager {
                 showMessageNotification(context, payload, accountUserId = accountUserId)
             PushNotificationKindUi.CallHangup -> Unit
         }
+        return true
     }
 
     fun showMessageNotification(
@@ -445,6 +447,8 @@ object MishmishNotificationManager {
         val notification = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_CALLS)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setColor(0xFF27724E.toInt())
+            .setContentTitle(safeCallerName)
+            .setContentText(if (isVideo) "Incoming video call" else "Incoming voice call")
             .setStyle(callStyle)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_MAX)
@@ -454,6 +458,9 @@ object MishmishNotificationManager {
             .setFullScreenIntent(fullScreenPendingIntent, true)
             .setTimeoutAfter(45_000L)
             .build()
+            .apply {
+                flags = flags or Notification.FLAG_INSISTENT
+            }
 
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.notify(notifId, notification)
@@ -517,17 +524,24 @@ object MishmishNotificationManager {
     }
 
     fun cancelCallNotification(context: Context, callId: String) {
-        markCallHandled(callId)
-        pendingCallPayloads.entries.removeIf { it.value.callId == callId }
+        val clean = callId.trim().takeIf { it.isNotEmpty() } ?: return
+        markCallHandled(clean)
+        pendingCallPayloads.entries.removeIf { it.value.callId == clean }
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        manager.cancel(callNotificationId(callId))
+        manager.cancel(callNotificationId(clean))
     }
 
-    /** Marks a callId as already handled (foreground ring or hangup) so a delayed push won't re-ring. */
-    fun markCallHandled(callId: String) {
+    /**
+     * Marks a callId as already handled (foreground ring or hangup) so a delayed push won't
+     * re-ring. Returns `true` if this callId had not been handled yet, or `false` if duplicate
+     * or already cancelled.
+     */
+    fun markCallHandled(callId: String): Boolean {
         val clean = callId.trim()
-        if (clean.isNotEmpty()) {
+        return if (clean.isNotEmpty()) {
             markEventNotifiedIfNew("call:$clean")
+        } else {
+            false
         }
     }
 

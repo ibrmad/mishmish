@@ -689,17 +689,39 @@ class ChatRepository(context: Context? = null) {
         }
     }
 
-    suspend fun resolvePushNotification(roomId: String, eventId: String): PushNotificationUi? =
+    data class ResolvedPushNotification(
+        val payload: PushNotificationUi,
+        val accountUserId: String?,
+    )
+
+    suspend fun resolvePushNotification(roomId: String, eventId: String): ResolvedPushNotification? =
         withContext(Dispatchers.IO) {
-            if (activeVisibleRoomId == roomId) return@withContext null
             if (!ensureSessionRestoredForBackground()) return@withContext null
             if (!isPushEnabled()) return@withContext null
-            // Check muted rooms after session restore so cold wake-ups have loaded _mutedRoomIds
-            if (roomId in _mutedRoomIds.value) return@withContext null
+            val startGen = signOutGeneration.get()
             val session = liveSession ?: return@withContext null
             try {
-                val resolved = session.resolvePushNotification(roomId, eventId) ?: return@withContext null
-                resolved.toUi()
+                val resolved = session.resolvePushNotification(roomId, eventId)?.toUi()
+                    ?: return@withContext null
+                // Re-verify session ownership after network I/O so sign-out or account switch
+                // never leaks notifications or tags them with another account's userId.
+                if (liveSession !== session || signOutGeneration.get() != startGen || !isPushEnabled()) {
+                    return@withContext null
+                }
+                val isCallEvent = resolved.kind == PushNotificationKindUi.VoiceCall ||
+                    resolved.kind == PushNotificationKindUi.VideoCall ||
+                    resolved.kind == PushNotificationKindUi.CallHangup
+                // Suppress regular message banners while already viewing that room, but never
+                // drop incoming call rings or hangups so calls ring immediately even if sync lags.
+                if (!isCallEvent && activeVisibleRoomId == roomId) return@withContext null
+                // Check muted rooms after session restore (allow CallHangup to cancel any ring)
+                if (resolved.kind != PushNotificationKindUi.CallHangup && roomId in _mutedRoomIds.value) {
+                    return@withContext null
+                }
+                ResolvedPushNotification(
+                    payload = resolved,
+                    accountUserId = session.userId(),
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

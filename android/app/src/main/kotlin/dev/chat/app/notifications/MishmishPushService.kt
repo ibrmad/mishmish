@@ -3,6 +3,7 @@ package dev.chat.app.notifications
 import android.os.PowerManager
 import android.util.Log
 import dev.chat.app.ChatApplication
+import dev.chat.core.rust.model.IncomingCallSignalUi
 import dev.chat.core.rust.model.PushNotificationKindUi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -59,24 +60,82 @@ class MishmishPushService : PushService() {
                         app.repository.wakeSyncForBackground()
                         return@withTimeout
                     }
-                    val resolved = app.repository.resolvePushNotification(parsed.roomId, parsed.eventId)
+                    val resolvedResult = app.repository.resolvePushNotification(parsed.roomId, parsed.eventId)
                         ?: return@withTimeout
-                    if (resolved.kind == PushNotificationKindUi.CallHangup) {
-                        val callId = resolved.callId
-                        if (!callId.isNullOrBlank()) {
-                            MishmishNotificationManager.cancelCallNotification(appContext, callId)
-                            withContext(Dispatchers.Main.immediate) {
-                                if (app.telecomCallManager.incomingCall.value?.callId == callId) {
-                                    app.telecomCallManager.dismissIncomingCall(recordAsMissed = true)
+                    val resolved = resolvedResult.payload
+                    val accountUserId = resolvedResult.accountUserId
+                    when (resolved.kind) {
+                        PushNotificationKindUi.CallHangup -> {
+                            val callId = resolved.callId?.trim()
+                            if (!callId.isNullOrBlank()) {
+                                withContext(Dispatchers.Main.immediate) {
+                                    MishmishNotificationManager.cancelCallNotification(appContext, callId)
+                                    app.telecomCallManager.onIncomingCallSignal(
+                                        IncomingCallSignalUi(
+                                            callId = callId,
+                                            roomId = resolved.roomId,
+                                            roomName = resolved.roomName,
+                                            callerId = resolved.senderId,
+                                            callerName = resolved.senderName,
+                                            isVideo = false,
+                                            isRing = false,
+                                            isDirect = resolved.isDirect,
+                                        ),
+                                        playRingtone = false,
+                                    )
                                 }
                             }
                         }
-                    } else {
-                        MishmishNotificationManager.showNotification(
-                            appContext,
-                            resolved,
-                            accountUserId = app.repository.currentUserId(),
-                        )
+                        PushNotificationKindUi.VoiceCall, PushNotificationKindUi.VideoCall -> {
+                            val callId = resolved.callId?.trim()?.takeIf { it.isNotEmpty() } ?: resolved.eventId
+                            val incomingSignal = IncomingCallSignalUi(
+                                callId = callId,
+                                roomId = resolved.roomId,
+                                roomName = resolved.roomName,
+                                callerId = resolved.senderId,
+                                callerName = resolved.senderName,
+                                isVideo = resolved.kind == PushNotificationKindUi.VideoCall,
+                                isRing = true,
+                                isDirect = resolved.isDirect,
+                            )
+                            // Evaluate foreground/active-call state and ring atomically on Main so
+                            // UnifiedPush and Sliding Sync can never double-ring or leak a stuck
+                            // FLAG_INSISTENT notification over an active call.
+                            withContext(Dispatchers.Main.immediate) {
+                                if (app.telecomCallManager.activeCall.value != null ||
+                                    app.telecomCallManager.incomingCall.value != null
+                                ) {
+                                    return@withContext
+                                }
+                                if (app.isAppInForeground) {
+                                    if (MishmishNotificationManager.markCallHandled(callId)) {
+                                        app.telecomCallManager.onIncomingCallSignal(
+                                            incomingSignal,
+                                            playRingtone = true,
+                                        )
+                                    }
+                                } else {
+                                    val posted = MishmishNotificationManager.showNotification(
+                                        appContext,
+                                        resolved,
+                                        accountUserId = accountUserId,
+                                    )
+                                    if (posted) {
+                                        app.telecomCallManager.onIncomingCallSignal(
+                                            incomingSignal,
+                                            playRingtone = false,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        else -> {
+                            MishmishNotificationManager.showNotification(
+                                appContext,
+                                resolved,
+                                accountUserId = accountUserId,
+                            )
+                        }
                     }
                 }
             } catch (_: TimeoutCancellationException) {

@@ -104,6 +104,7 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                 )
             }
             onIncomingCallMissed = { missed ->
+                MishmishNotificationManager.cancelCallNotification(this@ChatApplication, missed.callId)
                 repository.recordCallHistory(
                     callId = missed.callId,
                     roomId = missed.roomId,
@@ -192,9 +193,11 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                     MishmishNotificationManager.cancelCallNotification(this@ChatApplication, signal.callId)
                     telecomCallManager.onIncomingCallSignal(signal, playRingtone = false)
                 } else if (isAppInForeground) {
-                    // Foreground incoming call overlay owns ringing; mark handled so delayed push won't duplicate
-                    MishmishNotificationManager.markCallHandled(signal.callId)
-                    telecomCallManager.onIncomingCallSignal(signal, playRingtone = true)
+                    // Foreground incoming call overlay owns ringing; check dedupe so a delayed
+                    // ring after hangup/decline or background push never double-rings.
+                    if (MishmishNotificationManager.markCallHandled(signal.callId)) {
+                        telecomCallManager.onIncomingCallSignal(signal, playRingtone = true)
+                    }
                 } else {
                     val canAlertInBackground = repository.pushStatus.value.enabled &&
                         signal.roomId !in repository.mutedRoomIds.value &&
@@ -202,7 +205,7 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                         telecomCallManager.incomingCall.value == null &&
                         MishmishNotificationManager.hasNotificationPermission(this@ChatApplication)
                     if (canAlertInBackground) {
-                        MishmishNotificationManager.showNotification(
+                        val posted = MishmishNotificationManager.showNotification(
                             this@ChatApplication,
                             PushNotificationUi(
                                 roomId = signal.roomId,
@@ -218,9 +221,14 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                             ),
                             accountUserId = repository.currentUserId(),
                         )
-                        // CHANNEL_CALLS notification plays the ringtone; don't double-ring in TelecomCallManager
-                        telecomCallManager.onIncomingCallSignal(signal, playRingtone = false)
-                    } else {
+                        if (posted) {
+                            // CHANNEL_CALLS notification plays the ringtone; don't double-ring in TelecomCallManager
+                            telecomCallManager.onIncomingCallSignal(signal, playRingtone = false)
+                        }
+                    } else if (telecomCallManager.activeCall.value == null &&
+                        telecomCallManager.incomingCall.value == null &&
+                        MishmishNotificationManager.markCallHandled(signal.callId)
+                    ) {
                         telecomCallManager.onIncomingCallSignal(signal, playRingtone = false)
                     }
                 }

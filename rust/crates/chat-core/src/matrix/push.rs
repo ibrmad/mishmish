@@ -1,14 +1,15 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use matrix_sdk::Room;
 use matrix_sdk::deserialized_responses::TimelineEventKind;
+use matrix_sdk::notification_settings::{IsEncrypted, IsOneToOne, RoomNotificationMode};
 use matrix_sdk::ruma::api::client::push::{PusherIds, PusherInit, PusherKind};
 use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation};
 use matrix_sdk::ruma::events::sticker::OriginalSyncStickerEvent;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
-use matrix_sdk::ruma::push::{HttpPusherData, PushFormat};
-use matrix_sdk::ruma::{EventId, RoomId};
+use matrix_sdk::ruma::push::{HttpPusherData, PredefinedOverrideRuleId, PushFormat, RuleKind};
+use matrix_sdk::ruma::{EventId, RoomId, UserId};
+use matrix_sdk::{Room, RoomState};
 use matrix_sdk_ui::notification_client::{
     NotificationClient, NotificationClientTimeouts, NotificationEvent, NotificationItem,
     NotificationProcessSetup, NotificationStatus, RawNotificationEvent,
@@ -22,6 +23,7 @@ use super::{LiveMatrixSession, build_http_client, normalize_homeserver_url, read
 
 const CALL_SIGNAL_EVENT_TYPE: &str = "dev.chat.call.signal";
 const MAX_CALL_SIGNAL_AGE_MS: u64 = 60_000;
+const MAX_CALL_ID_LEN: usize = 128;
 const MAX_LIVE_NOTIFICATION_AGE_MS: u64 = 120_000;
 const MAX_UP_DISCOVERY_BODY_BYTES: usize = 64 * 1024;
 const DEFAULT_UNIFIEDPUSH_MATRIX_GATEWAY: &str =
@@ -167,29 +169,39 @@ impl LiveMatrixSession {
             .await
             .map_err(|e| ChatError::Network(format!("notification fetch failed: {e}")))?;
 
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+
         match status {
             NotificationStatus::Event(item) => {
                 // Skip notifications emitted by our own account
                 if self.client.user_id() == Some(item.event.sender()) {
                     return Ok(None);
                 }
-                let now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
                 let Some(mapped) = map_notification_item(room_id_str, event_id_str, &item, now_ms)
                 else {
                     return Ok(None);
                 };
 
-                // Fail closed for incoming call rings: verify that THIS specific event was
-                // actually decrypted from Megolm (not a plaintext injection into an encrypted room).
+                // Fail closed for ALL call signals (rings and hangups): verify that THIS specific
+                // event was actually decrypted from Megolm (not a plaintext injection).
                 if matches!(
                     mapped.kind,
-                    PushNotificationKind::VoiceCall | PushNotificationKind::VideoCall
+                    PushNotificationKind::VoiceCall
+                        | PushNotificationKind::VideoCall
+                        | PushNotificationKind::CallHangup
                 ) {
-                    let Some(room) = self.client.get_room(&room_id) else {
+                    let Some(room) = notif_client
+                        .get_room(&room_id)
+                        .or_else(|| self.client.get_room(&room_id))
+                    else {
                         return Ok(None);
                     };
+                    if room.state() != RoomState::Joined || !room.encryption_state().is_encrypted()
+                    {
+                        return Ok(None);
+                    }
                     let Ok(timeline_ev) = room.event(&event_id, None).await else {
                         return Ok(None);
                     };
@@ -200,10 +212,119 @@ impl LiveMatrixSession {
 
                 Ok(Some(mapped))
             }
-            NotificationStatus::EventFilteredOut
-            | NotificationStatus::EventRedacted
-            | NotificationStatus::EventNotFound => Ok(None),
+            NotificationStatus::EventFilteredOut => {
+                // Standard Matrix push rules have no rule matching custom `dev.chat.call.signal`
+                // events after Megolm decryption (the server only pushed on `m.room.encrypted`).
+                // Recover verified, decrypted call signals here while still honoring global/room
+                // mute and ignored users, and failing closed on any plaintext or non-call event.
+                self.resolve_filtered_call_signal(
+                    notif_client,
+                    &room_id,
+                    &event_id,
+                    room_id_str,
+                    event_id_str,
+                    now_ms,
+                )
+                .await
+            }
+            NotificationStatus::EventRedacted | NotificationStatus::EventNotFound => Ok(None),
         }
+    }
+
+    async fn resolve_filtered_call_signal(
+        &self,
+        notif_client: &NotificationClient,
+        room_id: &RoomId,
+        event_id: &EventId,
+        room_id_str: &str,
+        event_id_str: &str,
+        now_ms: u64,
+    ) -> ChatResult<Option<PushNotificationEvent>> {
+        let Some(room) = notif_client
+            .get_room(room_id)
+            .or_else(|| self.client.get_room(room_id))
+        else {
+            return Ok(None);
+        };
+        if room.state() != RoomState::Joined || !room.encryption_state().is_encrypted() {
+            return Ok(None);
+        }
+        let Ok(timeline_ev) = room.event(event_id, None).await else {
+            return Ok(None);
+        };
+        // Fail closed: call signals MUST be decrypted from Megolm
+        if !matches!(timeline_ev.kind, TimelineEventKind::Decrypted(_)) {
+            return Ok(None);
+        }
+
+        let own_uid = self.client.user_id().map(matrix_sdk::ruma::UserId::as_str);
+        let Some(parsed) =
+            parse_decrypted_call_signal_event(timeline_ev.raw().json().get(), own_uid, now_ms)
+        else {
+            return Ok(None);
+        };
+
+        let Ok(sender_uid) = UserId::parse(&parsed.sender_id) else {
+            return Ok(None);
+        };
+        // Use the room's client (freshly synced by NotificationClient on cold wake-ups)
+        let room_client = room.client();
+        if room_client.is_user_ignored(&sender_uid).await {
+            return Ok(None);
+        }
+        let is_direct = room.is_direct().await.unwrap_or(false);
+
+        let (kind, call_id, body) = match parsed.signal {
+            CallSignalPush::Ring { call_id, is_video } => {
+                if is_room_muted_for_calls(&room, is_direct).await {
+                    return Ok(None);
+                }
+                let kind = if is_video {
+                    PushNotificationKind::VideoCall
+                } else {
+                    PushNotificationKind::VoiceCall
+                };
+                let body = if is_video {
+                    "Incoming video call".to_string()
+                } else {
+                    "Incoming voice call".to_string()
+                };
+                (kind, call_id, body)
+            }
+            CallSignalPush::Hangup { call_id } => {
+                (PushNotificationKind::CallHangup, call_id, String::new())
+            }
+            CallSignalPush::Suppress => return Ok(None),
+        };
+
+        let member_display_name = room
+            .get_member_no_sync(&sender_uid)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|m| m.display_name().map(ToString::to_string));
+        let sender_name = resolve_sender_name(member_display_name.as_deref(), &parsed.sender_id);
+        let room_name = room
+            .display_name()
+            .await
+            .ok()
+            .map(|n| n.to_string())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sender_name.clone());
+
+        Ok(Some(PushNotificationEvent {
+            room_id: room_id_str.to_string(),
+            event_id: event_id_str.to_string(),
+            room_name,
+            sender_id: parsed.sender_id,
+            sender_name,
+            body,
+            is_direct,
+            kind,
+            call_id: Some(call_id),
+            timestamp_ms: i64::try_from(parsed.origin_ts_ms).unwrap_or(0),
+        }))
     }
 
     /// Subscribes to live decrypted incoming messages and stickers arriving over Sliding Sync so
@@ -587,25 +708,26 @@ fn classify_call_signal_push(
         return CallSignalPush::Suppress;
     };
 
+    // Fail closed for ALL call signals (ring & hangup): require encrypted room & freshness <= 60s
+    if !is_room_encrypted {
+        return CallSignalPush::Suppress;
+    }
+    if now_ms > 0
+        && (event_ts_ms == 0 || now_ms.saturating_sub(event_ts_ms) > MAX_CALL_SIGNAL_AGE_MS)
+    {
+        return CallSignalPush::Suppress;
+    }
+    let Some(call_id) = content
+        .get("call_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= MAX_CALL_ID_LEN)
+    else {
+        return CallSignalPush::Suppress;
+    };
+
     match sig_kind {
         "ring" => {
-            // Fail closed: refuse call rings from unencrypted rooms or stale/missing-timestamp events
-            if !is_room_encrypted {
-                return CallSignalPush::Suppress;
-            }
-            if now_ms > 0
-                && (event_ts_ms == 0 || now_ms.saturating_sub(event_ts_ms) > MAX_CALL_SIGNAL_AGE_MS)
-            {
-                return CallSignalPush::Suppress;
-            }
-            let Some(call_id) = content
-                .get("call_id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return CallSignalPush::Suppress;
-            };
             let is_video = content
                 .get("is_video")
                 .and_then(serde_json::Value::as_bool)
@@ -615,21 +737,77 @@ fn classify_call_signal_push(
                 is_video,
             }
         }
-        "hangup" => {
-            let Some(call_id) = content
-                .get("call_id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return CallSignalPush::Suppress;
-            };
-            CallSignalPush::Hangup {
-                call_id: call_id.to_string(),
-            }
-        }
+        "hangup" => CallSignalPush::Hangup {
+            call_id: call_id.to_string(),
+        },
         _ => CallSignalPush::Suppress,
     }
+}
+
+async fn is_room_muted_for_calls(room: &Room, is_direct: bool) -> bool {
+    let notif_settings = room.client().notification_settings().await;
+    let master_muted = notif_settings
+        .is_push_rule_enabled(
+            RuleKind::Override,
+            PredefinedOverrideRuleId::Master.as_str(),
+        )
+        .await
+        .unwrap_or(false);
+    if master_muted {
+        return true;
+    }
+    let effective_mode = match notif_settings
+        .get_user_defined_room_notification_mode(room.room_id())
+        .await
+        .or_else(|| room.cached_user_defined_notification_mode())
+    {
+        Some(mode) => mode,
+        None => {
+            notif_settings
+                .get_default_room_notification_mode(IsEncrypted::Yes, IsOneToOne::from(is_direct))
+                .await
+        }
+    };
+    effective_mode == RoomNotificationMode::Mute
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedCallSignalEvent {
+    sender_id: String,
+    origin_ts_ms: u64,
+    signal: CallSignalPush,
+}
+
+fn parse_decrypted_call_signal_event(
+    raw_json_str: &str,
+    own_user_id: Option<&str>,
+    now_ms: u64,
+) -> Option<ParsedCallSignalEvent> {
+    let raw_json: serde_json::Value = serde_json::from_str(raw_json_str).ok()?;
+    if raw_json.get("type").and_then(serde_json::Value::as_str) != Some(CALL_SIGNAL_EVENT_TYPE) {
+        return None;
+    }
+    let sender_id = raw_json
+        .get("sender")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if own_user_id == Some(sender_id) {
+        return None;
+    }
+    let origin_ts_ms = raw_json
+        .get("origin_server_ts")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let signal = classify_call_signal_push(&raw_json, true, origin_ts_ms, now_ms);
+    if matches!(signal, CallSignalPush::Suppress) {
+        return None;
+    }
+    Some(ParsedCallSignalEvent {
+        sender_id: sender_id.to_string(),
+        origin_ts_ms,
+        signal,
+    })
 }
 
 #[cfg(test)]
@@ -706,6 +884,15 @@ mod tests {
                 call_id: "call-42".to_string(),
             }
         );
+        // Unencrypted or stale hangups must also be suppressed (fail closed)
+        assert_eq!(
+            classify_call_signal_push(&hangup, false, now_ms - 5_000, now_ms),
+            CallSignalPush::Suppress
+        );
+        assert_eq!(
+            classify_call_signal_push(&hangup, true, now_ms - 65_000, now_ms),
+            CallSignalPush::Suppress
+        );
 
         // Unknown signal kind must be suppressed, not rendered as a text message
         let unknown = serde_json::json!({
@@ -715,6 +902,53 @@ mod tests {
         assert_eq!(
             classify_call_signal_push(&unknown, true, now_ms - 5_000, now_ms),
             CallSignalPush::Suppress
+        );
+    }
+
+    #[test]
+    fn parses_filtered_decrypted_call_signal_events_and_rejects_self_and_non_calls() {
+        let now_ms = 1_700_000_100_000_u64;
+        let ring_json = serde_json::json!({
+            "type": "dev.chat.call.signal",
+            "sender": "@alice:mishmi.sh",
+            "origin_server_ts": now_ms - 2_000,
+            "content": {
+                "kind": "ring",
+                "call_id": "call-99",
+                "is_video": false
+            }
+        })
+        .to_string();
+
+        assert_eq!(
+            parse_decrypted_call_signal_event(&ring_json, Some("@bob:mishmi.sh"), now_ms),
+            Some(ParsedCallSignalEvent {
+                sender_id: "@alice:mishmi.sh".to_string(),
+                origin_ts_ms: now_ms - 2_000,
+                signal: CallSignalPush::Ring {
+                    call_id: "call-99".to_string(),
+                    is_video: false,
+                },
+            })
+        );
+
+        // Self-sent rings must be ignored
+        assert_eq!(
+            parse_decrypted_call_signal_event(&ring_json, Some("@alice:mishmi.sh"), now_ms),
+            None
+        );
+
+        // Regular messages filtered out by push rules must never be recovered here
+        let msg_json = serde_json::json!({
+            "type": "m.room.message",
+            "sender": "@alice:mishmi.sh",
+            "origin_server_ts": now_ms - 1_000,
+            "content": { "msgtype": "m.text", "body": "hello" }
+        })
+        .to_string();
+        assert_eq!(
+            parse_decrypted_call_signal_event(&msg_json, Some("@bob:mishmi.sh"), now_ms),
+            None
         );
     }
 
