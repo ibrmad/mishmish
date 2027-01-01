@@ -30,12 +30,10 @@ Debug library and Kotlin bindings:
 ./scripts/build-android-rust.sh debug
 ```
 
-Release library (`arm64-v8a`, LTO + stripped, 16 KB page-aligned):
+Release library (`arm64-v8a`, LTO + stripped, 16 KB page-aligned) and Kotlin bindings:
 ```bash
 ./scripts/build-android-rust.sh release
 ```
-
-Because the release profile strips symbols, run a `debug` pass first whenever UniFFI signatures change so `uniffi-bindgen` can regenerate `android/core-rust/src/main/kotlin/uniffi/chat_ffi/chat_ffi.kt`.
 
 ### 2. Build the Android APK
 
@@ -55,7 +53,7 @@ MISHMISH_KEY_PASSWORD=... \
 ./gradlew :app:assembleRelease
 ```
 
-If `MISHMISH_KEYSTORE_PATH` is unset, `assembleRelease` falls back to the local Android debug keystore for personal device testing.
+If `MISHMISH_KEYSTORE_PATH` is unset, `assembleRelease` produces an unsigned APK unless you explicitly pass `MISHMISH_ALLOW_DEBUG_RELEASE_SIGNING=1` for local device testing.
 
 ### Running Tests
 
@@ -76,11 +74,11 @@ See [server/README.md](server/README.md) for production deployment (Tuwunel + Li
 
 ## Status and Security Notes
 
-Mishmish is in **alpha** and has not had an independent security audit. Known gaps in progress:
+Mishmish is in **alpha** and has not had an independent security audit. See [SECURITY.md](SECURITY.md) for a plain-English overview of what Mishmish protects, what is not hidden, and how to report vulnerabilities. Known gaps in progress:
 
 - **Push notifications:** UnifiedPush (`event_id_only` + `MessagingStyle` quick-reply + `CallStyle` incoming calls) is implemented; install a UnifiedPush distributor such as ntfy or Sunup for background wake-ups. FCM via Sygnal is still on the roadmap.
-- **Background call lifecycle:** Voice and video calls use LiveKit with fail-closed SFrame E2EE, Android Core Telecom (`CallsManager.addCall`) for OS audio routing and hold/disconnect sync, and an Android 14+ foreground call service (`phoneCall|microphone|camera`) with ongoing `CallStyle` controls.
-- **Verification & call key rotation:** Chat key backup/restore and interactive 7-emoji SAS device and contact verification work in-app; QR scanning and per-participant MatrixRTC SFrame key rotation are on the roadmap.
+- **Background call lifecycle:** Voice and video calls use LiveKit with fail-closed per-participant SFrame E2EE (ephemeral keys exchanged exclusively via Olm-encrypted to-device events with automatic rotation on peer departure and periodic intervals), Android Core Telecom (`CallsManager.addCall`) for OS audio routing and hold/disconnect sync, and an Android 14+ foreground call service (`phoneCall|microphone|camera`) with ongoing `CallStyle` controls.
+- **Verification:** Chat key backup/restore and interactive 7-emoji SAS device and contact verification work in-app; QR code scanning is on the roadmap.
 
 ## License
 

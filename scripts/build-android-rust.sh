@@ -110,7 +110,7 @@ for target in ${TARGETS}; do
   echo "=== Building libchat_ffi.so (${PROFILE}) for ${target} (${ABI}) ==="
   (
     cd "${RUST_DIR}"
-    cargo build -p chat-ffi --lib --target "${target}" "${CARGO_PROFILE_FLAG[@]}" "${CARGO_NET_FLAG[@]}"
+    cargo build --locked -p chat-ffi --lib --target "${target}" "${CARGO_PROFILE_FLAG[@]}" "${CARGO_NET_FLAG[@]}"
   )
 
   SRC_SO="${RUST_DIR}/target/${target}/${TARGET_SUBDIR}/libchat_ffi.so"
@@ -127,10 +127,22 @@ for target in ${TARGETS}; do
 done
 
 echo "=== Generating UniFFI Kotlin bindings ==="
+BINDGEN_LIB="${FIRST_SO}"
+if [[ "${PROFILE}" == "release" ]]; then
+  # [profile.release] sets strip = "symbols" for small APKs, which strips the UniFFI metadata
+  # symbols needed by uniffi-bindgen; build the host debug cdylib solely for metadata extraction.
+  HOST_LIB_EXT="so"
+  [[ "${HOST_OS}" == "Darwin" ]] && HOST_LIB_EXT="dylib"
+  (
+    cd "${RUST_DIR}"
+    cargo build --locked -p chat-ffi --lib "${CARGO_NET_FLAG[@]}"
+  )
+  BINDGEN_LIB="${RUST_DIR}/target/debug/libchat_ffi.${HOST_LIB_EXT}"
+fi
 (
   cd "${RUST_DIR}"
-  cargo run -p chat-ffi --bin uniffi-bindgen "${CARGO_NET_FLAG[@]}" -- generate \
-    --library "${FIRST_SO}" \
+  cargo run --locked -p chat-ffi --bin uniffi-bindgen "${CARGO_NET_FLAG[@]}" -- generate \
+    --library "${BINDGEN_LIB}" \
     --language kotlin \
     --out-dir "${ANDROID_KOTLIN_DIR}"
 )

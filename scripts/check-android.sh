@@ -79,15 +79,36 @@ print("OK: UI copy, release HTTPS config, and brand invariants clean")
 PY
 
 if [[ "${CHECK_RELEASE}" == "1" ]]; then
-  SO_PATH="${ANDROID_DIR}/core-rust/src/main/jniLibs/arm64-v8a/libchat_ffi.so"
-  if [[ -f "${SO_PATH}" ]]; then
+  JNI_DIR="${ANDROID_DIR}/core-rust/src/main/jniLibs"
+  ARM64_SO="${JNI_DIR}/arm64-v8a/libchat_ffi.so"
+  if [[ ! -f "${ARM64_SO}" ]]; then
+    echo "ERROR: ${ARM64_SO} is missing. Build it with ./scripts/build-android-rust.sh release before assembling a release APK." >&2
+    exit 1
+  fi
+  for SO_PATH in "${JNI_DIR}"/*/libchat_ffi.so; do
+    [[ -f "${SO_PATH}" ]] || continue
     SO_BYTES="$(wc -c < "${SO_PATH}")"
     if (( SO_BYTES > 100000000 )); then
       echo "ERROR: ${SO_PATH} is $((SO_BYTES / 1048576)) MB (> 100 MB). Rebuild with ./scripts/build-android-rust.sh release before shipping a release APK." >&2
       exit 1
     fi
-    echo "OK: release libchat_ffi.so size is $((SO_BYTES / 1048576)) MB"
-  fi
+    python3 - "${SO_PATH}" <<'PY'
+import sys
+
+data = open(sys.argv[1], "rb").read()
+has_debug = b"MISHMISH_PROFILE=debug" in data
+has_release = b"MISHMISH_PROFILE=release" in data
+if has_debug or not has_release:
+    print(
+        f"ERROR: {sys.argv[1]} is not a verified Rust release library "
+        f"(has_release={has_release}, has_debug={has_debug}). "
+        "Rebuild with ./scripts/build-android-rust.sh release so debug_assertions are disabled.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+    echo "OK: release $(basename "$(dirname "${SO_PATH}")")/libchat_ffi.so verified (profile=release, size=$((SO_BYTES / 1048576)) MB)"
+  done
 fi
 
 if [[ "${SKIP_GRADLE}" == "1" ]]; then

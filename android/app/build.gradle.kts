@@ -35,10 +35,11 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             val hasReleaseKeystore = !System.getenv("MISHMISH_KEYSTORE_PATH").isNullOrBlank()
-            signingConfig = if (hasReleaseKeystore) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            val allowDebugReleaseSigning = System.getenv("MISHMISH_ALLOW_DEBUG_RELEASE_SIGNING") == "1"
+            signingConfig = when {
+                hasReleaseKeystore -> signingConfigs.getByName("release")
+                allowDebugReleaseSigning -> signingConfigs.getByName("debug")
+                else -> null
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

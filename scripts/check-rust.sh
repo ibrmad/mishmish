@@ -28,13 +28,13 @@ fi
 echo "=== [rust] Checking workspace lints (clippy -D warnings) ==="
 (
   cd "${RUST_DIR}"
-  cargo clippy --workspace "${CARGO_NET_FLAG[@]}" -- -D warnings
+  cargo clippy --workspace --locked "${CARGO_NET_FLAG[@]}" -- -D warnings
 )
 
 echo "=== [rust] Running unit tests ==="
 (
   cd "${RUST_DIR}"
-  cargo test --workspace "${CARGO_NET_FLAG[@]}"
+  cargo test --workspace --locked "${CARGO_NET_FLAG[@]}"
 )
 
 if [[ -f "${SO_PATH}" ]]; then
