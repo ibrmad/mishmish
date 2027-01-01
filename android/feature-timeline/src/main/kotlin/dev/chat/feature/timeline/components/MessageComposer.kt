@@ -123,7 +123,10 @@ import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
 import dev.chat.core.rust.model.ReplyPreviewUi
+import dev.chat.core.rust.model.RoomMemberUi
 import dev.chat.core.rust.model.StickerUi
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
 
 @Composable
 fun MessageComposer(
@@ -135,6 +138,8 @@ fun MessageComposer(
     onCancelEdit: () -> Unit,
     suggestedStickers: List<StickerUi>,
     onSelectSuggestedSticker: (StickerUi) -> Unit,
+    mentionSuggestions: ImmutableList<RoomMemberUi> = persistentListOf(),
+    onSelectMention: (RoomMemberUi) -> Unit = {},
     stickerDrawerOpen: Boolean,
     onToggleStickerDrawer: () -> Unit,
     onComposerFocused: () -> Unit = {},
@@ -231,6 +236,18 @@ fun MessageComposer(
             .fillMaxWidth()
             .background(palette.canvasBackground),
     ) {
+        // Group @mention Autocomplete Bar (hidden while recording)
+        AnimatedVisibility(
+            visible = !isRecording && mentionSuggestions.isNotEmpty(),
+            enter = stripEnter,
+            exit = stripExit,
+        ) {
+            MentionAutocompleteBar(
+                members = mentionSuggestions,
+                onSelect = onSelectMention,
+            )
+        }
+
         // Emoji -> Sticker Auto-Suggest Strip (hidden while recording so floating lock pill stays unobstructed)
         AnimatedVisibility(
             visible = !isRecording && suggestedStickers.isNotEmpty(),

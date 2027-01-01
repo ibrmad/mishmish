@@ -68,8 +68,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import com.adamglin.PhosphorIcons
@@ -117,6 +120,7 @@ internal fun ChatsDestinationContent(
     folders: ImmutableList<FolderTabUi>,
     allRooms: ImmutableList<RoomSummaryUi>,
     typingByRoom: Map<String, ImmutableList<String>>,
+    draftsByRoom: Map<String, String> = emptyMap(),
     syncStatus: SyncStatusUi,
     searchQuery: String,
     globalSearchHits: List<MessageSearchHitUi>,
@@ -352,6 +356,7 @@ internal fun ChatsDestinationContent(
                                 RoomRowItem(
                                     room = room,
                                     typingNames = typingByRoom[room.roomId].orEmpty(),
+                                    draft = draftsByRoom[room.roomId],
                                     onClick = { onRoomClick(room) },
                                     onLongPress = { if (!room.isInvited) quickActionRoom = room },
                                     onJoinCall = { onJoinActiveCall(room) },
@@ -801,6 +806,7 @@ private fun SwipeableRoomRow(
 private fun RoomRowItem(
     room: RoomSummaryUi,
     typingNames: List<String> = emptyList(),
+    draft: String? = null,
     onClick: () -> Unit,
     onLongPress: () -> Unit = {},
     onJoinCall: () -> Unit,
@@ -862,10 +868,38 @@ private fun RoomRowItem(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                val cleanDraft = if (!room.isInvited) {
+                    draft?.trim()?.replace('\n', ' ')?.takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
                 if (typingNames.isNotEmpty()) {
                     TypingIndicatorLabel(
                         typingNames = typingNames,
                         isDirect = room.isDirect,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else if (cleanDraft != null) {
+                    val draftPreview = remember(cleanDraft, palette.accentContent, palette.secondaryText) {
+                        buildAnnotatedString {
+                            withStyle(
+                                SpanStyle(
+                                    color = palette.accentContent,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            ) {
+                                append("Draft: ")
+                            }
+                            withStyle(SpanStyle(color = palette.secondaryText)) {
+                                append(cleanDraft)
+                            }
+                        }
+                    }
+                    Text(
+                        text = draftPreview,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
                 } else {

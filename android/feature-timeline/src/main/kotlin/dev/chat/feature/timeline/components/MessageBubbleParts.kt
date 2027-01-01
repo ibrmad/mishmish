@@ -34,6 +34,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
@@ -250,6 +251,41 @@ internal fun ReplyQuoteHeader(
 }
 
 private val SAFE_URL_REGEX = Regex("""https?://[^\s<>()\[\]"']+""", RegexOption.IGNORE_CASE)
+private val INLINE_MENTION_REGEX = Regex(
+    """(?<=^|\s)@[\p{L}\p{N}._=-]{1,48}(?::[A-Za-z0-9.-]{1,64})?""",
+)
+
+private fun AnnotatedString.Builder.appendPlainWithMentions(
+    segment: String,
+    mentionStyle: SpanStyle,
+) {
+    if (!segment.contains('@')) {
+        append(segment)
+        return
+    }
+    var cursor = 0
+    for (match in INLINE_MENTION_REGEX.findAll(segment)) {
+        if (match.range.first > cursor) {
+            append(segment.substring(cursor, match.range.first))
+        }
+        val raw = match.value
+        val trimmed = raw.trimEnd('.', ':', '-', '=')
+        if (trimmed.length >= 2) {
+            pushStyle(mentionStyle)
+            append(trimmed)
+            pop()
+            if (trimmed.length < raw.length) {
+                append(raw.substring(trimmed.length))
+            }
+        } else {
+            append(raw)
+        }
+        cursor = match.range.last + 1
+    }
+    if (cursor < segment.length) {
+        append(segment.substring(cursor))
+    }
+}
 
 private fun sanitizeClickableUrl(raw: String?, trimTrailingPunct: Boolean): String? {
     val base = raw?.trim() ?: return null
@@ -314,6 +350,10 @@ internal fun RichTextContent(
                     fontWeight = FontWeight.Medium,
                 ),
             )
+            val mentionStyle = SpanStyle(
+                color = linkTint,
+                fontWeight = FontWeight.SemiBold,
+            )
             buildAnnotatedString {
                 spans.forEach { span ->
                     when (span.kind) {
@@ -373,7 +413,7 @@ internal fun RichTextContent(
                         }
 
                         SpanKindUi.UserMention -> {
-                            pushStyle(SpanStyle(color = linkTint, fontWeight = FontWeight.SemiBold))
+                            pushStyle(mentionStyle)
                             append(span.text)
                             pop()
                         }
@@ -382,7 +422,10 @@ internal fun RichTextContent(
                             var cursor = 0
                             for (match in SAFE_URL_REGEX.findAll(span.text)) {
                                 if (match.range.first > cursor) {
-                                    append(span.text.substring(cursor, match.range.first))
+                                    appendPlainWithMentions(
+                                        span.text.substring(cursor, match.range.first),
+                                        mentionStyle,
+                                    )
                                 }
                                 val matchedText = match.value
                                 val safeUrl = sanitizeClickableUrl(matchedText, trimTrailingPunct = true)
@@ -410,7 +453,10 @@ internal fun RichTextContent(
                                 cursor = match.range.last + 1
                             }
                             if (cursor < span.text.length) {
-                                append(span.text.substring(cursor))
+                                appendPlainWithMentions(
+                                    span.text.substring(cursor),
+                                    mentionStyle,
+                                )
                             }
                         }
                     }
@@ -506,11 +552,21 @@ internal fun RichTextContent(
                     fontWeight = FontWeight.SemiBold,
                 )
 
-                else -> Text(
-                    text = span.text,
-                    color = textColor,
-                    style = MaterialTheme.typography.bodyLarge,
-                )
+                else -> {
+                    val plainAnnotated = remember(span.text, linkTint) {
+                        buildAnnotatedString {
+                            appendPlainWithMentions(
+                                span.text,
+                                SpanStyle(color = linkTint, fontWeight = FontWeight.SemiBold),
+                            )
+                        }
+                    }
+                    Text(
+                        text = plainAnnotated,
+                        color = textColor,
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                }
             }
         }
     }

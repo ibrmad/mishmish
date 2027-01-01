@@ -122,6 +122,16 @@ class SecureSessionStore(context: Context) {
 
     fun loadGifSearchPrefsJson(): String? = readDecrypted(KEY_GIF_SEARCH_PREFS)
 
+    fun saveDraftsJson(json: String) {
+        if (json.isBlank()) {
+            prefs.edit().remove(KEY_DRAFTS).commit()
+        } else {
+            writeEncrypted(KEY_DRAFTS, json)
+        }
+    }
+
+    fun loadDraftsJson(): String? = readDecrypted(KEY_DRAFTS)
+
     fun clearSession() {
         prefs.edit()
             .remove(KEY_SESSION_JSON)
@@ -132,6 +142,7 @@ class SecureSessionStore(context: Context) {
             .remove(KEY_CALL_HISTORY)
             .remove(KEY_EXPRESSION_LIBRARY)
             .remove(KEY_GIF_SEARCH_PREFS)
+            .remove(KEY_DRAFTS)
             .commit()
     }
 
@@ -147,6 +158,7 @@ class SecureSessionStore(context: Context) {
             .remove(KEY_CALL_HISTORY)
             .remove(KEY_EXPRESSION_LIBRARY)
             .remove(KEY_GIF_SEARCH_PREFS)
+            .remove(KEY_DRAFTS)
             .commit()
         File(appContext.filesDir, "matrix_core").deleteRecursively()
         SENSITIVE_CACHE_DIRS.forEach { dirName ->
@@ -235,6 +247,7 @@ class SecureSessionStore(context: Context) {
         const val KEY_CALL_HISTORY = "call_history_v1"
         const val KEY_EXPRESSION_LIBRARY = "expression_library_v1"
         const val KEY_GIF_SEARCH_PREFS = "gif_search_prefs_v1"
+        const val KEY_DRAFTS = "room_drafts_v1"
         val SENSITIVE_CACHE_DIRS = listOf(
             "video_thumbs",
             "coil_image_cache",

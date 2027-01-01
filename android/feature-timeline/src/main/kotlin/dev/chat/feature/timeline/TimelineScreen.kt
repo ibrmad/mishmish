@@ -20,6 +20,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
@@ -35,6 +36,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -42,6 +44,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -58,6 +61,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -84,9 +88,11 @@ import dev.chat.core.rust.media.matrixAvatarRequest
 import dev.chat.core.rust.model.MessageContentUi
 import dev.chat.core.rust.model.RemoteGifUi
 import dev.chat.core.rust.model.ReplyPreviewUi
+import dev.chat.core.rust.model.RoomMemberUi
 import dev.chat.core.rust.model.RoomSummaryUi
 import dev.chat.core.rust.model.TimelineRowUi
 import dev.chat.core.rust.repo.ChatRepository
+import dev.chat.core.rust.repo.PaginateResult
 import dev.chat.feature.timeline.audio.VoicePlaybackController
 import dev.chat.feature.timeline.audio.VoiceRecorderController
 import dev.chat.feature.timeline.components.ExpressionPreviewItem
@@ -98,6 +104,7 @@ import dev.chat.feature.timeline.components.HeroPhotoPayload
 import dev.chat.feature.timeline.components.HeroVideoPayload
 import dev.chat.feature.timeline.components.HeroVideoPlayer
 import dev.chat.feature.timeline.components.MediaSendPreviewSheet
+import dev.chat.feature.timeline.components.MentionAutocompleteLogic
 import dev.chat.feature.timeline.components.MessageActionSheet
 import dev.chat.feature.timeline.components.MessageComposer
 import dev.chat.feature.timeline.components.RoomInfoScreen
@@ -108,6 +115,7 @@ import dev.chat.feature.timeline.components.TimelineTopBar
 import dev.chat.feature.timeline.components.previewSnippet
 import java.io.File
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -141,12 +149,17 @@ fun TimelineScreen(
     val syncStatus by repository.syncStatus.collectAsStateWithLifecycle()
     val typingByRoom by repository.typingByRoom.collectAsStateWithLifecycle()
     val pinnedByRoom by repository.pinnedEventIdsByRoom.collectAsStateWithLifecycle()
+    val draftsByRoom by repository.draftsByRoom.collectAsStateWithLifecycle()
     val typingNames = typingByRoom[room.roomId].orEmpty()
     val pinnedEventIds = pinnedByRoom[room.roomId].orEmpty()
     val orderedPinnedIds = remember(pinnedEventIds) { pinnedEventIds.asReversed() }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val reduced = rememberReducedMotion()
+    val latestRows by rememberUpdatedState(rows)
+    var searchingForEventId by remember(room.roomId) { mutableStateOf<String?>(null) }
+    var jumpSearchNonce by remember(room.roomId) { mutableIntStateOf(0) }
+    var jumpSearchJob by remember(room.roomId) { mutableStateOf<Job?>(null) }
 
     val recorderController = remember(context, scope) { VoiceRecorderController(context, scope) }
     val playbackController = remember(context, scope) { VoicePlaybackController(context, scope) }
@@ -177,6 +190,9 @@ fun TimelineScreen(
         ) == PackageManager.PERMISSION_GRANTED
         repository.startObservingRoom(room.roomId)
         onStopOrDispose {
+            jumpSearchJob?.cancel()
+            jumpSearchJob = null
+            searchingForEventId = null
             recorderController.finish(send = false)
             playbackController.stop()
             repository.setTyping(room.roomId, false)
@@ -419,12 +435,24 @@ fun TimelineScreen(
         }
     }
 
-    var draft by rememberSaveable(room.roomId) { mutableStateOf("") }
+    var draft by remember(room.roomId) {
+        mutableStateOf(repository.draftsByRoom.value[room.roomId].orEmpty())
+    }
+    var stashedUnsentDraft by remember(room.roomId) { mutableStateOf<String?>(null) }
+    var hasEditedDraftInRoom by remember(room.roomId) { mutableStateOf(draft.isNotEmpty()) }
     var replyTarget by remember(room.roomId) { mutableStateOf<ReplyPreviewUi?>(null) }
     var editTarget by remember(room.roomId) { mutableStateOf<Pair<String, String>?>(null) }
+    val storedRoomDraft = draftsByRoom[room.roomId].orEmpty()
+    LaunchedEffect(room.roomId, storedRoomDraft) {
+        if (!hasEditedDraftInRoom && editTarget == null && draft.isEmpty() && storedRoomDraft.isNotEmpty()) {
+            draft = storedRoomDraft
+        }
+    }
     var actionMenuRow by remember(room.roomId) { mutableStateOf<TimelineRowUi?>(null) }
     var forwardTargetRow by remember(room.roomId) { mutableStateOf<TimelineRowUi?>(null) }
-    var activeHeroPhoto by remember(room.roomId) { mutableStateOf<HeroPhotoPayload?>(null) }
+    var activeHeroGallery by remember(room.roomId) {
+        mutableStateOf<Pair<List<HeroPhotoPayload>, Int>?>(null)
+    }
     var activeHeroVideo by remember(room.roomId) { mutableStateOf<HeroVideoPayload?>(null) }
     var showRoomInfo by rememberSaveable(room.roomId) { mutableStateOf(false) }
     var stickerDrawerOpen by remember { mutableStateOf(false) }
@@ -433,6 +461,89 @@ fun TimelineScreen(
     var activeExpressionPreview by remember(room.roomId) { mutableStateOf<ExpressionPreviewItem?>(null) }
     var sendingRemoteGifId by remember(room.roomId) { mutableStateOf<String?>(null) }
     var cachedKeyboardHeightDp by remember { mutableStateOf(296.dp) }
+
+    // Group @mention autocomplete (lazily fetches room members on first '@')
+    var mentionableMembers by remember(room.roomId) { mutableStateOf<List<RoomMemberUi>>(emptyList()) }
+    var membersLoaded by remember(room.roomId) { mutableStateOf(false) }
+    var requestMembersLoad by remember(room.roomId) { mutableStateOf(false) }
+    val activeMentionMatch = remember(draft, room.isDirect) {
+        if (room.isDirect) null else MentionAutocompleteLogic.extractActiveMentionQuery(draft)
+    }
+    LaunchedEffect(room.roomId, activeMentionMatch != null, membersLoaded) {
+        if (!room.isDirect && activeMentionMatch != null && !membersLoaded) {
+            requestMembersLoad = true
+        }
+    }
+    LaunchedEffect(room.roomId, requestMembersLoad) {
+        if (!room.isDirect && requestMembersLoad && !membersLoaded) {
+            val details = repository.loadRoomDetails(room.roomId)
+            if (details != null) {
+                mentionableMembers = details.members
+                membersLoaded = true
+            } else {
+                requestMembersLoad = false
+            }
+        }
+    }
+    val ownUserId = remember(room.roomId) { repository.currentUserId() }
+    val mentionSuggestions = remember(activeMentionMatch, mentionableMembers, ownUserId) {
+        val match = activeMentionMatch ?: return@remember emptyList<RoomMemberUi>().toImmutableList()
+        MentionAutocompleteLogic.filterCandidates(
+            members = mentionableMembers,
+            query = match.query,
+            ownUserId = ownUserId,
+        ).toImmutableList()
+    }
+
+    // Chronological photo gallery built from loaded timeline rows
+    val galleryPhotos = remember(rows) {
+        buildList {
+            for (row in rows.asReversed()) {
+                val album = row.content as? MessageContentUi.MediaAlbum ?: continue
+                for (item in album.items) {
+                    if (!item.isVideo && item.mxcUri.startsWith("mxc://")) {
+                        add(
+                            HeroPhotoPayload(
+                                mxcUri = item.mxcUri,
+                                encryptedFileJson = item.encryptedFileJson,
+                                senderName = row.senderName,
+                                timeLabel = row.timeLabel,
+                                caption = item.caption,
+                                eventId = item.eventId,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun openPhotoInGallery(payload: HeroPhotoPayload) {
+        val eventMatchIdx = if (!payload.eventId.isNullOrEmpty()) {
+            galleryPhotos.indexOfFirst { it.eventId == payload.eventId && it.mxcUri == payload.mxcUri }
+        } else {
+            -1
+        }
+        val exactIdx = if (eventMatchIdx >= 0) {
+            eventMatchIdx
+        } else {
+            galleryPhotos.indexOfFirst {
+                it.mxcUri == payload.mxcUri &&
+                    it.senderName == payload.senderName &&
+                    it.timeLabel == payload.timeLabel
+            }
+        }
+        val matchIdx = if (exactIdx >= 0) {
+            exactIdx
+        } else {
+            galleryPhotos.indexOfFirst { it.mxcUri == payload.mxcUri }
+        }
+        activeHeroGallery = if (matchIdx >= 0) {
+            galleryPhotos to matchIdx
+        } else {
+            listOf(payload) to 0
+        }
+    }
 
     fun sendRemoteGifGuarded(gif: RemoteGifUi) {
         if (sendingRemoteGifId != null) return
@@ -476,16 +587,18 @@ fun TimelineScreen(
     var inChatQuery by rememberSaveable(room.roomId) { mutableStateOf("") }
     var activeMatchCursor by remember(room.roomId) { mutableIntStateOf(0) }
     var externalHighlightId by remember(room.roomId, initialHighlightEventId) {
-        mutableStateOf(initialHighlightEventId)
+        mutableStateOf<String?>(null)
     }
+    var externalHighlightNonce by remember(room.roomId) { mutableIntStateOf(0) }
     var consumedInitialHighlight by remember(room.roomId, initialHighlightEventId) {
         mutableStateOf(false)
     }
 
-    LaunchedEffect(externalHighlightId) {
+    LaunchedEffect(externalHighlightId, externalHighlightNonce) {
         val current = externalHighlightId ?: return@LaunchedEffect
+        val nonce = externalHighlightNonce
         delay(1_800L)
-        if (externalHighlightId == current) {
+        if (externalHighlightId == current && externalHighlightNonce == nonce) {
             externalHighlightId = null
         }
     }
@@ -542,15 +655,56 @@ fun TimelineScreen(
         }
     }
 
-    LaunchedEffect(initialHighlightEventId, rows.size) {
-        val target = initialHighlightEventId ?: return@LaunchedEffect
-        if (consumedInitialHighlight) return@LaunchedEffect
-        val idx = rows.indexOfFirst { it.matchesTargetEventId(target) }
-        if (idx >= 0) {
-            consumedInitialHighlight = true
-            externalHighlightId = target
-            listState.animateScrollToItem(idx)
+    fun jumpOrPaginateToEvent(targetEventId: String, notFoundMessage: String) {
+        jumpSearchJob?.cancel()
+        val searchId = ++jumpSearchNonce
+        val immediateIdx = latestRows.indexOfFirst { it.matchesTargetEventId(targetEventId) }
+        if (immediateIdx >= 0) {
+            searchingForEventId = null
+            externalHighlightId = targetEventId
+            externalHighlightNonce++
+            scope.launch { listState.animateScrollToItem(immediateIdx) }
+            return
         }
+        jumpSearchJob = scope.launch {
+            searchingForEventId = targetEventId
+            try {
+                for (attempt in 0 until 5) {
+                    val prevSize = latestRows.size
+                    val result = repository.paginateOlderMessagesAndAwait(room.roomId, pageSize = 50)
+                    var foundIdx = -1
+                    var waitedMs = 0L
+                    while (waitedMs <= 450L) {
+                        foundIdx = latestRows.indexOfFirst { it.matchesTargetEventId(targetEventId) }
+                        if (foundIdx >= 0) break
+                        if (result != PaginateResult.Paginated && latestRows.size == prevSize && waitedMs >= 150L) {
+                            break
+                        }
+                        delay(50L)
+                        waitedMs += 50L
+                    }
+                    if (foundIdx >= 0) {
+                        externalHighlightId = targetEventId
+                        externalHighlightNonce++
+                        listState.animateScrollToItem(foundIdx)
+                        return@launch
+                    }
+                    if (result != PaginateResult.Paginated) break
+                }
+                repository.emitNoticeMessage(notFoundMessage)
+            } finally {
+                if (jumpSearchNonce == searchId) {
+                    searchingForEventId = null
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(room.roomId, initialHighlightEventId, rows.isNotEmpty()) {
+        val target = initialHighlightEventId ?: return@LaunchedEffect
+        if (consumedInitialHighlight || rows.isEmpty()) return@LaunchedEffect
+        consumedInitialHighlight = true
+        jumpOrPaginateToEvent(target, "Message is earlier in history")
     }
 
     val imeBottomPx = WindowInsets.ime.getBottom(density)
@@ -562,7 +716,7 @@ fun TimelineScreen(
 
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
-    val composerFocusRequester = remember { FocusRequester() }
+    val composerFocusRequester = remember(room.roomId) { FocusRequester() }
     val palette = LocalChatPalette.current
     val suggestedStickers = remember(draft) { repository.suggestStickersForInput(draft) }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
@@ -759,11 +913,15 @@ fun TimelineScreen(
                                                 timeLabel = row.timeLabel,
                                             )
                                         } else {
-                                            activeHeroPhoto = HeroPhotoPayload(
-                                                mxcUri = item.mxcUri,
-                                                encryptedFileJson = item.encryptedFileJson,
-                                                senderName = row.senderName,
-                                                timeLabel = row.timeLabel,
+                                            openPhotoInGallery(
+                                                HeroPhotoPayload(
+                                                    mxcUri = item.mxcUri,
+                                                    encryptedFileJson = item.encryptedFileJson,
+                                                    senderName = row.senderName,
+                                                    timeLabel = row.timeLabel,
+                                                    caption = item.caption,
+                                                    eventId = item.eventId,
+                                                ),
                                             )
                                         }
                                     }
@@ -784,7 +942,11 @@ fun TimelineScreen(
                                 resolveVideoThumbnailFile = repository::resolveVideoThumbnailFile,
                                 resolveLottieStickerJson = repository::resolveLottieStickerJson,
                                 onReply = {
-                                    editTarget = null
+                                    if (editTarget != null) {
+                                        editTarget = null
+                                        draft = stashedUnsentDraft.orEmpty()
+                                        stashedUnsentDraft = null
+                                    }
                                     replyTarget = ReplyPreviewUi(
                                         eventId = row.eventId ?: row.stableId,
                                         senderName = row.senderName,
@@ -792,15 +954,10 @@ fun TimelineScreen(
                                     )
                                 },
                                 onReplyQuoteClick = { targetEventId ->
-                                    val targetIdx = rows.indexOfFirst { it.matchesTargetEventId(targetEventId) }
-                                    if (targetIdx >= 0) {
-                                        externalHighlightId = targetEventId
-                                        scope.launch {
-                                            listState.animateScrollToItem(targetIdx)
-                                        }
-                                    } else {
-                                        repository.emitNoticeMessage("Original message is earlier in history")
-                                    }
+                                    jumpOrPaginateToEvent(
+                                        targetEventId = targetEventId,
+                                        notFoundMessage = "Original message is earlier in history",
+                                    )
                                 },
                                 onDoubleTapReact = {
                                     repository.toggleReaction(room.roomId, row.eventId ?: row.stableId, "❤️")
@@ -877,14 +1034,10 @@ fun TimelineScreen(
                             pinnedCursorOffset = targetIdxInPins
                             hasJumpedToCurrentPin = true
                             val targetId = orderedPinnedIds[targetIdxInPins]
-                            val rowIdx = rows.indexOfFirst { it.matchesTargetEventId(targetId) }
-                            if (rowIdx >= 0) {
-                                externalHighlightId = targetId
-                                scope.launch { listState.animateScrollToItem(rowIdx) }
-                            } else {
-                                repository.paginateOlderMessages(room.roomId)
-                                repository.emitNoticeMessage("Pinned message is earlier in history")
-                            }
+                            jumpOrPaginateToEvent(
+                                targetEventId = targetId,
+                                notFoundMessage = "Pinned message is earlier in history",
+                            )
                         }
                     },
                     onUnpinActiveBanner = {
@@ -899,13 +1052,51 @@ fun TimelineScreen(
                         .align(Alignment.TopCenter)
                         .onSizeChanged { topBarHeightPx = it.height },
                 )
+
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = searchingForEventId != null,
+                    enter = if (reduced) fadeIn(tween(1)) else fadeIn(tween(150)),
+                    exit = if (reduced) fadeOut(tween(1)) else fadeOut(tween(120)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = dynamicTopPadding + 8.dp),
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = palette.cardSurface,
+                        border = BorderStroke(1.dp, palette.cardBorder),
+                        shadowElevation = 0.dp,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(13.dp),
+                                strokeWidth = 1.8.dp,
+                                color = palette.accent,
+                            )
+                            Text(
+                                text = "Finding message...",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
             }
 
+            key(room.roomId) {
             MessageComposer(
                 draft = draft,
                 onDraftChange = { next ->
                     val wasBlank = draft.isBlank()
                     draft = next
+                    hasEditedDraftInRoom = true
+                    if (editTarget == null) {
+                        repository.updateRoomDraft(room.roomId, next)
+                    }
                     if (wasBlank && next.isNotBlank()) {
                         repository.setTyping(room.roomId, true)
                     } else if (!wasBlank && next.isBlank()) {
@@ -917,13 +1108,29 @@ fun TimelineScreen(
                 editingPreview = editTarget?.second,
                 onCancelEdit = {
                     editTarget = null
-                    draft = ""
+                    draft = stashedUnsentDraft.orEmpty()
+                    stashedUnsentDraft = null
+                },
+                mentionSuggestions = mentionSuggestions,
+                onSelectMention = { member ->
+                    val match = activeMentionMatch
+                    if (match != null) {
+                        val updated = MentionAutocompleteLogic.applyReplacement(draft, match, member)
+                        draft = updated
+                        hasEditedDraftInRoom = true
+                        if (editTarget == null) {
+                            repository.updateRoomDraft(room.roomId, updated)
+                        }
+                    }
                 },
                 suggestedStickers = suggestedStickers,
                 onSelectSuggestedSticker = { sticker ->
                     unreadDividerTargetId = null
                     repository.sendStickerOptimistic(room.roomId, sticker, "Suggested")
                     draft = ""
+                    if (editTarget == null) {
+                        repository.clearRoomDraft(room.roomId)
+                    }
                     pendingAutoScroll++
                 },
                 stickerDrawerOpen = stickerDrawerOpen,
@@ -996,13 +1203,19 @@ fun TimelineScreen(
                     if (editing != null) {
                         repository.editMessage(room.roomId, editing.first, draft)
                         editTarget = null
+                        draft = stashedUnsentDraft.orEmpty()
+                        stashedUnsentDraft = null
                     } else if (textToSend.isNotEmpty()) {
                         unreadDividerTargetId = null
                         repository.sendTextOptimistic(room.roomId, draft, replyTarget)
                         replyTarget = null
                         pendingAutoScroll++
+                        draft = ""
+                        repository.clearRoomDraft(room.roomId)
+                    } else {
+                        draft = ""
+                        repository.clearRoomDraft(room.roomId)
                     }
-                    draft = ""
                 },
                 onPickMedia = {
                     mediaPickerLauncher.launch(
@@ -1015,6 +1228,7 @@ fun TimelineScreen(
                     filePickerLauncher.launch(arrayOf("*/*"))
                 },
             )
+            }
 
             AnimatedVisibility(
                 visible = stickerDrawerOpen,
@@ -1119,7 +1333,7 @@ fun TimelineScreen(
                     showRoomInfo = false
                     onStartVideoCall()
                 },
-                onOpenPhoto = { activeHeroPhoto = it },
+                onOpenPhoto = ::openPhotoInGallery,
                 onOpenVideo = { activeHeroVideo = it },
                 onRoomLeft = {
                     showRoomInfo = false
@@ -1128,10 +1342,11 @@ fun TimelineScreen(
             )
         }
 
-        activeHeroPhoto?.let { photo ->
+        activeHeroGallery?.let { (photos, initialIdx) ->
             HeroMediaViewer(
-                photo = photo,
-                onSave = {
+                photos = photos,
+                initialIndex = initialIdx,
+                onSave = { photo ->
                     repository.saveMediaToGallery(
                         context = context,
                         mxcUri = photo.mxcUri,
@@ -1139,7 +1354,7 @@ fun TimelineScreen(
                         isVideo = false,
                     )
                 },
-                onShare = {
+                onShare = { photo ->
                     repository.shareMediaFile(
                         context = context,
                         mxcUri = photo.mxcUri,
@@ -1147,7 +1362,7 @@ fun TimelineScreen(
                         isVideo = false,
                     )
                 },
-                onDismiss = { activeHeroPhoto = null },
+                onDismiss = { activeHeroGallery = null },
             )
         }
 
@@ -1223,7 +1438,11 @@ fun TimelineScreen(
                     )
                 },
                 onReply = {
-                    editTarget = null
+                    if (editTarget != null) {
+                        editTarget = null
+                        draft = stashedUnsentDraft.orEmpty()
+                        stashedUnsentDraft = null
+                    }
                     replyTarget = ReplyPreviewUi(
                         eventId = selectedRow.eventId ?: selectedRow.stableId,
                         senderName = selectedRow.senderName,
@@ -1252,6 +1471,9 @@ fun TimelineScreen(
                 },
                 onEdit = { eventId, currentText ->
                     replyTarget = null
+                    if (editTarget == null) {
+                        stashedUnsentDraft = draft
+                    }
                     editTarget = eventId to currentText
                     draft = currentText
                 },

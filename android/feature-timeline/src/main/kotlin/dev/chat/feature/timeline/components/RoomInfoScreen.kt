@@ -440,6 +440,8 @@ fun RoomInfoScreen(
                                                             encryptedFileJson = item.encryptedFileJson,
                                                             senderName = sender,
                                                             timeLabel = time,
+                                                            caption = item.caption,
+                                                            eventId = item.eventId,
                                                         ),
                                                     )
                                                 }

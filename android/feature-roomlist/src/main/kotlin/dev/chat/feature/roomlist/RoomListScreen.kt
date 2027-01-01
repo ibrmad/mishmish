@@ -100,6 +100,7 @@ fun RoomListScreen(
     val folders by repository.folders.collectAsStateWithLifecycle()
     val allRooms by repository.rooms.collectAsStateWithLifecycle()
     val typingByRoom by repository.typingByRoom.collectAsStateWithLifecycle()
+    val draftsByRoom by repository.draftsByRoom.collectAsStateWithLifecycle()
     val syncStatus by repository.syncStatus.collectAsStateWithLifecycle()
     val authState by repository.authState.collectAsStateWithLifecycle()
     val callHistory by repository.callHistory.collectAsStateWithLifecycle()
@@ -243,6 +244,7 @@ fun RoomListScreen(
                             folders = folders,
                             allRooms = allRooms,
                             typingByRoom = typingByRoom,
+                            draftsByRoom = draftsByRoom,
                             syncStatus = syncStatus,
                             searchQuery = searchQuery,
                             globalSearchHits = globalSearchHits,

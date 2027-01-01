@@ -121,6 +121,12 @@ sealed interface AuthState {
     data object OfflineDemo : AuthState
 }
 
+enum class PaginateResult {
+    Paginated,
+    ReachedStart,
+    Failed,
+}
+
 /**
  * Event-driven reactive repository bridging Jetpack Compose UI and the compiled Rust `chat-ffi`
  * Matrix 2.0 engine (`SyncService` + `RoomListService` + `EncryptionSyncService` + `RoomSendQueue`).
@@ -171,7 +177,7 @@ class ChatRepository(context: Context? = null) {
     private val timelineSubscriptions = ConcurrentHashMap<String, FfiSubscription>()
     private val pinnedSubscriptions = ConcurrentHashMap<String, FfiSubscription>()
     private val roomObserveJobs = ConcurrentHashMap<String, Job>()
-    private val paginatingRooms = ConcurrentHashMap.newKeySet<String>()
+    private val paginationLocks = ConcurrentHashMap<String, Mutex>()
     private val reachedStartRooms = ConcurrentHashMap.newKeySet<String>()
     private val dismissedVerificationFlowIds = ConcurrentHashMap.newKeySet<String>()
     private val muteOverrideSeq = AtomicLong(0L)
@@ -242,6 +248,9 @@ class ChatRepository(context: Context? = null) {
     private val _pinnedEventIdsByRoom = MutableStateFlow<Map<String, ImmutableList<String>>>(emptyMap())
     val pinnedEventIdsByRoom: StateFlow<Map<String, ImmutableList<String>>> = _pinnedEventIdsByRoom.asStateFlow()
 
+    private val _draftsByRoom = MutableStateFlow<Map<String, String>>(emptyMap())
+    val draftsByRoom: StateFlow<Map<String, String>> = _draftsByRoom.asStateFlow()
+
     private val _mutedRoomIds = MutableStateFlow<Set<String>>(emptySet())
     val mutedRoomIds: StateFlow<Set<String>> = _mutedRoomIds.asStateFlow()
 
@@ -292,6 +301,10 @@ class ChatRepository(context: Context? = null) {
     private val sessionRestoreLock = kotlinx.coroutines.sync.Mutex()
     private val pushRegistrationLock = kotlinx.coroutines.sync.Mutex()
     private val callHistoryLock = kotlinx.coroutines.sync.Mutex()
+    private val draftsLock = kotlinx.coroutines.sync.Mutex()
+
+    @Volatile
+    private var draftsPersistJob: Job? = null
 
     private val timelines = ConcurrentHashMap<String, MutableStateFlow<ImmutableList<TimelineRowUi>>>()
     private val lottieStickerCache = LinkedHashMap<String, String>(32, 0.75f, true)
@@ -365,6 +378,7 @@ class ChatRepository(context: Context? = null) {
                     // Wipe invalid/revoked session + local store so a different login cannot inherit old state
                     store.clearAllData()
                     _mutedRoomIds.value = emptySet()
+                    _draftsByRoom.value = emptyMap()
                 }
                 if (_authState.value is AuthState.Authenticating) {
                     _authState.value = AuthState.NeedsLogin
@@ -398,6 +412,7 @@ class ChatRepository(context: Context? = null) {
                         passphrase = store.getOrCreateDbPassphrase(),
                     )
                     store.saveSessionJson(session.exportSessionJson())
+                    _draftsByRoom.value = emptyMap()
                     activateLiveSession(session)
                 } catch (e: CancellationException) {
                     throw e
@@ -490,6 +505,7 @@ class ChatRepository(context: Context? = null) {
                         return@withLock
                     }
                     store.saveSessionJson(session.exportSessionJson())
+                    _draftsByRoom.value = emptyMap()
                     activateLiveSession(session)
                 } catch (e: CancellationException) {
                     throw e
@@ -560,6 +576,7 @@ class ChatRepository(context: Context? = null) {
                         passphrase = store.getOrCreateDbPassphrase(),
                     )
                     store.saveSessionJson(session.exportSessionJson())
+                    _draftsByRoom.value = emptyMap()
                     activateLiveSession(session)
                 } catch (e: CancellationException) {
                     throw e
@@ -1082,7 +1099,7 @@ class ChatRepository(context: Context? = null) {
         timelineSubscriptions.clear()
         pinnedSubscriptions.values.forEach { it.cancel() }
         pinnedSubscriptions.clear()
-        paginatingRooms.clear()
+        paginationLocks.clear()
         reachedStartRooms.clear()
 
         val sessionToStop = liveSession
@@ -1140,9 +1157,10 @@ class ChatRepository(context: Context? = null) {
                     } catch (_: Exception) {
                         // Best-effort FFI resource release
                     }
-                    // Wait for any in-flight call history / expression library writes before wiping storage
+                    // Wait for any in-flight call history / expression library / draft writes before wiping storage
                     callHistoryLock.withLock { }
                     expressionLibraryLock.withLock { }
+                    draftsLock.withLock { }
                     // Always wipe all persisted account data before any subsequent login/register can run
                     // (loginWithPassword/registerWithToken/restore join pendingSignOutJob first).
                     store?.clearAllData()
@@ -1151,11 +1169,14 @@ class ChatRepository(context: Context? = null) {
         }
         pendingSignOutJob = signOutJob
 
+        draftsPersistJob?.cancel()
+        draftsPersistJob = null
         pendingPushEndpoint = null
         liveSession = null
         _rooms.value = persistentListOf()
         _typingByRoom.value = emptyMap()
         _pinnedEventIdsByRoom.value = emptyMap()
+        _draftsByRoom.value = emptyMap()
         _mutedRoomIds.value = emptySet()
         _stickerPacks.value = seedStickerPacks()
         _recentStickers.value = persistentListOf()
@@ -1179,6 +1200,8 @@ class ChatRepository(context: Context? = null) {
 
     private fun activateLiveSession(session: FfiMatrixSession) {
         liveSession = session
+        paginationLocks.clear()
+        reachedStartRooms.clear()
         dismissedVerificationFlowIds.clear()
         _activeVerification.value = null
         _deviceVerificationState.value = session.deviceVerificationState()
@@ -1386,8 +1409,16 @@ class ChatRepository(context: Context? = null) {
             loadExpressionLibrary(session, initGen)
             loadOwnProfileInternal(session)
             val savedCalls = secureStore?.loadCallHistoryJson()
-            if (liveSession === session) {
+            val savedDrafts = secureStore?.loadDraftsJson()
+            if (liveSession === session && signOutGeneration.get() == initGen) {
                 _callHistory.value = CallHistoryCodec.decode(savedCalls).toImmutableList()
+                val decodedDrafts = DraftCodec.decode(savedDrafts)
+                if (decodedDrafts.isNotEmpty()) {
+                    _draftsByRoom.update { current ->
+                        // Preserve any drafts typed during initial restore while merging persisted ones
+                        DraftCodec.normalize(decodedDrafts + current)
+                    }
+                }
             }
         }
         _authState.value = AuthState.Live(session.userId() ?: "@user")
@@ -1784,20 +1815,129 @@ class ChatRepository(context: Context? = null) {
         roomObserveJobs.remove(roomId)?.cancel()
         timelineSubscriptions.remove(roomId)?.cancel()
         pinnedSubscriptions.remove(roomId)?.cancel()
+        flushPendingDrafts()
+    }
+
+    fun updateRoomDraft(roomId: String, text: String) {
+        val state = _authState.value
+        if (state !is AuthState.Live && state !is AuthState.OfflineDemo) return
+        val cleanRoom = roomId.trim()
+        if (cleanRoom.isEmpty()) return
+        val normalized = if (text.isBlank()) null else text.take(4_000)
+        var changed = false
+        _draftsByRoom.update { current ->
+            val existing = current[cleanRoom]
+            if (existing == normalized) {
+                current
+            } else {
+                changed = true
+                if (normalized == null) {
+                    current - cleanRoom
+                } else {
+                    DraftCodec.normalize((current - cleanRoom) + (cleanRoom to normalized))
+                }
+            }
+        }
+        if (!changed) return
+        persistDraftsDebounced()
+    }
+
+    fun clearRoomDraft(roomId: String) {
+        updateRoomDraft(roomId, "")
+    }
+
+    fun flushPendingDrafts() {
+        val session = liveSession ?: return
+        val pending = draftsPersistJob ?: return
+        if (!pending.isActive) return
+        val startGen = signOutGeneration.get()
+        pending.cancel()
+        draftsPersistJob = scope.launch {
+            draftsLock.withLock {
+                if (liveSession !== session || signOutGeneration.get() != startGen) return@withLock
+                val snapshot = _draftsByRoom.value
+                secureStore?.saveDraftsJson(DraftCodec.encode(snapshot))
+            }
+        }
+    }
+
+    private fun persistDraftsDebounced() {
+        val session = liveSession ?: return
+        val startGen = signOutGeneration.get()
+        draftsPersistJob?.cancel()
+        draftsPersistJob = scope.launch {
+            kotlinx.coroutines.delay(350L)
+            draftsLock.withLock {
+                if (liveSession !== session || signOutGeneration.get() != startGen) return@withLock
+                val snapshot = _draftsByRoom.value
+                secureStore?.saveDraftsJson(DraftCodec.encode(snapshot))
+            }
+        }
     }
 
     /**
      * Loads older message history when the user scrolls near the top of a chat.
-     * Debounced per-room via [paginatingRooms] and stops once [reachedStartRooms] is hit.
+     * Debounced per-room via [paginationLocks] and stops once [reachedStartRooms] is hit.
      */
     fun paginateOlderMessages(roomId: String, pageSize: Int = 40) {
-        if (roomId in reachedStartRooms || !paginatingRooms.add(roomId)) return
-        launchWithSession { session ->
-            try {
-                val hitStart = session.paginateBackwards(roomId, pageSize.toUShort())
-                if (hitStart) reachedStartRooms.add(roomId)
-            } finally {
-                paginatingRooms.remove(roomId)
+        if (roomId in reachedStartRooms) return
+        val startGen = signOutGeneration.get()
+        val session = liveSession ?: return
+        val lock = paginationLocks.computeIfAbsent(roomId) { Mutex() }
+        if (!lock.tryLock()) return
+        try {
+            scope.launch {
+                try {
+                    if (liveSession === session && signOutGeneration.get() == startGen && roomId !in reachedStartRooms) {
+                        val hitStart = session.paginateBackwards(roomId, pageSize.toUShort())
+                        if (liveSession === session && signOutGeneration.get() == startGen && hitStart) {
+                            reachedStartRooms.add(roomId)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "paginateOlderMessages($roomId) failed: ${e.message}")
+                } finally {
+                    lock.unlock()
+                }
+            }
+        } catch (t: Throwable) {
+            lock.unlock()
+            throw t
+        }
+    }
+
+    /**
+     * Paginates one page backward and awaits completion, serializing with any in-flight scroll
+     * pagination for [roomId] so callers never miss an already-running page load.
+     */
+    suspend fun paginateOlderMessagesAndAwait(
+        roomId: String,
+        pageSize: Int = 50,
+    ): PaginateResult {
+        if (roomId in reachedStartRooms) return PaginateResult.ReachedStart
+        val startGen = signOutGeneration.get()
+        val session = liveSession ?: return PaginateResult.Failed
+        val lock = paginationLocks.computeIfAbsent(roomId) { Mutex() }
+        return lock.withLock {
+            if (liveSession !== session || signOutGeneration.get() != startGen) {
+                return@withLock PaginateResult.Failed
+            }
+            if (roomId in reachedStartRooms) return@withLock PaginateResult.ReachedStart
+            withContext(Dispatchers.IO) {
+                try {
+                    val hitStart = session.paginateBackwards(roomId, pageSize.toUShort())
+                    if (liveSession === session && signOutGeneration.get() == startGen && hitStart) {
+                        reachedStartRooms.add(roomId)
+                    }
+                    if (hitStart) PaginateResult.ReachedStart else PaginateResult.Paginated
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "paginateOlderMessagesAndAwait($roomId) failed: ${e.message}")
+                    PaginateResult.Failed
+                }
             }
         }
     }
@@ -2344,9 +2484,10 @@ class ChatRepository(context: Context? = null) {
     }
 
     fun leaveRoom(roomId: String, onLeft: () -> Unit = {}) {
+        clearRoomDraft(roomId)
         stopObservingRoom(roomId)
         timelines.remove(roomId)
-        paginatingRooms.remove(roomId)
+        paginationLocks.remove(roomId)
         reachedStartRooms.remove(roomId)
         if (liveSession == null) {
             _rooms.update { list -> list.filterNot { it.roomId == roomId }.toImmutableList() }

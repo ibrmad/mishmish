@@ -5,9 +5,11 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,23 +20,23 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
-import com.adamglin.PhosphorIcons
-import com.adamglin.phosphoricons.Bold
-import com.adamglin.phosphoricons.Regular
-import com.adamglin.phosphoricons.bold.X
-import com.adamglin.phosphoricons.regular.DownloadSimple
-import com.adamglin.phosphoricons.regular.ShareNetwork
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,15 +44,26 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import com.adamglin.PhosphorIcons
+import com.adamglin.phosphoricons.Bold
+import com.adamglin.phosphoricons.Regular
+import com.adamglin.phosphoricons.bold.X
+import com.adamglin.phosphoricons.regular.DownloadSimple
+import com.adamglin.phosphoricons.regular.ShareNetwork
 import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.rust.media.MatrixMediaRequest
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
@@ -60,32 +73,37 @@ data class HeroPhotoPayload(
     val encryptedFileJson: String?,
     val senderName: String,
     val timeLabel: String,
+    val caption: String? = null,
+    val eventId: String? = null,
 )
 
 /**
- * Full-screen Telegram-style hero photo viewer with spring scale-in transition,
- * double-tap & pinch zoom, and vertical swipe-to-dismiss with live backdrop fade.
+ * Full-screen swipeable photo gallery with spring scale-in transition, double-tap & pinch zoom,
+ * clamped zoomed pan, vertical swipe-to-dismiss with live backdrop fade, and per-photo actions.
  */
 @Composable
 fun HeroMediaViewer(
-    photo: HeroPhotoPayload,
-    onSave: () -> Unit = {},
-    onShare: () -> Unit = {},
+    photos: List<HeroPhotoPayload>,
+    initialIndex: Int,
+    onSave: (HeroPhotoPayload) -> Unit = {},
+    onShare: (HeroPhotoPayload) -> Unit = {},
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    if (photos.isEmpty()) return
+
     val reduced = rememberReducedMotion()
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val dismissThresholdPx = with(density) { 130.dp.toPx() }
+    val safeInitial = initialIndex.coerceIn(0, photos.lastIndex)
+    val pagerState = rememberPagerState(initialPage = safeInitial, pageCount = { photos.size })
 
     val entrance = remember { Animatable(if (reduced) 1f else 0f) }
     val dragOffsetY = remember { Animatable(0f) }
-    val zoomScale = remember { Animatable(1f) }
-    var panX by remember { mutableFloatStateOf(0f) }
-    var panY by remember { mutableFloatStateOf(0f) }
+    var isCurrentPageZoomed by remember { mutableStateOf(false) }
 
-    LaunchedEffect(photo) {
+    LaunchedEffect(Unit) {
         if (!reduced) {
             entrance.animateTo(
                 targetValue = 1f,
@@ -94,6 +112,13 @@ fun HeroMediaViewer(
                     stiffness = 440f,
                 ),
             )
+        }
+    }
+
+    LaunchedEffect(pagerState.currentPage) {
+        isCurrentPageZoomed = false
+        if (dragOffsetY.value != 0f) {
+            dragOffsetY.snapTo(0f)
         }
     }
 
@@ -110,6 +135,182 @@ fun HeroMediaViewer(
 
     BackHandler(onBack = ::dismissSmoothly)
 
+    val currentPhoto = photos[pagerState.currentPage.coerceIn(0, photos.lastIndex)]
+    val dragFraction = (abs(dragOffsetY.value) / (dismissThresholdPx * 2.2f)).coerceIn(0f, 1f)
+    val backdropAlpha = (0.96f * entrance.value * (1f - dragFraction * 0.72f)).coerceIn(0f, 1f)
+    val chromeAlpha = (entrance.value * (1f - dragFraction * 2f)).coerceIn(0f, 1f)
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color(0xFF120F0D).copy(alpha = backdropAlpha)),
+    ) {
+        HorizontalPager(
+            state = pagerState,
+            key = { index -> "${photos[index].eventId ?: photos[index].mxcUri}#$index" },
+            userScrollEnabled = !isCurrentPageZoomed,
+            beyondViewportPageCount = 1,
+            modifier = Modifier.fillMaxSize(),
+        ) { pageIndex ->
+            val pagePhoto = photos[pageIndex]
+            val isCurrentPage = pagerState.currentPage == pageIndex
+            HeroPhotoPage(
+                pageIndex = pageIndex,
+                photo = pagePhoto,
+                isCurrentPage = isCurrentPage,
+                isPagerScrolling = pagerState.isScrollInProgress,
+                reduced = reduced,
+                entranceProgress = entrance.value,
+                dragOffsetY = dragOffsetY,
+                dragFraction = dragFraction,
+                dismissThresholdPx = dismissThresholdPx,
+                onZoomedChange = { zoomed ->
+                    if (pagerState.currentPage == pageIndex) {
+                        isCurrentPageZoomed = zoomed
+                    }
+                },
+                onDismissSmoothly = ::dismissSmoothly,
+            )
+        }
+
+        // Translucent header bar fading out during drag-to-dismiss
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .graphicsLayer { alpha = chromeAlpha },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = currentPhoto.senderName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color(0xFFFAF7F2),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val subtitle = if (photos.size > 1) {
+                    "${currentPhoto.timeLabel} · ${pagerState.currentPage + 1} of ${photos.size}"
+                } else {
+                    currentPhoto.timeLabel
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall.tabular(),
+                    color = Color(0xFFC8BFB6),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                ViewerHeaderActionButton(
+                    icon = PhosphorIcons.Regular.DownloadSimple,
+                    contentDescription = "Save photo to gallery",
+                    onClick = { onSave(currentPhoto) },
+                )
+                ViewerHeaderActionButton(
+                    icon = PhosphorIcons.Regular.ShareNetwork,
+                    contentDescription = "Share photo",
+                    onClick = { onShare(currentPhoto) },
+                )
+                ViewerHeaderActionButton(
+                    icon = PhosphorIcons.Bold.X,
+                    contentDescription = "Close photo",
+                    onClick = ::dismissSmoothly,
+                )
+            }
+        }
+
+        // Bottom caption scrim or quiet gesture hint
+        val caption = currentPhoto.caption?.trim().orEmpty()
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 16.dp)
+                .graphicsLayer {
+                    alpha = if (isCurrentPageZoomed) 0f else chromeAlpha
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (caption.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFF1A1512).copy(alpha = 0.78f),
+                ) {
+                    Text(
+                        text = caption,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color(0xFFFAF7F2),
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    )
+                }
+            } else {
+                Text(
+                    text = if (photos.size > 1) {
+                        "Swipe for photos · Pinch or double-tap to zoom"
+                    } else {
+                        "Pinch or double-tap to zoom · Swipe to close"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFC8BFB6).copy(alpha = 0.7f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroPhotoPage(
+    pageIndex: Int,
+    photo: HeroPhotoPayload,
+    isCurrentPage: Boolean,
+    isPagerScrolling: Boolean,
+    reduced: Boolean,
+    entranceProgress: Float,
+    dragOffsetY: Animatable<Float, *>,
+    dragFraction: Float,
+    dismissThresholdPx: Float,
+    onZoomedChange: (Boolean) -> Unit,
+    onDismissSmoothly: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val zoomScale = remember(pageIndex, photo.mxcUri) { Animatable(1f) }
+    var panX by remember(pageIndex, photo.mxcUri) { mutableFloatStateOf(0f) }
+    var panY by remember(pageIndex, photo.mxcUri) { mutableFloatStateOf(0f) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    val latestIsPagerScrolling by rememberUpdatedState(isPagerScrolling)
+    val latestReduced by rememberUpdatedState(reduced)
+    val latestOnZoomedChange by rememberUpdatedState(onZoomedChange)
+    val latestOnDismissSmoothly by rememberUpdatedState(onDismissSmoothly)
+
+    LaunchedEffect(isCurrentPage) {
+        if (!isCurrentPage && (zoomScale.value > 1f || panX != 0f || panY != 0f)) {
+            zoomScale.snapTo(1f)
+            panX = 0f
+            panY = 0f
+        }
+    }
+
+    fun clampPan(rawX: Float, rawY: Float, scale: Float): Pair<Float, Float> {
+        if (scale <= 1.02f || containerSize.width <= 0 || containerSize.height <= 0) {
+            return 0f to 0f
+        }
+        val maxX = containerSize.width * (scale - 1f) * 0.5f
+        val maxY = containerSize.height * (scale - 1f) * 0.5f
+        return rawX.coerceIn(-maxX, maxX) to rawY.coerceIn(-maxY, maxY)
+    }
+
     val request = remember(photo.mxcUri, photo.encryptedFileJson) {
         MatrixMediaRequest(
             mxcUri = photo.mxcUri,
@@ -122,147 +323,164 @@ fun HeroMediaViewer(
         reducedMotion = reduced,
     )
 
-    val dragFraction = (abs(dragOffsetY.value) / (dismissThresholdPx * 2.2f)).coerceIn(0f, 1f)
-    val backdropAlpha = (0.96f * entrance.value * (1f - dragFraction * 0.72f)).coerceIn(0f, 1f)
-    val heroScale = (0.84f + 0.16f * entrance.value) * (1f - dragFraction * 0.18f) * zoomScale.value
+    val heroScale = (0.84f + 0.16f * entranceProgress) * (1f - dragFraction * 0.18f) * zoomScale.value
 
     Box(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF120F0D).copy(alpha = backdropAlpha)),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onDoubleTap = {
-                            scope.launch {
-                                if (zoomScale.value > 1.2f) {
-                                    panX = 0f
-                                    panY = 0f
+            .onSizeChanged { containerSize = it }
+            .pointerInput(pageIndex, photo.mxcUri) {
+                detectTapGestures(
+                    onDoubleTap = {
+                        if (latestIsPagerScrolling) return@detectTapGestures
+                        scope.launch {
+                            if (zoomScale.value > 1.2f) {
+                                panX = 0f
+                                panY = 0f
+                                latestOnZoomedChange(false)
+                                if (latestReduced) {
+                                    zoomScale.snapTo(1f)
+                                } else {
                                     zoomScale.animateTo(1f, ChatMotion.settle())
+                                }
+                            } else {
+                                latestOnZoomedChange(true)
+                                if (latestReduced) {
+                                    zoomScale.snapTo(2.4f)
                                 } else {
                                     zoomScale.animateTo(2.4f, ChatMotion.settle())
                                 }
                             }
-                        },
-                    )
-                }
-                .pointerInput(Unit) {
-                    detectTransformGestures { _, pan, zoom, _ ->
-                        val targetZoom = (zoomScale.value * zoom).coerceIn(1f, 4f)
-                        scope.launch { zoomScale.snapTo(targetZoom) }
-                        if (targetZoom > 1.05f) {
-                            panX += pan.x
-                            panY += pan.y
+                        }
+                    },
+                )
+            }
+            .pointerInput(pageIndex, photo.mxcUri, dismissThresholdPx) {
+                val touchSlop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var verticalDismissActive = false
+                    var horizontalPassThrough = false
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var usedMultiTouch = false
+                    var currentZoom = zoomScale.value
+                    var currentDragY = dragOffsetY.value
+                    var completedNormally = false
+
+                    try {
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressedCount = event.changes.count { it.pressed }
+                            if (pressedCount == 0) break
+
+                            if (pressedCount >= 2 && !latestIsPagerScrolling) {
+                                usedMultiTouch = true
+                                if (verticalDismissActive || currentDragY != 0f) {
+                                    verticalDismissActive = false
+                                    currentDragY = 0f
+                                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                        dragOffsetY.snapTo(0f)
+                                    }
+                                }
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                val nextZoom = (currentZoom * zoomChange).coerceIn(1f, 4f)
+                                currentZoom = nextZoom
+                                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                    zoomScale.snapTo(nextZoom)
+                                }
+                                val (clampedX, clampedY) = clampPan(
+                                    panX + panChange.x,
+                                    panY + panChange.y,
+                                    nextZoom,
+                                )
+                                panX = clampedX
+                                panY = clampedY
+                                latestOnZoomedChange(nextZoom > 1.05f)
+                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                            } else if (currentZoom > 1.05f) {
+                                val panChange = event.calculatePan()
+                                val (clampedX, clampedY) = clampPan(
+                                    panX + panChange.x,
+                                    panY + panChange.y,
+                                    currentZoom,
+                                )
+                                panX = clampedX
+                                panY = clampedY
+                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                            } else if (!usedMultiTouch && !horizontalPassThrough && !latestIsPagerScrolling) {
+                                val panChange = event.calculatePan()
+                                totalDx += panChange.x
+                                totalDy += panChange.y
+                                if (!verticalDismissActive) {
+                                    if (abs(totalDy) > touchSlop && abs(totalDy) > abs(totalDx) * 1.35f) {
+                                        verticalDismissActive = true
+                                    } else if (abs(totalDx) > touchSlop && abs(totalDx) >= abs(totalDy)) {
+                                        horizontalPassThrough = true
+                                    }
+                                }
+                                if (verticalDismissActive) {
+                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                    currentDragY += panChange.y
+                                    val snappedY = currentDragY
+                                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                        dragOffsetY.snapTo(snappedY)
+                                    }
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
+                        completedNormally = true
+                    } finally {
+                        if (!completedNormally && currentDragY != 0f) {
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                dragOffsetY.snapTo(0f)
+                            }
+                        }
+                    }
+
+                    if (currentZoom <= 1.05f && (currentZoom != 1f || panX != 0f || panY != 0f)) {
+                        panX = 0f
+                        panY = 0f
+                        latestOnZoomedChange(false)
+                        scope.launch {
+                            if (latestReduced) {
+                                zoomScale.snapTo(1f)
+                            } else {
+                                zoomScale.animateTo(1f, ChatMotion.settle())
+                            }
+                        }
+                    }
+
+                    if (verticalDismissActive) {
+                        if (abs(currentDragY) >= dismissThresholdPx) {
+                            latestOnDismissSmoothly()
                         } else {
-                            panX = 0f
-                            panY = 0f
+                            scope.launch {
+                                if (latestReduced) {
+                                    dragOffsetY.snapTo(0f)
+                                } else {
+                                    dragOffsetY.animateTo(0f, ChatMotion.settle())
+                                }
+                            }
                         }
                     }
                 }
-                .pointerInput(Unit) {
-                    detectVerticalDragGestures(
-                        onDragEnd = {
-                            if (zoomScale.value <= 1.05f && abs(dragOffsetY.value) >= dismissThresholdPx) {
-                                dismissSmoothly()
-                            } else {
-                                scope.launch {
-                                    dragOffsetY.animateTo(
-                                        targetValue = 0f,
-                                        animationSpec = ChatMotion.settle(),
-                                    )
-                                }
-                            }
-                        },
-                        onDragCancel = {
-                            scope.launch { dragOffsetY.animateTo(0f, ChatMotion.settle()) }
-                        },
-                        onVerticalDrag = { _, dragAmount ->
-                            if (zoomScale.value <= 1.05f) {
-                                scope.launch { dragOffsetY.snapTo(dragOffsetY.value + dragAmount) }
-                            }
-                        },
-                    )
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            AsyncImage(
-                model = imageModel,
-                contentDescription = "Photo from ${photo.senderName}",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .graphicsLayer {
-                        scaleX = heroScale
-                        scaleY = heroScale
-                        translationX = panX
-                        translationY = panY + dragOffsetY.value
-                        alpha = entrance.value.coerceIn(0f, 1f)
-                    },
-            )
-        }
-
-        // Clean translucent header bar fading out during drag-to-dismiss
-        Row(
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        AsyncImage(
+            model = imageModel,
+            contentDescription = "Photo from ${photo.senderName}",
+            contentScale = ContentScale.Fit,
             modifier = Modifier
-                .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
                 .graphicsLayer {
-                    alpha = (entrance.value * (1f - dragFraction * 2f)).coerceIn(0f, 1f)
-                },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column {
-                Text(
-                    text = photo.senderName,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = Color(0xFFFAF7F2),
-                )
-                Text(
-                    text = photo.timeLabel,
-                    style = MaterialTheme.typography.labelSmall.tabular(),
-                    color = Color(0xFFC8BFB6),
-                )
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                ViewerHeaderActionButton(
-                    icon = PhosphorIcons.Regular.DownloadSimple,
-                    contentDescription = "Save photo to gallery",
-                    onClick = onSave,
-                )
-                ViewerHeaderActionButton(
-                    icon = PhosphorIcons.Regular.ShareNetwork,
-                    contentDescription = "Share photo",
-                    onClick = onShare,
-                )
-                ViewerHeaderActionButton(
-                    icon = PhosphorIcons.Bold.X,
-                    contentDescription = "Close photo",
-                    onClick = ::dismissSmoothly,
-                )
-            }
-        }
-
-        // Quiet bottom gesture hint fading out once zoomed or dragged
-        Text(
-            text = "Pinch or double-tap to zoom · Swipe to close",
-            style = MaterialTheme.typography.labelSmall,
-            color = Color(0xFFC8BFB6).copy(alpha = 0.7f),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 18.dp)
-                .graphicsLayer {
-                    alpha = if (zoomScale.value > 1.05f) 0f else (entrance.value * (1f - dragFraction * 2f)).coerceIn(0f, 1f)
+                    scaleX = heroScale
+                    scaleY = heroScale
+                    translationX = panX
+                    translationY = panY + if (isCurrentPage) dragOffsetY.value else 0f
+                    alpha = entranceProgress.coerceIn(0f, 1f)
                 },
         )
     }

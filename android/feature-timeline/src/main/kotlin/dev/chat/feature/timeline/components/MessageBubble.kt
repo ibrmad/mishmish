@@ -279,6 +279,7 @@ fun TimelineBubbleRow(
                                 it.spans.size == 1 &&
                                 it.spans.first().kind == SpanKindUi.Plain &&
                                 !it.spans.first().text.contains('\n') &&
+                                !it.spans.first().text.contains('@') &&
                                 !it.spans.first().text.contains("http://", ignoreCase = true) &&
                                 !it.spans.first().text.contains("https://", ignoreCase = true) &&
                                 it.spans.first().text.length <= 22
