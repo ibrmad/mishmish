@@ -12,9 +12,9 @@ use crate::listeners::{
     FfiTimelineListener, FfiTypingListener, FfiVerificationListener,
 };
 use crate::types::{
-    FfiChatError, FfiDirectoryUser, FfiGifSearchItem, FfiHomeserverInfo, FfiLinkPreview,
-    FfiLiveKitJoinInfo, FfiOwnProfile, FfiPushNotification, FfiRoomDetails, FfiRoomSummary,
-    FfiSearchHit, FfiSpaceSummary, FfiStickerPack, FfiTimelineRow,
+    FfiAccountDevice, FfiChatError, FfiDeleteDeviceOutcome, FfiDirectoryUser, FfiGifSearchItem,
+    FfiHomeserverInfo, FfiLinkPreview, FfiLiveKitJoinInfo, FfiOwnProfile, FfiPushNotification,
+    FfiRoomDetails, FfiRoomSummary, FfiSearchHit, FfiSpaceSummary, FfiStickerPack, FfiTimelineRow,
 };
 
 /// Live authenticated Matrix 2.0 session exported across `UniFFI` to Kotlin & Swift.
@@ -162,6 +162,31 @@ impl FfiMatrixSession {
             .map_err(Into::into)
     }
 
+    pub async fn start_verification_sas(&self, flow_id: String) -> Result<(), FfiChatError> {
+        self.inner
+            .start_verification_sas(&flow_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn scan_verification_qr(
+        &self,
+        flow_id: String,
+        qr_bytes: Vec<u8>,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .scan_verification_qr(&flow_id, &qr_bytes)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn confirm_qr_verification(&self, flow_id: String) -> Result<(), FfiChatError> {
+        self.inner
+            .confirm_qr_verification(&flow_id)
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn confirm_verification_emojis(&self, flow_id: String) -> Result<(), FfiChatError> {
         self.inner
             .confirm_verification_emojis(&flow_id)
@@ -180,6 +205,34 @@ impl FfiMatrixSession {
         self.inner
             .cancel_verification(&flow_id)
             .await
+            .map_err(Into::into)
+    }
+
+    pub async fn list_devices(&self) -> Result<Vec<FfiAccountDevice>, FfiChatError> {
+        let devices = self.inner.list_devices().await?;
+        Ok(devices.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn rename_device(
+        &self,
+        device_id: String,
+        display_name: String,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .rename_device(&device_id, &display_name)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn delete_device(
+        &self,
+        device_id: String,
+        password: Option<String>,
+    ) -> Result<FfiDeleteDeviceOutcome, FfiChatError> {
+        self.inner
+            .delete_device(&device_id, password.as_deref())
+            .await
+            .map(Into::into)
             .map_err(Into::into)
     }
 

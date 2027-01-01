@@ -1,5 +1,6 @@
 mod auth;
 mod crypto;
+mod devices;
 mod gif;
 mod media;
 mod push;
@@ -40,6 +41,7 @@ use crate::models::{HomeserverInfo, SearchHit};
 use crate::search::{LocalSearchIndex, SearchCommand};
 
 pub use auth::PendingOidcLogin;
+pub use devices::{AccountDevice, DeleteDeviceOutcome};
 pub use gif::{GifSearchItem, download_gif_to_file, search_gifs};
 pub use push::{PushNotificationEvent, PushNotificationKind};
 pub use rtc::{CallKeyEvent, CallSignalEvent, CallSignalKind, LiveKitJoinInfo};

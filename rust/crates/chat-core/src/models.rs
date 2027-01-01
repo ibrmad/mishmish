@@ -149,6 +149,14 @@ pub struct ReactionBadge {
     pub includes_me: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadReceiptUser {
+    pub user_id: String,
+    pub display_name: String,
+    pub avatar_mxc: Option<String>,
+    pub timestamp_ms: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplyPreview {
     pub event_id: String,
@@ -210,6 +218,7 @@ pub struct RawTimelineMessage {
     pub send_state: SendState,
     pub reply_to: Option<ReplyPreview>,
     pub reactions: Vec<ReactionBadge>,
+    pub read_by: Vec<ReadReceiptUser>,
     pub album_group_id: Option<String>,
     pub content: MessageContent,
 }
@@ -227,6 +236,7 @@ pub struct TimelineRow {
     pub send_state: SendState,
     pub reply_to: Option<ReplyPreview>,
     pub reactions: Vec<ReactionBadge>,
+    pub read_by: Vec<ReadReceiptUser>,
     pub show_sender_header: bool,
     pub content: MessageContent,
 }

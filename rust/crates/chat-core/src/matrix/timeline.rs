@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use matrix_sdk::RoomMemberships;
 use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::ruma::events::room::message::{
@@ -24,8 +25,8 @@ use crate::markup::{
 };
 use crate::matrix::media::VIDEO_NOTE_FILENAME;
 use crate::models::{
-    MediaInfo, MessageContent, RawTimelineMessage, ReactionBadge, ReplyPreview, SendState,
-    SpanKind, StyledSpan, TimelineRow,
+    MediaInfo, MessageContent, RawTimelineMessage, ReactionBadge, ReadReceiptUser, ReplyPreview,
+    SendState, SpanKind, StyledSpan, TimelineRow,
 };
 use crate::search::{IndexUpsert, SearchCommand};
 use crate::stickers::classify_sticker_format;
@@ -36,6 +37,10 @@ use super::media::{extract_media_source, extract_sticker_source};
 const MAX_TIMELINE_PAGE_LIMIT: u16 = 200;
 const DIFF_COALESCE_WINDOW: Duration = Duration::from_millis(16);
 const MAX_COALESCED_DIFF_BATCHES: usize = 8;
+const MAX_READ_RECEIPT_USERS_PER_MESSAGE: usize = 50;
+
+type MemberProfileMap = HashMap<String, (String, Option<String>)>;
+type ItemReceiptList = Vec<(String, Option<i64>)>;
 
 struct ActiveRoomGuard {
     active: Arc<Mutex<Option<(String, u64)>>>,
@@ -59,7 +64,7 @@ impl Drop for ActiveRoomGuard {
 /// `eyeball_im::Vector<Arc<TimelineItem>>` diffs never re-run HTML parsing or field mapping.
 struct TimelineProjectionCache {
     is_encrypted_room: bool,
-    entries: HashMap<usize, (Arc<TimelineItem>, Option<RawTimelineMessage>, bool)>,
+    entries: HashMap<usize, (Arc<TimelineItem>, Option<RawTimelineMessage>, ItemReceiptList)>,
 }
 
 impl TimelineProjectionCache {
@@ -100,12 +105,14 @@ impl LiveMatrixSession {
         let mut emitted_removals: HashSet<String> = HashSet::new();
         let mut proj_cache = TimelineProjectionCache::new(room.encryption_state().is_encrypted());
 
+        let mut member_profiles = collect_room_member_profiles(&room).await;
         // Emit cached items immediately (<50ms) before any network pagination
         let (initial_rows, upserts, removals) = project_timeline_items(
             &items,
             own_user_id.as_deref(),
             &room_id_owned,
             room.encryption_state().is_encrypted(),
+            &member_profiles,
             &mut indexed_bodies,
             &mut emitted_removals,
             &mut proj_cache,
@@ -168,11 +175,15 @@ impl LiveMatrixSession {
                         Ok(None) | Err(_) => break,
                     }
                 }
+                if has_unknown_receipt_reader(&items, own_user_id.as_deref(), &member_profiles) {
+                    member_profiles = collect_room_member_profiles(&room).await;
+                }
                 let (rows, upserts, removals) = project_timeline_items(
                     &items,
                     own_user_id.as_deref(),
                     &room_id_owned,
                     room.encryption_state().is_encrypted(),
+                    &member_profiles,
                     &mut indexed_bodies,
                     &mut emitted_removals,
                     &mut proj_cache,
@@ -216,6 +227,7 @@ impl LiveMatrixSession {
         let room = self.get_joined_room(room_id_str)?;
         let is_encrypted_room = room.encryption_state().is_encrypted();
         let own_user_id = self.client.user_id().map(ToString::to_string);
+        let member_profiles = collect_room_member_profiles(&room).await;
         let mut indexed = HashMap::new();
         let mut emitted_removals = HashSet::new();
         let mut proj_cache = TimelineProjectionCache::new(is_encrypted_room);
@@ -224,6 +236,7 @@ impl LiveMatrixSession {
             own_user_id.as_deref(),
             room_id_str,
             is_encrypted_room,
+            &member_profiles,
             &mut indexed,
             &mut emitted_removals,
             &mut proj_cache,
@@ -418,11 +431,41 @@ async fn flush_search_deltas(
     }
 }
 
+async fn collect_room_member_profiles(room: &matrix_sdk::Room) -> MemberProfileMap {
+    let mut profiles = HashMap::new();
+    if let Ok(members) = room.members_no_sync(RoomMemberships::JOIN).await {
+        for member in members {
+            let uid = member.user_id().to_string();
+            let display_name = member
+                .display_name()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| fallback_receipt_display_name(&uid), ToString::to_string);
+            let avatar = member.avatar_url().map(ToString::to_string);
+            profiles.insert(uid, (display_name, avatar));
+        }
+    }
+    profiles
+}
+
+fn fallback_receipt_display_name(user_id: &str) -> String {
+    user_id
+        .trim()
+        .trim_start_matches('@')
+        .split(':')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| user_id.to_string(), ToString::to_string)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn project_timeline_items(
     items: &matrix_sdk_ui::eyeball_im::Vector<Arc<TimelineItem>>,
     own_user_id: Option<&str>,
     room_id: &str,
     is_encrypted_room: bool,
+    member_profiles: &MemberProfileMap,
     indexed_bodies: &mut HashMap<String, String>,
     emitted_removals: &mut HashSet<String>,
     cache: &mut TimelineProjectionCache,
@@ -437,20 +480,24 @@ fn project_timeline_items(
     let mut removals = Vec::new();
     let mut next_cache = HashMap::with_capacity(items.len());
     let mut last_remote_read_idx: Option<usize> = None;
+    let mut remote_read_watermarks: HashMap<String, (usize, Option<i64>)> = HashMap::new();
 
     for (item_idx, item) in items.iter().enumerate() {
         let ptr_key = Arc::as_ptr(item) as usize;
-        let (mapped, has_remote_receipt) = match cache.entries.get(&ptr_key) {
-            Some((cached_arc, cached_val, cached_receipt)) if Arc::ptr_eq(cached_arc, item) => {
-                (cached_val.clone(), *cached_receipt)
+        let (mapped, item_receipts) = match cache.entries.get(&ptr_key) {
+            Some((cached_arc, cached_val, cached_receipts)) if Arc::ptr_eq(cached_arc, item) => {
+                (cached_val.clone(), cached_receipts.clone())
             }
             _ => (
                 map_timeline_item(item, own_user_id, is_encrypted_room),
-                item_has_remote_read_receipt(item, own_user_id),
+                extract_remote_read_receipts(item, own_user_id),
             ),
         };
-        if has_remote_receipt {
+        if !item_receipts.is_empty() {
             last_remote_read_idx = Some(item_idx);
+            for (reader_id, ts_ms) in &item_receipts {
+                remote_read_watermarks.insert(reader_id.clone(), (item_idx, *ts_ms));
+            }
         }
         if let Some(ref raw) = mapped {
             record_search_delta(
@@ -463,11 +510,12 @@ fn project_timeline_items(
             );
             raw_messages.push((item_idx, raw.clone()));
         }
-        next_cache.insert(ptr_key, (Arc::clone(item), mapped, has_remote_receipt));
+        next_cache.insert(ptr_key, (Arc::clone(item), mapped, item_receipts));
     }
     cache.entries = next_cache;
 
     apply_read_receipt_watermark(&mut raw_messages, last_remote_read_idx);
+    apply_group_read_receipts(&mut raw_messages, &remote_read_watermarks, member_profiles);
     let ordered_messages: Vec<RawTimelineMessage> =
         raw_messages.into_iter().map(|(_, msg)| msg).collect();
     let mut rows = reduce_timeline(&ordered_messages);
@@ -476,14 +524,40 @@ fn project_timeline_items(
     (rows, upserts, removals)
 }
 
-fn item_has_remote_read_receipt(item: &TimelineItem, own_user_id: Option<&str>) -> bool {
+fn extract_remote_read_receipts(
+    item: &TimelineItem,
+    own_user_id: Option<&str>,
+) -> ItemReceiptList {
+    let Some(me) = own_user_id else {
+        return Vec::new();
+    };
+    let Some(ev) = item.as_event() else {
+        return Vec::new();
+    };
+    ev.read_receipts()
+        .iter()
+        .filter(|(uid, _)| uid.as_str() != me)
+        .map(|(uid, receipt)| {
+            let ts_ms = receipt.ts.map(|ts| i64::from(ts.get()));
+            (uid.to_string(), ts_ms)
+        })
+        .collect()
+}
+
+fn has_unknown_receipt_reader(
+    items: &matrix_sdk_ui::eyeball_im::Vector<Arc<TimelineItem>>,
+    own_user_id: Option<&str>,
+    profiles: &MemberProfileMap,
+) -> bool {
     let Some(me) = own_user_id else {
         return false;
     };
-    item.as_event().is_some_and(|ev| {
-        ev.read_receipts()
-            .keys()
-            .any(|uid| uid.as_str() != me)
+    items.iter().any(|item| {
+        item.as_event().is_some_and(|ev| {
+            ev.read_receipts()
+                .keys()
+                .any(|uid| uid.as_str() != me && !profiles.contains_key(uid.as_str()))
+        })
     })
 }
 
@@ -499,6 +573,53 @@ fn apply_read_receipt_watermark(
         if *item_idx <= watermark && msg.is_own && msg.send_state == SendState::Sent {
             msg.send_state = SendState::Read;
         }
+    }
+}
+
+/// Populates `read_by` on each timeline message with every remote user whose read-receipt
+/// watermark is at or after that message (excluding the message's own sender).
+fn apply_group_read_receipts(
+    messages: &mut [(usize, RawTimelineMessage)],
+    watermarks: &HashMap<String, (usize, Option<i64>)>,
+    member_profiles: &MemberProfileMap,
+) {
+    if watermarks.is_empty() {
+        return;
+    }
+    let mut ordered_readers: Vec<(&String, usize, Option<i64>)> = watermarks
+        .iter()
+        .map(|(uid, (idx, ts))| (uid, *idx, *ts))
+        .collect();
+    ordered_readers.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
+
+    for (item_idx, msg) in messages {
+        if msg.event_id.is_none()
+            || matches!(msg.send_state, SendState::Sending | SendState::Failed)
+            || matches!(msg.content, MessageContent::Redacted)
+        {
+            msg.read_by.clear();
+            continue;
+        }
+        let mut readers = Vec::new();
+        for (uid, reader_watermark, ts_ms) in &ordered_readers {
+            if *item_idx > *reader_watermark || uid.as_str() == msg.sender_id.as_str() {
+                continue;
+            }
+            let (display_name, avatar_mxc) = member_profiles.get(uid.as_str()).map_or_else(
+                || (fallback_receipt_display_name(uid), None),
+                |(name, avatar)| (name.clone(), avatar.clone()),
+            );
+            readers.push(ReadReceiptUser {
+                user_id: (*uid).clone(),
+                display_name,
+                avatar_mxc,
+                timestamp_ms: *ts_ms,
+            });
+            if readers.len() >= MAX_READ_RECEIPT_USERS_PER_MESSAGE {
+                break;
+            }
+        }
+        msg.read_by = readers;
     }
 }
 
@@ -670,6 +791,7 @@ fn map_timeline_item(
         send_state,
         reply_to,
         reactions,
+        read_by: Vec::new(),
         album_group_id: None,
         content,
     })
@@ -908,6 +1030,7 @@ mod tests {
             send_state: SendState::Sent,
             reply_to: None,
             reactions: vec![],
+            read_by: vec![],
             album_group_id: None,
             content,
         }
@@ -1022,5 +1145,45 @@ mod tests {
         assert_eq!(msgs[2].1.send_state, SendState::Read);
         assert_eq!(msgs[3].1.send_state, SendState::Sending);
         assert_eq!(msgs[4].1.send_state, SendState::Sent);
+    }
+
+    #[test]
+    fn group_read_receipts_propagate_per_user_watermark_and_exclude_sender() {
+        let text_content = |body: &str| MessageContent::Text {
+            plain_body: body.to_string(),
+            spans: vec![],
+            is_edited: false,
+        };
+        let mut msg1 = sample_raw("$e1", text_content("hello"));
+        msg1.sender_id = "@alice:mishmi.sh".to_string();
+        let mut msg2 = sample_raw("$e2", text_content("world"));
+        msg2.sender_id = "@bob:mishmi.sh".to_string();
+        let mut failed_msg = sample_raw("$e3", text_content("failed"));
+        failed_msg.sender_id = "@alice:mishmi.sh".to_string();
+        failed_msg.send_state = SendState::Failed;
+        let mut redacted_msg = sample_raw("$e4", MessageContent::Redacted);
+        redacted_msg.sender_id = "@alice:mishmi.sh".to_string();
+
+        let mut msgs = vec![(0, msg1), (1, failed_msg), (2, redacted_msg), (3, msg2)];
+        let mut watermarks = HashMap::new();
+        watermarks.insert("@bob:mishmi.sh".to_string(), (2, Some(100)));
+        watermarks.insert("@carol:mishmi.sh".to_string(), (4, Some(200)));
+
+        let mut profiles = HashMap::new();
+        profiles.insert(
+            "@bob:mishmi.sh".to_string(),
+            ("Bob".to_string(), Some("mxc://mishmi.sh/bob".to_string())),
+        );
+        profiles.insert("@carol:mishmi.sh".to_string(), ("Carol".to_string(), None));
+
+        apply_group_read_receipts(&mut msgs, &watermarks, &profiles);
+
+        assert_eq!(msgs[0].1.read_by.len(), 2);
+        assert_eq!(msgs[0].1.read_by[0].display_name, "Carol");
+        assert_eq!(msgs[0].1.read_by[1].display_name, "Bob");
+        assert!(msgs[1].1.read_by.is_empty());
+        assert!(msgs[2].1.read_by.is_empty());
+        assert_eq!(msgs[3].1.read_by.len(), 1);
+        assert_eq!(msgs[3].1.read_by[0].display_name, "Carol");
     }
 }

@@ -67,6 +67,7 @@ pub fn reduce_timeline(messages: &[RawTimelineMessage]) -> Vec<TimelineRow> {
                     send_state: last_msg.send_state,
                     reply_to: current.reply_to.clone(),
                     reactions: last_msg.reactions.clone(),
+                    read_by: last_msg.read_by.clone(),
                     show_sender_header: show_header,
                     content: MessageContent::MediaAlbum {
                         items,
@@ -90,6 +91,7 @@ pub fn reduce_timeline(messages: &[RawTimelineMessage]) -> Vec<TimelineRow> {
             send_state: current.send_state,
             reply_to: current.reply_to.clone(),
             reactions: current.reactions.clone(),
+            read_by: current.read_by.clone(),
             show_sender_header: show_header,
             content: current.content.clone(),
         });
@@ -224,6 +226,7 @@ mod tests {
             send_state: SendState::Sent,
             reply_to: None,
             reactions: vec![],
+            read_by: vec![],
             album_group_id: None,
             content: MessageContent::Image {
                 media: MediaInfo {

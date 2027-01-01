@@ -7,8 +7,8 @@ use futures_util::{Stream, StreamExt};
 use matrix_sdk::Client;
 use matrix_sdk::encryption::VerificationState;
 use matrix_sdk::encryption::verification::{
-    CancelInfo, SasState, SasVerification, Verification, VerificationRequest,
-    VerificationRequestState,
+    CancelInfo, QrVerification, QrVerificationData, QrVerificationState, SasState,
+    SasVerification, Verification, VerificationRequest, VerificationRequestState,
 };
 use matrix_sdk::ruma::UserId;
 use matrix_sdk::ruma::events::key::verification::VerificationMethod;
@@ -22,6 +22,7 @@ use crate::error::{ChatError, ChatResult};
 use super::LiveMatrixSession;
 
 const MAX_INCOMING_VERIFICATION_AGE_MS: u64 = 120_000;
+const MAX_QR_SCAN_BYTES: usize = 4_096;
 
 /// Single emoji entry in a 7-emoji Matrix SAS verification comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,19 +31,20 @@ pub struct VerificationEmoji {
     pub description: String,
 }
 
-/// High-level UI stage for an interactive SAS verification session.
+/// High-level UI stage for an interactive QR + SAS verification session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerificationStage {
     Requested,
     WaitingForOther,
     Ready,
+    QrScannedConfirm,
     ShowingEmojis,
     Confirmed,
     Done,
     Cancelled,
 }
 
-/// Snapshot emitted whenever an active SAS verification changes state.
+/// Snapshot emitted whenever an active verification changes state.
 #[derive(Debug, Clone)]
 pub struct VerificationUpdate {
     pub flow_id: String,
@@ -53,15 +55,20 @@ pub struct VerificationUpdate {
     pub stage: VerificationStage,
     pub emojis: Vec<VerificationEmoji>,
     pub decimals: Vec<u16>,
+    pub qr_matrix_width: u32,
+    pub qr_matrix_modules: Vec<u8>,
+    pub can_scan_qr: bool,
     pub cancel_reason: Option<String>,
 }
 
 type ActiveSasStream = (SasVerification, Pin<Box<dyn Stream<Item = SasState> + Send>>);
+type ActiveQrStream = (QrVerification, Pin<Box<dyn Stream<Item = QrVerificationState> + Send>>);
 type RequestChangeStream = Pin<Box<dyn Stream<Item = VerificationRequestState> + Send>>;
 
 pub(super) struct ActiveVerification {
     pub(super) request: VerificationRequest,
     pub(super) sas: Option<SasVerification>,
+    pub(super) qr: Option<QrVerification>,
 }
 
 struct VerificationHandlerGuard {
@@ -86,6 +93,22 @@ struct DriverContext {
     rt_handle: tokio::runtime::Handle,
 }
 
+#[derive(Default)]
+struct ReadyQrPayload {
+    width: u32,
+    modules: Vec<u8>,
+    can_scan: bool,
+}
+
+fn supported_verification_methods() -> Vec<VerificationMethod> {
+    vec![
+        VerificationMethod::SasV1,
+        VerificationMethod::QrCodeShowV1,
+        VerificationMethod::QrCodeScanV1,
+        VerificationMethod::ReciprocateV1,
+    ]
+}
+
 impl LiveMatrixSession {
     /// Returns the current device's cross-signing verification state:
     /// `"Verified"`, `"Unverified"`, or `"Unknown"`.
@@ -106,7 +129,7 @@ impl LiveMatrixSession {
         Ok(identity.is_some_and(|id| id.is_verified()))
     }
 
-    /// Starts an interactive SAS emoji verification request with another of your own signed-in devices.
+    /// Starts an interactive QR + SAS emoji verification request with another of your own devices.
     pub async fn request_self_verification(&self) -> ChatResult<String> {
         let own_uid = self
             .client
@@ -116,7 +139,7 @@ impl LiveMatrixSession {
         self.request_verification_for_user_id(&own_uid).await
     }
 
-    /// Starts an interactive SAS emoji verification request with another Matrix user.
+    /// Starts an interactive QR + SAS emoji verification request with another Matrix user.
     pub async fn request_user_verification(&self, user_id_str: &str) -> ChatResult<String> {
         let user_id = UserId::parse(user_id_str)
             .map_err(|e| ChatError::InvalidAddress(format!("invalid user id: {e}")))?;
@@ -124,7 +147,6 @@ impl LiveMatrixSession {
     }
 
     async fn request_verification_for_user_id(&self, user_id: &UserId) -> ChatResult<String> {
-        // Prevent duplicate concurrent verification requests which would auto-cancel both in SDK
         {
             let guard = self.active_verifications.lock().await;
             if guard
@@ -159,7 +181,7 @@ impl LiveMatrixSession {
         };
 
         let request = identity
-            .request_verification_with_methods(vec![VerificationMethod::SasV1])
+            .request_verification_with_methods(supported_verification_methods())
             .await
             .map_err(|e| ChatError::Protocol(format!("failed starting verification: {e}")))?;
 
@@ -168,7 +190,7 @@ impl LiveMatrixSession {
         Ok(flow_id)
     }
 
-    /// Accepts an incoming verification request using SAS emoji comparison.
+    /// Accepts an incoming verification request supporting both QR code and SAS emoji comparison.
     pub async fn accept_verification(&self, flow_id: &str) -> ChatResult<()> {
         let request = {
             let guard = self.active_verifications.lock().await;
@@ -182,20 +204,98 @@ impl LiveMatrixSession {
             ));
         }
 
+        let offered = supported_verification_methods();
         if let Some(methods) = request.their_supported_methods()
             && !methods.is_empty()
-            && !methods.contains(&VerificationMethod::SasV1)
+            && !methods.iter().any(|m| offered.contains(m))
         {
             let _ = request.cancel().await;
             return Err(ChatError::Protocol(
-                "emoji verification is not supported by the other device".to_string(),
+                "No compatible verification method is supported by the other device".to_string(),
             ));
         }
 
         request
-            .accept_with_methods(vec![VerificationMethod::SasV1])
+            .accept_with_methods(offered)
             .await
             .map_err(|e| ChatError::Protocol(format!("failed accepting verification: {e}")))?;
+        Ok(())
+    }
+
+    /// Explicitly transitions a `Ready` verification flow into 7-emoji SAS comparison.
+    pub async fn start_verification_sas(&self, flow_id: &str) -> ChatResult<()> {
+        let request = {
+            let guard = self.active_verifications.lock().await;
+            guard.get(flow_id).map(|e| e.request.clone())
+        }
+        .ok_or_else(|| ChatError::Protocol("verification session no longer active".to_string()))?;
+
+        if request.is_done() || request.is_cancelled() {
+            return Err(ChatError::Protocol(
+                "verification session is no longer available".to_string(),
+            ));
+        }
+
+        let sas = request
+            .start_sas()
+            .await
+            .map_err(|e| ChatError::Protocol(format!("couldn't start emoji check: {e}")))?
+            .ok_or_else(|| {
+                ChatError::Protocol(
+                    "Emoji comparison isn't supported by the other device".to_string(),
+                )
+            })?;
+
+        let mut guard = self.active_verifications.lock().await;
+        if let Some(entry) = guard.get_mut(flow_id) {
+            entry.sas = Some(sas);
+        }
+        Ok(())
+    }
+
+    /// Submits raw bytes scanned from the peer's Matrix verification QR code.
+    pub async fn scan_verification_qr(&self, flow_id: &str, qr_bytes: &[u8]) -> ChatResult<()> {
+        if qr_bytes.is_empty() || qr_bytes.len() > MAX_QR_SCAN_BYTES {
+            return Err(ChatError::InvalidAddress(
+                "Not a valid verification QR code".to_string(),
+            ));
+        }
+        let data = QrVerificationData::from_bytes(qr_bytes).map_err(|_| {
+            ChatError::InvalidAddress("That QR code isn't a valid verification code".to_string())
+        })?;
+
+        let request = {
+            let guard = self.active_verifications.lock().await;
+            guard.get(flow_id).map(|e| e.request.clone())
+        }
+        .ok_or_else(|| ChatError::Protocol("verification session no longer active".to_string()))?;
+
+        let qr = request
+            .scan_qr_code(data)
+            .await
+            .map_err(|e| ChatError::Protocol(format!("QR verification failed: {e}")))?
+            .ok_or_else(|| {
+                ChatError::Protocol("That QR code didn't match this verification".to_string())
+            })?;
+
+        let mut guard = self.active_verifications.lock().await;
+        if let Some(entry) = guard.get_mut(flow_id) {
+            entry.qr = Some(qr);
+        }
+        Ok(())
+    }
+
+    /// Confirms that the other device scanned our displayed QR code.
+    pub async fn confirm_qr_verification(&self, flow_id: &str) -> ChatResult<()> {
+        let qr = {
+            let guard = self.active_verifications.lock().await;
+            guard.get(flow_id).and_then(|e| e.qr.clone())
+        }
+        .ok_or_else(|| ChatError::Protocol("QR verification is not ready yet".to_string()))?;
+
+        qr.confirm()
+            .await
+            .map_err(|e| ChatError::Protocol(format!("couldn't confirm QR scan: {e}")))?;
         Ok(())
     }
 
@@ -219,14 +319,19 @@ impl LiveMatrixSession {
             let guard = self.active_verifications.lock().await;
             guard
                 .get(flow_id)
-                .map(|e| (e.request.clone(), e.sas.clone()))
+                .map(|e| (e.request.clone(), e.sas.clone(), e.qr.clone()))
         };
-        if let Some((request, sas)) = entry {
+        if let Some((request, sas, qr)) = entry {
             if let Some(sas_ver) = sas {
                 sas_ver
                     .mismatch()
                     .await
                     .map_err(|e| ChatError::Protocol(format!("failed reporting mismatch: {e}")))?;
+            } else if let Some(qr_ver) = qr {
+                qr_ver
+                    .cancel()
+                    .await
+                    .map_err(|e| ChatError::Protocol(format!("failed cancelling QR check: {e}")))?;
             } else {
                 request
                     .cancel()
@@ -237,7 +342,7 @@ impl LiveMatrixSession {
         Ok(())
     }
 
-    /// Cancels an active verification request or SAS comparison cleanly without re-opening the UI.
+    /// Cancels an active verification request, QR flow, or SAS comparison cleanly.
     pub async fn cancel_verification(&self, flow_id: &str) -> ChatResult<()> {
         if let Ok(mut cancelled) = self.locally_cancelled_verifications.lock() {
             cancelled.insert(flow_id.to_string());
@@ -249,6 +354,8 @@ impl LiveMatrixSession {
         if let Some(active) = entry {
             if let Some(sas) = active.sas {
                 let _ = sas.cancel().await;
+            } else if let Some(qr) = active.qr {
+                let _ = qr.cancel().await;
             } else {
                 let _ = active.request.cancel().await;
             }
@@ -270,7 +377,6 @@ impl LiveMatrixSession {
         let to_device_handler = self.install_to_device_verification_handler();
         let room_handler = self.install_room_verification_handler();
 
-        // Construct handler guard before spawning so immediate abort still unregisters handlers
         let guard = VerificationHandlerGuard {
             client: self.client.clone(),
             handles: vec![to_device_handler, room_handler],
@@ -420,12 +526,11 @@ async fn spawn_verification_driver(
             ActiveVerification {
                 request: request.clone(),
                 sas: None,
+                qr: None,
             },
         );
     }
 
-    // Subscribe to request.changes() BEFORE any .await or reading request.state() so no
-    // intermediate transition can ever be missed.
     let req_changes: RequestChangeStream = Box::pin(request.changes());
     let other_user_id = request.other_user_id().to_string();
     let is_self = request.is_self_verification();
@@ -440,6 +545,7 @@ async fn spawn_verification_driver(
         let emit = |stage: VerificationStage,
                     emojis: Vec<VerificationEmoji>,
                     decimals: Vec<u16>,
+                    qr_payload: &ReadyQrPayload,
                     cancel_reason: Option<String>| {
             if stage == VerificationStage::Cancelled
                 && locally_cancelled
@@ -457,6 +563,9 @@ async fn spawn_verification_driver(
                 stage,
                 emojis,
                 decimals,
+                qr_matrix_width: qr_payload.width,
+                qr_matrix_modules: qr_payload.modules.clone(),
+                can_scan_qr: qr_payload.can_scan,
                 cancel_reason,
             });
         };
@@ -482,66 +591,131 @@ async fn run_verification_loop<F>(
     active_map: &Arc<tokio::sync::Mutex<HashMap<String, ActiveVerification>>>,
     emit: &F,
 ) where
-    F: Fn(VerificationStage, Vec<VerificationEmoji>, Vec<u16>, Option<String>),
+    F: Fn(VerificationStage, Vec<VerificationEmoji>, Vec<u16>, &ReadyQrPayload, Option<String>),
 {
     let mut active_sas: Option<ActiveSasStream> = None;
-    let mut started_sas = false;
+    let mut active_qr: Option<ActiveQrStream> = None;
+    let mut ready_handled = false;
+    let mut qr_payload = ReadyQrPayload::default();
 
-    // Drive initial request state and then select concurrently over request.changes() and
-    // active sas.changes() so simultaneous start_sas tie-breakers (`replace_sas`) are handled.
     let initial_state = request.state();
     let mut done = handle_request_state(
         request,
         initial_state,
         flow_id,
         active_map,
-        &mut started_sas,
+        &mut ready_handled,
         &mut active_sas,
+        &mut active_qr,
+        &mut qr_payload,
         emit,
     )
     .await;
 
     while !done {
-        if let Some((ref sas, ref mut sas_stream)) = active_sas {
+        done = select_next_verification_event(
+            request,
+            &mut req_changes,
+            flow_id,
+            active_map,
+            &mut ready_handled,
+            &mut active_sas,
+            &mut active_qr,
+            &mut qr_payload,
+            emit,
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn select_next_verification_event<F>(
+    request: &VerificationRequest,
+    req_changes: &mut RequestChangeStream,
+    flow_id: &str,
+    active_map: &Arc<tokio::sync::Mutex<HashMap<String, ActiveVerification>>>,
+    ready_handled: &mut bool,
+    active_sas: &mut Option<ActiveSasStream>,
+    active_qr: &mut Option<ActiveQrStream>,
+    qr_payload: &mut ReadyQrPayload,
+    emit: &F,
+) -> bool
+where
+    F: Fn(VerificationStage, Vec<VerificationEmoji>, Vec<u16>, &ReadyQrPayload, Option<String>),
+{
+    match (active_sas.as_mut(), active_qr.as_mut()) {
+        (Some((sas, sas_stream)), Some((_, qr_stream))) => {
             let sas_clone = sas.clone();
             tokio::select! {
                 next_req = req_changes.next() => {
-                    let Some(state) = next_req else { break };
-                    done = handle_request_state(
-                        request,
-                        state,
-                        flow_id,
-                        active_map,
-                        &mut started_sas,
-                        &mut active_sas,
-                        emit,
-                    ).await;
+                    let Some(state) = next_req else { return true };
+                    handle_request_state(
+                        request, state, flow_id, active_map, ready_handled, active_sas, active_qr, qr_payload, emit,
+                    ).await
                 }
-                next_sas = sas_stream.next() => {
-                    match next_sas {
-                        Some(sas_state) => {
-                            done = handle_sas_state(&sas_clone, sas_state, emit).await;
-                        }
-                        None => {
-                            active_sas = None;
-                        }
-                    }
-                }
+                next_sas = sas_stream.next() => if let Some(s) = next_sas {
+                    handle_sas_state(&sas_clone, s, emit).await
+                } else {
+                    *active_sas = None;
+                    false
+                },
+                next_qr = qr_stream.next() => if let Some(q) = next_qr {
+                    handle_qr_state(q, qr_payload, emit)
+                } else {
+                    *active_qr = None;
+                    false
+                },
             }
-        } else {
+        }
+        (Some((sas, sas_stream)), None) => {
+            let sas_clone = sas.clone();
+            tokio::select! {
+                next_req = req_changes.next() => {
+                    let Some(state) = next_req else { return true };
+                    handle_request_state(
+                        request, state, flow_id, active_map, ready_handled, active_sas, active_qr, qr_payload, emit,
+                    ).await
+                }
+                next_sas = sas_stream.next() => if let Some(s) = next_sas {
+                    handle_sas_state(&sas_clone, s, emit).await
+                } else {
+                    *active_sas = None;
+                    false
+                },
+            }
+        }
+        (None, Some((_, qr_stream))) => {
+            tokio::select! {
+                next_req = req_changes.next() => {
+                    let Some(state) = next_req else { return true };
+                    handle_request_state(
+                        request, state, flow_id, active_map, ready_handled, active_sas, active_qr, qr_payload, emit,
+                    ).await
+                }
+                next_qr = qr_stream.next() => if let Some(q) = next_qr {
+                    handle_qr_state(q, qr_payload, emit)
+                } else {
+                    *active_qr = None;
+                    false
+                },
+            }
+        }
+        (None, None) => {
             let Some(state) = req_changes.next().await else {
-                break;
+                return true;
             };
-            done = handle_request_state(
+            handle_request_state(
                 request,
                 state,
                 flow_id,
                 active_map,
-                &mut started_sas,
-                &mut active_sas,
+                ready_handled,
+                active_sas,
+                active_qr,
+                qr_payload,
                 emit,
             )
-            .await;
+            .await
         }
     }
 }
@@ -552,62 +726,89 @@ async fn handle_request_state<F>(
     state: VerificationRequestState,
     flow_id: &str,
     active_map: &Arc<tokio::sync::Mutex<HashMap<String, ActiveVerification>>>,
-    started_sas: &mut bool,
+    ready_handled: &mut bool,
     active_sas: &mut Option<ActiveSasStream>,
+    active_qr: &mut Option<ActiveQrStream>,
+    qr_payload: &mut ReadyQrPayload,
     emit: &F,
 ) -> bool
 where
-    F: Fn(VerificationStage, Vec<VerificationEmoji>, Vec<u16>, Option<String>),
+    F: Fn(VerificationStage, Vec<VerificationEmoji>, Vec<u16>, &ReadyQrPayload, Option<String>),
 {
+    let empty_qr = ReadyQrPayload::default();
     match state {
         VerificationRequestState::Created { .. } => {
-            emit(VerificationStage::WaitingForOther, Vec::new(), Vec::new(), None);
+            emit(VerificationStage::WaitingForOther, Vec::new(), Vec::new(), &empty_qr, None);
             false
         }
         VerificationRequestState::Requested { .. } => {
-            emit(VerificationStage::Requested, Vec::new(), Vec::new(), None);
+            emit(VerificationStage::Requested, Vec::new(), Vec::new(), &empty_qr, None);
             false
         }
-        VerificationRequestState::Ready { .. } => {
-            emit(VerificationStage::Ready, Vec::new(), Vec::new(), None);
-            if !*started_sas {
-                *started_sas = true;
-                match request.start_sas().await {
-                    Ok(Some(sas)) => {
+        VerificationRequestState::Ready { their_methods, .. } => {
+            if !*ready_handled {
+                *ready_handled = true;
+                let peer_can_show_qr = their_methods.contains(&VerificationMethod::QrCodeShowV1);
+                let peer_can_scan_qr = their_methods.contains(&VerificationMethod::QrCodeScanV1);
+                qr_payload.can_scan = peer_can_show_qr;
+
+                if peer_can_scan_qr
+                    && let Ok(Some(qr)) = request.generate_qr_code().await
+                    && let Some((w, mods)) = encode_qr_modules(&qr)
+                {
+                    qr_payload.width = w;
+                    qr_payload.modules = mods;
+                    attach_qr_stream(qr, flow_id, active_map, active_qr).await;
+                }
+
+                // If neither showing nor scanning QR is possible, jump straight into 7-emoji SAS
+                if qr_payload.width == 0 && !qr_payload.can_scan {
+                    emit(VerificationStage::Ready, Vec::new(), Vec::new(), qr_payload, None);
+                    if let Ok(Some(sas)) = request.start_sas().await {
                         return attach_sas_stream(sas, flow_id, active_map, active_sas, emit).await;
                     }
-                    Ok(None) => {
-                        let _ = request.cancel().await;
-                        emit(
-                            VerificationStage::Cancelled,
-                            Vec::new(),
-                            Vec::new(),
-                            Some("Emoji verification isn't supported by the other device".to_string()),
-                        );
-                        return true;
-                    }
-                    Err(_) => {
-                        let _ = request.cancel().await;
-                        emit(
-                            VerificationStage::Cancelled,
-                            Vec::new(),
-                            Vec::new(),
-                            Some("Couldn't start emoji check".to_string()),
-                        );
-                        return true;
-                    }
+                    let _ = request.cancel().await;
+                    emit(
+                        VerificationStage::Cancelled,
+                        Vec::new(),
+                        Vec::new(),
+                        &empty_qr,
+                        Some("Couldn't start verification".to_string()),
+                    );
+                    return true;
                 }
             }
+            emit(VerificationStage::Ready, Vec::new(), Vec::new(), qr_payload, None);
             false
         }
-        VerificationRequestState::Transitioned { verification } => {
-            if let Verification::SasV1(sas) = verification {
-                return attach_sas_stream(sas, flow_id, active_map, active_sas, emit).await;
+        VerificationRequestState::Transitioned { verification } => match verification {
+            Verification::SasV1(sas) => {
+                *active_qr = None;
+                {
+                    let mut map = active_map.lock().await;
+                    if let Some(entry) = map.get_mut(flow_id) {
+                        entry.qr = None;
+                    }
+                }
+                attach_sas_stream(sas, flow_id, active_map, active_sas, emit).await
             }
-            false
-        }
+            Verification::QrV1(qr) => {
+                *active_sas = None;
+                {
+                    let mut map = active_map.lock().await;
+                    if let Some(entry) = map.get_mut(flow_id) {
+                        entry.sas = None;
+                    }
+                }
+                let qr_clone = qr.clone();
+                // Subscribe to changes BEFORE reading initial state so no transition is missed
+                attach_qr_stream(qr, flow_id, active_map, active_qr).await;
+                handle_qr_state(qr_clone.state(), qr_payload, emit)
+            }
+            _ => false,
+        },
         VerificationRequestState::Done => {
-            emit(VerificationStage::Done, Vec::new(), Vec::new(), None);
+            emit(VerificationStage::Done, Vec::new(), Vec::new(), &empty_qr, None);
             true
         }
         VerificationRequestState::Cancelled(info) => {
@@ -615,11 +816,100 @@ where
                 VerificationStage::Cancelled,
                 Vec::new(),
                 Vec::new(),
+                &empty_qr,
                 Some(format_cancel_reason(&info)),
             );
             true
         }
     }
+}
+
+async fn attach_qr_stream(
+    qr: QrVerification,
+    flow_id: &str,
+    active_map: &Arc<tokio::sync::Mutex<HashMap<String, ActiveVerification>>>,
+    active_qr: &mut Option<ActiveQrStream>,
+) {
+    let qr_stream: Pin<Box<dyn Stream<Item = QrVerificationState> + Send>> = Box::pin(qr.changes());
+    {
+        let mut map = active_map.lock().await;
+        if let Some(entry) = map.get_mut(flow_id) {
+            entry.qr = Some(qr.clone());
+        }
+    }
+    *active_qr = Some((qr, qr_stream));
+}
+
+fn handle_qr_state<F>(
+    state: QrVerificationState,
+    qr_payload: &ReadyQrPayload,
+    emit: &F,
+) -> bool
+where
+    F: Fn(VerificationStage, Vec<VerificationEmoji>, Vec<u16>, &ReadyQrPayload, Option<String>),
+{
+    let empty_qr = ReadyQrPayload::default();
+    match state {
+        QrVerificationState::Started => {
+            emit(VerificationStage::Ready, Vec::new(), Vec::new(), qr_payload, None);
+            false
+        }
+        QrVerificationState::Scanned => {
+            emit(
+                VerificationStage::QrScannedConfirm,
+                Vec::new(),
+                Vec::new(),
+                &empty_qr,
+                None,
+            );
+            false
+        }
+        QrVerificationState::Confirmed | QrVerificationState::Reciprocated => {
+            emit(VerificationStage::Confirmed, Vec::new(), Vec::new(), &empty_qr, None);
+            false
+        }
+        QrVerificationState::Done { .. } => {
+            emit(VerificationStage::Done, Vec::new(), Vec::new(), &empty_qr, None);
+            true
+        }
+        QrVerificationState::Cancelled(info) => {
+            emit(
+                VerificationStage::Cancelled,
+                Vec::new(),
+                Vec::new(),
+                &empty_qr,
+                Some(format_cancel_reason(&info)),
+            );
+            true
+        }
+    }
+}
+
+fn encode_qr_modules(qr: &QrVerification) -> Option<(u32, Vec<u8>)> {
+    let code = qr.to_qr_code().ok()?;
+    let width = u32::try_from(code.width()).ok()?;
+    if width == 0 {
+        return None;
+    }
+    let rendered = code
+        .render::<char>()
+        .quiet_zone(false)
+        .module_dimensions(1, 1)
+        .light_color('0')
+        .dark_color('1')
+        .build();
+    let modules: Vec<u8> = rendered
+        .bytes()
+        .filter_map(|b| match b {
+            b'0' => Some(0),
+            b'1' => Some(1),
+            _ => None,
+        })
+        .collect();
+    if modules.len() != (width as usize).saturating_mul(width as usize) {
+        return None;
+    }
+    Some((width, modules))
 }
 
 async fn attach_sas_stream<F>(
@@ -630,9 +920,8 @@ async fn attach_sas_stream<F>(
     emit: &F,
 ) -> bool
 where
-    F: Fn(VerificationStage, Vec<VerificationEmoji>, Vec<u16>, Option<String>),
+    F: Fn(VerificationStage, Vec<VerificationEmoji>, Vec<u16>, &ReadyQrPayload, Option<String>),
 {
-    // Subscribe to sas.changes() BEFORE calling sas.accept() or reading sas.state()
     let sas_stream: Pin<Box<dyn Stream<Item = SasState> + Send>> = Box::pin(sas.changes());
     {
         let mut map = active_map.lock().await;
@@ -643,10 +932,12 @@ where
 
     if !sas.we_started() && sas.accept().await.is_err() {
         let _ = sas.cancel().await;
+        let empty_qr = ReadyQrPayload::default();
         emit(
             VerificationStage::Cancelled,
             Vec::new(),
             Vec::new(),
+            &empty_qr,
             Some("Couldn't start emoji check".to_string()),
         );
         return true;
@@ -657,14 +948,14 @@ where
     handle_sas_state(&sas, current_state, emit).await
 }
 
-/// Returns `true` when the SAS verification reached a terminal state (`Done` or `Cancelled`).
 async fn handle_sas_state<F>(sas: &SasVerification, state: SasState, emit: &F) -> bool
 where
-    F: Fn(VerificationStage, Vec<VerificationEmoji>, Vec<u16>, Option<String>),
+    F: Fn(VerificationStage, Vec<VerificationEmoji>, Vec<u16>, &ReadyQrPayload, Option<String>),
 {
+    let empty_qr = ReadyQrPayload::default();
     match state {
         SasState::Created { .. } | SasState::Accepted { .. } => {
-            emit(VerificationStage::WaitingForOther, Vec::new(), Vec::new(), None);
+            emit(VerificationStage::WaitingForOther, Vec::new(), Vec::new(), &empty_qr, None);
             false
         }
         SasState::Started { .. } => {
@@ -674,11 +965,12 @@ where
                     VerificationStage::Cancelled,
                     Vec::new(),
                     Vec::new(),
+                    &empty_qr,
                     Some("Couldn't start emoji check".to_string()),
                 );
                 return true;
             }
-            emit(VerificationStage::WaitingForOther, Vec::new(), Vec::new(), None);
+            emit(VerificationStage::WaitingForOther, Vec::new(), Vec::new(), &empty_qr, None);
             false
         }
         SasState::KeysExchanged { emojis, decimals } => {
@@ -698,16 +990,17 @@ where
                 VerificationStage::ShowingEmojis,
                 mapped_emojis,
                 mapped_decimals,
+                &empty_qr,
                 None,
             );
             false
         }
         SasState::Confirmed => {
-            emit(VerificationStage::Confirmed, Vec::new(), Vec::new(), None);
+            emit(VerificationStage::Confirmed, Vec::new(), Vec::new(), &empty_qr, None);
             false
         }
         SasState::Done { .. } => {
-            emit(VerificationStage::Done, Vec::new(), Vec::new(), None);
+            emit(VerificationStage::Done, Vec::new(), Vec::new(), &empty_qr, None);
             true
         }
         SasState::Cancelled(info) => {
@@ -715,6 +1008,7 @@ where
                 VerificationStage::Cancelled,
                 Vec::new(),
                 Vec::new(),
+                &empty_qr,
                 Some(format_cancel_reason(&info)),
             );
             true
@@ -790,5 +1084,14 @@ mod tests {
         assert_eq!(fallback_localpart("@alice:mishmi.sh"), "alice");
         assert_eq!(fallback_localpart("@:mishmi.sh"), "Contact");
         assert_eq!(fallback_localpart(""), "Contact");
+    }
+
+    #[test]
+    fn supported_methods_include_qr_and_sas() {
+        let methods = supported_verification_methods();
+        assert!(methods.contains(&VerificationMethod::SasV1));
+        assert!(methods.contains(&VerificationMethod::QrCodeShowV1));
+        assert!(methods.contains(&VerificationMethod::QrCodeScanV1));
+        assert!(methods.contains(&VerificationMethod::ReciprocateV1));
     }
 }

@@ -1,12 +1,13 @@
 #[cfg(feature = "matrix-live")]
 use chat_core::matrix::{
-    CallKeyEvent, CallSignalEvent, CallSignalKind, GifSearchItem, LiveKitJoinInfo,
-    PushNotificationEvent, PushNotificationKind, SyncConnectionState, VerificationEmoji,
-    VerificationStage, VerificationUpdate,
+    AccountDevice, CallKeyEvent, CallSignalEvent, CallSignalKind, DeleteDeviceOutcome,
+    GifSearchItem, LiveKitJoinInfo, PushNotificationEvent, PushNotificationKind,
+    SyncConnectionState, VerificationEmoji, VerificationStage, VerificationUpdate,
 };
 use chat_core::models::{
     AlbumLayoutSlot, DirectoryUser, FolderId, FolderSummary, HomeserverInfo, LinkPreview,
-    MediaAlbumItem, MediaInfo, MessageContent, OwnProfile, ReactionBadge, ReplyPreview,
+    MediaAlbumItem, MediaInfo, MessageContent, OwnProfile, ReactionBadge, ReadReceiptUser,
+    ReplyPreview,
     RoomDetails, RoomMemberInfo, RoomSummary, SearchHit, SendState, SpaceSummary, SpanKind,
     StickerFormat, StickerPack, StyledSpan, TimelineRow,
 };
@@ -371,6 +372,25 @@ impl From<MessageContent> for FfiMessageContent {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiReadReceiptUser {
+    pub user_id: String,
+    pub display_name: String,
+    pub avatar_mxc: Option<String>,
+    pub timestamp_ms: Option<i64>,
+}
+
+impl From<ReadReceiptUser> for FfiReadReceiptUser {
+    fn from(v: ReadReceiptUser) -> Self {
+        Self {
+            user_id: v.user_id,
+            display_name: v.display_name,
+            avatar_mxc: v.avatar_mxc,
+            timestamp_ms: v.timestamp_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiTimelineRow {
     pub stable_id: String,
     pub event_id: Option<String>,
@@ -382,6 +402,7 @@ pub struct FfiTimelineRow {
     pub send_state: FfiSendState,
     pub reply_to: Option<FfiReplyPreview>,
     pub reactions: Vec<FfiReactionBadge>,
+    pub read_by: Vec<FfiReadReceiptUser>,
     pub show_sender_header: bool,
     pub content: FfiMessageContent,
 }
@@ -399,6 +420,7 @@ impl From<TimelineRow> for FfiTimelineRow {
             send_state: v.send_state.into(),
             reply_to: v.reply_to.map(Into::into),
             reactions: v.reactions.into_iter().map(Into::into).collect(),
+            read_by: v.read_by.into_iter().map(Into::into).collect(),
             show_sender_header: v.show_sender_header,
             content: v.content.into(),
         }
@@ -820,6 +842,7 @@ pub enum FfiVerificationStage {
     Requested,
     WaitingForOther,
     Ready,
+    QrScannedConfirm,
     ShowingEmojis,
     Confirmed,
     Done,
@@ -833,6 +856,7 @@ impl From<VerificationStage> for FfiVerificationStage {
             VerificationStage::Requested => Self::Requested,
             VerificationStage::WaitingForOther => Self::WaitingForOther,
             VerificationStage::Ready => Self::Ready,
+            VerificationStage::QrScannedConfirm => Self::QrScannedConfirm,
             VerificationStage::ShowingEmojis => Self::ShowingEmojis,
             VerificationStage::Confirmed => Self::Confirmed,
             VerificationStage::Done => Self::Done,
@@ -851,6 +875,9 @@ pub struct FfiVerificationUpdate {
     pub stage: FfiVerificationStage,
     pub emojis: Vec<FfiVerificationEmoji>,
     pub decimals: Vec<u16>,
+    pub qr_matrix_width: u32,
+    pub qr_matrix_modules: Vec<u8>,
+    pub can_scan_qr: bool,
     pub cancel_reason: Option<String>,
 }
 
@@ -866,7 +893,50 @@ impl From<VerificationUpdate> for FfiVerificationUpdate {
             stage: v.stage.into(),
             emojis: v.emojis.into_iter().map(Into::into).collect(),
             decimals: v.decimals,
+            qr_matrix_width: v.qr_matrix_width,
+            qr_matrix_modules: v.qr_matrix_modules,
+            can_scan_qr: v.can_scan_qr,
             cancel_reason: v.cancel_reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiAccountDevice {
+    pub device_id: String,
+    pub display_name: String,
+    pub last_seen_ip: Option<String>,
+    pub last_seen_ts_ms: Option<i64>,
+    pub is_current: bool,
+    pub is_verified: bool,
+}
+
+#[cfg(feature = "matrix-live")]
+impl From<AccountDevice> for FfiAccountDevice {
+    fn from(v: AccountDevice) -> Self {
+        Self {
+            device_id: v.device_id,
+            display_name: v.display_name,
+            last_seen_ip: v.last_seen_ip,
+            last_seen_ts_ms: v.last_seen_ts_ms,
+            is_current: v.is_current,
+            is_verified: v.is_verified,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Enum)]
+pub enum FfiDeleteDeviceOutcome {
+    Deleted,
+    NeedsPasswordAuth,
+}
+
+#[cfg(feature = "matrix-live")]
+impl From<DeleteDeviceOutcome> for FfiDeleteDeviceOutcome {
+    fn from(v: DeleteDeviceOutcome) -> Self {
+        match v {
+            DeleteDeviceOutcome::Deleted => Self::Deleted,
+            DeleteDeviceOutcome::NeedsPasswordAuth => Self::NeedsPasswordAuth,
         }
     }
 }
