@@ -34,6 +34,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -46,12 +47,15 @@ import dev.chat.core.design.components.SwipeToReplyBox
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.theme.LocalChatPalette
 import dev.chat.core.rust.media.MatrixMediaRequest
+import dev.chat.core.rust.model.LinkPreviewUi
 import dev.chat.core.rust.model.MediaAlbumItemUi
 import dev.chat.core.rust.model.MessageContentUi
 import dev.chat.core.rust.model.SpanKindUi
 import dev.chat.core.rust.model.TimelineRowUi
 import dev.chat.feature.timeline.MediaAlbumMosaic
 import dev.chat.feature.timeline.audio.VoicePlaybackState
+import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -71,6 +75,9 @@ fun TimelineBubbleRow(
     onVideoNoteClick: (mxcUri: String, encryptedFileJson: String?) -> Unit = { _, _ -> },
     resolveVideoThumbnailFile: (suspend (MatrixMediaRequest) -> java.io.File?)? = null,
     resolveLottieStickerJson: (suspend (MatrixMediaRequest) -> String?)? = null,
+    linkPreviewsEnabled: Boolean = false,
+    linkPreviewsByUrl: ImmutableMap<String, LinkPreviewUi> = persistentMapOf(),
+    onRequestLinkPreview: (String) -> Unit = {},
     onReply: () -> Unit,
     onReplyQuoteClick: (eventId: String) -> Unit = {},
     onDoubleTapReact: () -> Unit,
@@ -81,6 +88,7 @@ fun TimelineBubbleRow(
 ) {
     val palette = LocalChatPalette.current
     val view = LocalView.current
+    val uriHandler = LocalUriHandler.current
     val reduced = rememberReducedMotion()
     val alignment = if (row.isOwn) Alignment.CenterEnd else Alignment.CenterStart
     val bubbleColor = if (row.isOwn) palette.outgoingBubble else palette.incomingBubble
@@ -198,6 +206,10 @@ fun TimelineBubbleRow(
                     is MessageContentUi.VideoNote -> {
                         VideoNoteBubbleContent(
                             content = content,
+                            isOwn = row.isOwn,
+                            timeLabel = row.timeLabel,
+                            sendState = row.sendState,
+                            resolveVideoThumbnailFile = resolveVideoThumbnailFile,
                             onClick = { onVideoNoteClick(content.mxcUri, content.encryptedFileJson) },
                             onDoubleTapReact = triggerDoubleTap,
                             onLongPress = triggerLongPress,
@@ -355,6 +367,35 @@ fun TimelineBubbleRow(
                                                 textColor = textColor,
                                                 isOwn = row.isOwn,
                                             )
+                                            if (linkPreviewsEnabled) {
+                                                val previewTarget = remember(content.spans) {
+                                                    extractFirstPreviewableHttpsUrl(content.spans)
+                                                }
+                                                val canonicalKey = previewTarget?.first
+                                                val openUrl = previewTarget?.second
+                                                LaunchedEffect(canonicalKey, linkPreviewsEnabled) {
+                                                    if (linkPreviewsEnabled && canonicalKey != null) {
+                                                        onRequestLinkPreview(canonicalKey)
+                                                    }
+                                                }
+                                                val preview = canonicalKey?.let { linkPreviewsByUrl[it] }
+                                                if (preview != null && openUrl != null) {
+                                                    Spacer(Modifier.height(6.dp))
+                                                    LinkPreviewCard(
+                                                        preview = preview,
+                                                        isOwn = row.isOwn,
+                                                        textColor = textColor,
+                                                        metaColor = metaColor,
+                                                        onClick = {
+                                                            try {
+                                                                uriHandler.openUri(openUrl)
+                                                            } catch (_: Exception) {
+                                                                // Ignore devices with no browser handler
+                                                            }
+                                                        },
+                                                    )
+                                                }
+                                            }
                                         }
 
                                         is MessageContentUi.FileAttachment -> {

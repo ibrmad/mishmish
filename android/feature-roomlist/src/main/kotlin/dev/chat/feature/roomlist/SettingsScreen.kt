@@ -28,6 +28,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -60,6 +62,7 @@ import com.adamglin.phosphoricons.regular.Bell
 import com.adamglin.phosphoricons.regular.CaretRight
 import com.adamglin.phosphoricons.regular.Copy
 import com.adamglin.phosphoricons.regular.Info
+import com.adamglin.phosphoricons.regular.Link
 import com.adamglin.phosphoricons.regular.MagnifyingGlass
 import com.adamglin.phosphoricons.regular.PaperPlaneTilt
 import com.adamglin.phosphoricons.regular.PencilSimple
@@ -99,6 +102,7 @@ internal fun SettingsDestinationContent(
     val pushStatus by repository.pushStatus.collectAsStateWithLifecycle()
     val deviceVerificationState by repository.deviceVerificationState.collectAsStateWithLifecycle()
     val ownProfile by repository.ownProfile.collectAsStateWithLifecycle()
+    val linkPreviewsEnabled by repository.linkPreviewsEnabled.collectAsStateWithLifecycle()
 
     var cacheBytes by remember { mutableLongStateOf(0L) }
     var recoveryState by remember(authState) { mutableStateOf(repository.getE2eeRecoveryState()) }
@@ -403,6 +407,55 @@ internal fun SettingsDestinationContent(
                     null
                 },
             )
+            SettingsInsetDivider()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .tactileClickable(
+                        onClick = { repository.setLinkPreviewsEnabled(!linkPreviewsEnabled) },
+                        feedback = TactileFeedback.Tap,
+                        pressedScale = 0.99f,
+                    )
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = PhosphorIcons.Regular.Link,
+                    contentDescription = null,
+                    tint = if (linkPreviewsEnabled) palette.accentContent else palette.secondaryText,
+                    modifier = Modifier.size(22.dp),
+                )
+                Spacer(Modifier.width(16.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Link previews",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "Show titles and thumbnails via your server. Off by default.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.secondaryText,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(
+                    checked = linkPreviewsEnabled,
+                    onCheckedChange = repository::setLinkPreviewsEnabled,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = palette.accent,
+                        uncheckedThumbColor = palette.secondaryText,
+                        uncheckedTrackColor = palette.subtleSurface,
+                        uncheckedBorderColor = palette.cardBorder,
+                    ),
+                )
+            }
             SettingsInsetDivider()
             SettingsRowItem(
                 icon = PhosphorIcons.Regular.MagnifyingGlass,

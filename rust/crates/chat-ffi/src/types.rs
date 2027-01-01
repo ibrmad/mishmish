@@ -5,10 +5,10 @@ use chat_core::matrix::{
     VerificationStage, VerificationUpdate,
 };
 use chat_core::models::{
-    AlbumLayoutSlot, DirectoryUser, FolderId, FolderSummary, HomeserverInfo, MediaAlbumItem,
-    MediaInfo, MessageContent, OwnProfile, ReactionBadge, ReplyPreview, RoomDetails,
-    RoomMemberInfo, RoomSummary, SearchHit, SendState, SpaceSummary, SpanKind, StickerFormat,
-    StickerPack, StyledSpan, TimelineRow,
+    AlbumLayoutSlot, DirectoryUser, FolderId, FolderSummary, HomeserverInfo, LinkPreview,
+    MediaAlbumItem, MediaInfo, MessageContent, OwnProfile, ReactionBadge, ReplyPreview,
+    RoomDetails, RoomMemberInfo, RoomSummary, SearchHit, SendState, SpaceSummary, SpanKind,
+    StickerFormat, StickerPack, StyledSpan, TimelineRow,
 };
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -891,6 +891,27 @@ impl From<GifSearchItem> for FfiGifSearchItem {
             full_url: v.full_url,
             width: v.width,
             height: v.height,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLinkPreview {
+    pub url: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub site_name: Option<String>,
+    pub image_mxc: Option<String>,
+}
+
+impl From<LinkPreview> for FfiLinkPreview {
+    fn from(v: LinkPreview) -> Self {
+        Self {
+            url: v.url,
+            title: v.title,
+            description: v.description,
+            site_name: v.site_name,
+            image_mxc: v.image_mxc,
         }
     }
 }

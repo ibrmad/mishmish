@@ -106,6 +106,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -159,6 +160,7 @@ fun MessageComposer(
     onPickMedia: () -> Unit,
     onTakePhoto: () -> Unit = {},
     onRecordVideo: () -> Unit = {},
+    onRecordVideoNote: () -> Unit = {},
     onPickFile: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -211,6 +213,9 @@ fun MessageComposer(
         if (isFocused) latestOnComposerFocused()
     }
     val hasDraft = draft.isNotBlank()
+    val hasTextSelection by remember(draftState) {
+        derivedStateOf { !draftState.selection.collapsed && draftState.text.isNotEmpty() }
+    }
     val reduced = rememberReducedMotion()
     val stripEnter = remember(reduced) {
         if (reduced) {
@@ -245,6 +250,31 @@ fun MessageComposer(
             MentionAutocompleteBar(
                 members = mentionSuggestions,
                 onSelect = onSelectMention,
+            )
+        }
+
+        // Contextual Markdown & Spoiler Format Bar (appears when text is selected in composer)
+        AnimatedVisibility(
+            visible = !isRecording && hasTextSelection && mentionSuggestions.isEmpty(),
+            enter = stripEnter,
+            exit = stripExit,
+        ) {
+            MarkdownFormatBar(
+                onFormat = { style ->
+                    val currentText = draftState.text.toString()
+                    val sel = draftState.selection
+                    val result = MarkdownFormatter.toggleWrap(
+                        text = currentText,
+                        rawStart = sel.start,
+                        rawEnd = sel.end,
+                        delimiter = style.delimiter,
+                    )
+                    draftState.edit {
+                        replace(0, length, result.text)
+                        selection = TextRange(result.selectionStart, result.selectionEnd)
+                    }
+                    latestOnDraftChange(result.text)
+                },
             )
         }
 
@@ -618,6 +648,21 @@ fun MessageComposer(
                                         onClick = {
                                             showAttachMenu = false
                                             onRecordVideo()
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Video note") },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = PhosphorIcons.Regular.VideoCamera,
+                                                contentDescription = null,
+                                                tint = palette.accentContent,
+                                                modifier = Modifier.size(19.dp),
+                                            )
+                                        },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            onRecordVideoNote()
                                         },
                                     )
                                     DropdownMenuItem(

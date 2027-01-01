@@ -12,9 +12,9 @@ use crate::listeners::{
     FfiTimelineListener, FfiTypingListener, FfiVerificationListener,
 };
 use crate::types::{
-    FfiChatError, FfiDirectoryUser, FfiGifSearchItem, FfiHomeserverInfo, FfiLiveKitJoinInfo,
-    FfiOwnProfile, FfiPushNotification, FfiRoomDetails, FfiRoomSummary, FfiSearchHit,
-    FfiSpaceSummary, FfiStickerPack, FfiTimelineRow,
+    FfiChatError, FfiDirectoryUser, FfiGifSearchItem, FfiHomeserverInfo, FfiLinkPreview,
+    FfiLiveKitJoinInfo, FfiOwnProfile, FfiPushNotification, FfiRoomDetails, FfiRoomSummary,
+    FfiSearchHit, FfiSpaceSummary, FfiStickerPack, FfiTimelineRow,
 };
 
 /// Live authenticated Matrix 2.0 session exported across `UniFFI` to Kotlin & Swift.
@@ -580,6 +580,37 @@ impl FfiMatrixSession {
                 waveform,
             )
             .await
+            .map_err(Into::into)
+    }
+
+    pub async fn send_video_note_file(
+        &self,
+        room_id: String,
+        file_path: String,
+        mime_type: String,
+        duration_ms: u64,
+        size_px: u32,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .send_video_note_file(
+                &room_id,
+                Path::new(&file_path),
+                &mime_type,
+                duration_ms,
+                size_px,
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn fetch_link_preview(
+        &self,
+        url: String,
+    ) -> Result<Option<FfiLinkPreview>, FfiChatError> {
+        self.inner
+            .fetch_link_preview(&url)
+            .await
+            .map(|opt| opt.map(Into::into))
             .map_err(Into::into)
     }
 

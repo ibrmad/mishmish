@@ -285,3 +285,12 @@ pub struct OwnProfile {
     pub display_name: Option<String>,
     pub avatar_mxc: Option<String>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkPreview {
+    pub url: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub site_name: Option<String>,
+    pub image_mxc: Option<String>,
+}

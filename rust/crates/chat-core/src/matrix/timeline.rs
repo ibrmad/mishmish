@@ -19,7 +19,10 @@ use tokio::task::JoinHandle;
 
 use crate::album_reducer::reduce_timeline;
 use crate::error::{ChatError, ChatResult};
-use crate::markup::parse_matrix_html;
+use crate::markup::{
+    escape_html, extract_spoiler_placeholders, inject_spoiler_spans, parse_matrix_html,
+};
+use crate::matrix::media::VIDEO_NOTE_FILENAME;
 use crate::models::{
     MediaInfo, MessageContent, RawTimelineMessage, ReactionBadge, ReplyPreview, SendState,
     SpanKind, StyledSpan, TimelineRow,
@@ -255,7 +258,7 @@ impl LiveMatrixSession {
         Ok(timeline)
     }
 
-    /// Sends a Markdown/plain text message via `Timeline::send` / `Timeline::send_reply`
+    /// Sends a Markdown/spoiler/plain text message via `Timeline::send` / `Timeline::send_reply`
     /// (`RoomSendQueue`), producing an instant, non-disappearing local echo that smoothly
     /// transitions `Sending -> Sent` and merges with the remote echo.
     pub async fn send_text_message(
@@ -269,7 +272,7 @@ impl LiveMatrixSession {
         if let Some(reply_id_str) = reply_to_event_id
             && let Ok(reply_event_id) = reply_id_str.parse::<OwnedEventId>()
         {
-            let content = RoomMessageEventContentWithoutRelation::text_markdown(body);
+            let content = build_markdown_reply_content(body);
             timeline
                 .send_reply(content, reply_event_id)
                 .await
@@ -277,7 +280,7 @@ impl LiveMatrixSession {
             return Ok(());
         }
 
-        let content = RoomMessageEventContent::text_markdown(body);
+        let content = build_markdown_message_content(body);
         timeline
             .send(content.into())
             .await
@@ -315,7 +318,7 @@ impl LiveMatrixSession {
             .parse()
             .map_err(|_| ChatError::Protocol(format!("invalid event_id: {event_id_str}")))?;
         let item_id = TimelineEventItemId::EventId(event_id);
-        let content = RoomMessageEventContentWithoutRelation::text_markdown(new_body);
+        let content = build_markdown_reply_content(new_body);
         timeline
             .edit(&item_id, EditedContent::RoomMessage(content))
             .await
@@ -356,6 +359,45 @@ impl LiveMatrixSession {
         room.typing_notice(typing)
             .await
             .map_err(|e| ChatError::Protocol(e.to_string()))
+    }
+}
+
+fn render_markdown_with_spoilers(body: &str) -> Option<String> {
+    let (with_tokens, prefix, spoilers) = extract_spoiler_placeholders(body);
+    if spoilers.is_empty() {
+        return None;
+    }
+    let rendered_outer = match RoomMessageEventContent::text_markdown(&with_tokens).msgtype {
+        MessageType::Text(t) => t
+            .formatted
+            .map_or_else(|| escape_html(&with_tokens).replace('\n', "<br>"), |f| f.body),
+        _ => escape_html(&with_tokens).replace('\n', "<br>"),
+    };
+    let rendered_spoilers: Vec<String> = spoilers
+        .iter()
+        .map(|inner| escape_html(inner).replace('\n', "<br>"))
+        .collect();
+    Some(inject_spoiler_spans(
+        &rendered_outer,
+        &prefix,
+        &spoilers,
+        &rendered_spoilers,
+    ))
+}
+
+fn build_markdown_message_content(body: &str) -> RoomMessageEventContent {
+    if let Some(html) = render_markdown_with_spoilers(body) {
+        RoomMessageEventContent::text_html(body, html)
+    } else {
+        RoomMessageEventContent::text_markdown(body)
+    }
+}
+
+fn build_markdown_reply_content(body: &str) -> RoomMessageEventContentWithoutRelation {
+    if let Some(html) = render_markdown_with_spoilers(body) {
+        RoomMessageEventContentWithoutRelation::text_html(body, html)
+    } else {
+        RoomMessageEventContentWithoutRelation::text_markdown(body)
     }
 }
 
@@ -716,35 +758,50 @@ fn map_message_type(
             if require_encrypted_media && encrypted_file_json.is_none() {
                 return blocked_unencrypted_media_placeholder();
             }
-            MessageContent::Video {
-                media: MediaInfo {
-                    mxc_uri,
-                    encrypted_file_json,
-                    mime_type: vid
-                        .info
-                        .as_ref()
-                        .and_then(|i| i.mimetype.clone())
-                        .unwrap_or_else(|| "video/mp4".to_string()),
-                    width: vid
-                        .info
-                        .as_ref()
-                        .and_then(|i| i.width)
-                        .and_then(|u| u32::try_from(u).ok()),
-                    height: vid
-                        .info
-                        .as_ref()
-                        .and_then(|i| i.height)
-                        .and_then(|u| u32::try_from(u).ok()),
-                    size_bytes: vid.info.as_ref().and_then(|i| i.size).map(u64::from),
-                    blurhash: vid.info.as_ref().and_then(|i| i.blurhash.clone()),
-                    thumbnail_mxc: None,
-                    duration_ms: vid
-                        .info
-                        .as_ref()
-                        .and_then(|i| i.duration)
-                        .and_then(|d| u32::try_from(d.as_millis()).ok()),
-                },
-                caption: Some(vid.body.clone()),
+            let width = vid
+                .info
+                .as_ref()
+                .and_then(|i| i.width)
+                .and_then(|u| u32::try_from(u).ok());
+            let height = vid
+                .info
+                .as_ref()
+                .and_then(|i| i.height)
+                .and_then(|u| u32::try_from(u).ok());
+            let duration_ms = vid
+                .info
+                .as_ref()
+                .and_then(|i| i.duration)
+                .and_then(|d| u32::try_from(d.as_millis()).ok());
+            let media = MediaInfo {
+                mxc_uri,
+                encrypted_file_json,
+                mime_type: vid
+                    .info
+                    .as_ref()
+                    .and_then(|i| i.mimetype.clone())
+                    .unwrap_or_else(|| "video/mp4".to_string()),
+                width,
+                height,
+                size_bytes: vid.info.as_ref().and_then(|i| i.size).map(u64::from),
+                blurhash: vid.info.as_ref().and_then(|i| i.blurhash.clone()),
+                thumbnail_mxc: None,
+                duration_ms,
+            };
+            let is_video_note = (vid.filename() == VIDEO_NOTE_FILENAME
+                || vid.body == VIDEO_NOTE_FILENAME)
+                && duration_ms.is_none_or(|d| d <= 65_000)
+                && match (width, height) {
+                    (Some(w), Some(h)) => w == h,
+                    _ => true,
+                };
+            if is_video_note {
+                MessageContent::VideoNote { media }
+            } else {
+                MessageContent::Video {
+                    media,
+                    caption: Some(vid.body.clone()),
+                }
             }
         }
         MessageType::Audio(aud) => {

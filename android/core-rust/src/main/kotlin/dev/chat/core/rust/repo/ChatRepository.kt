@@ -26,6 +26,7 @@ import dev.chat.core.rust.model.GifSearchConfigUi
 import dev.chat.core.rust.model.HomeserverProbeUi
 import dev.chat.core.rust.model.IncomingCallKeyUi
 import dev.chat.core.rust.model.IncomingCallSignalUi
+import dev.chat.core.rust.model.LinkPreviewUi
 import dev.chat.core.rust.model.MediaAlbumItemUi
 import dev.chat.core.rust.model.MessageContentUi
 import dev.chat.core.rust.model.MessageSearchHitUi
@@ -54,8 +55,11 @@ import dev.chat.core.rust.model.VerificationEmojiUi
 import dev.chat.core.rust.model.VerificationStageUi
 import dev.chat.core.rust.security.SecureSessionStore
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -251,6 +255,18 @@ class ChatRepository(context: Context? = null) {
     private val _draftsByRoom = MutableStateFlow<Map<String, String>>(emptyMap())
     val draftsByRoom: StateFlow<Map<String, String>> = _draftsByRoom.asStateFlow()
 
+    private val _linkPreviewsEnabled = MutableStateFlow(false)
+    val linkPreviewsEnabled: StateFlow<Boolean> = _linkPreviewsEnabled.asStateFlow()
+
+    private val linkPreviewCacheLock = Any()
+    private val linkPreviewCache = object : LinkedHashMap<String, LinkPreviewUi?>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LinkPreviewUi?>): Boolean =
+            size > 64
+    }
+    private val inFlightLinkPreviews = ConcurrentHashMap.newKeySet<String>()
+    private val _linkPreviewsByUrl = MutableStateFlow<ImmutableMap<String, LinkPreviewUi>>(persistentMapOf())
+    val linkPreviewsByUrl: StateFlow<ImmutableMap<String, LinkPreviewUi>> = _linkPreviewsByUrl.asStateFlow()
+
     private val _mutedRoomIds = MutableStateFlow<Set<String>>(emptySet())
     val mutedRoomIds: StateFlow<Set<String>> = _mutedRoomIds.asStateFlow()
 
@@ -379,6 +395,8 @@ class ChatRepository(context: Context? = null) {
                     store.clearAllData()
                     _mutedRoomIds.value = emptySet()
                     _draftsByRoom.value = emptyMap()
+                    _linkPreviewsEnabled.value = false
+                    clearLinkPreviewCache()
                 }
                 if (_authState.value is AuthState.Authenticating) {
                     _authState.value = AuthState.NeedsLogin
@@ -1022,6 +1040,7 @@ class ChatRepository(context: Context? = null) {
             File(ctx.cacheDir, "downloaded_gifs"),
             File(ctx.cacheDir, "voice_notes"),
             File(ctx.cacheDir, "voice_recordings"),
+            File(ctx.cacheDir, "video_notes"),
         )
         dirs.sumOf { dir ->
             if (!dir.exists()) 0L
@@ -1043,6 +1062,7 @@ class ChatRepository(context: Context? = null) {
             File(ctx.cacheDir, "downloaded_gifs"),
             File(ctx.cacheDir, "voice_notes"),
             File(ctx.cacheDir, "voice_recordings"),
+            File(ctx.cacheDir, "video_notes"),
         )
         dirs.forEach { dir ->
             if (dir.exists()) {
@@ -1177,6 +1197,8 @@ class ChatRepository(context: Context? = null) {
         _typingByRoom.value = emptyMap()
         _pinnedEventIdsByRoom.value = emptyMap()
         _draftsByRoom.value = emptyMap()
+        _linkPreviewsEnabled.value = false
+        clearLinkPreviewCache()
         _mutedRoomIds.value = emptySet()
         _stickerPacks.value = seedStickerPacks()
         _recentStickers.value = persistentListOf()
@@ -1202,6 +1224,8 @@ class ChatRepository(context: Context? = null) {
         liveSession = session
         paginationLocks.clear()
         reachedStartRooms.clear()
+        clearLinkPreviewCache()
+        _linkPreviewsEnabled.value = secureStore?.loadLinkPreviewsEnabled() ?: false
         dismissedVerificationFlowIds.clear()
         _activeVerification.value = null
         _deviceVerificationState.value = session.deviceVerificationState()
@@ -3552,6 +3576,77 @@ class ChatRepository(context: Context? = null) {
         }
     }
 
+    fun setLinkPreviewsEnabled(enabled: Boolean) {
+        _linkPreviewsEnabled.value = enabled
+        secureStore?.saveLinkPreviewsEnabled(enabled)
+        if (!enabled) {
+            clearLinkPreviewCache()
+        }
+    }
+
+    private fun clearLinkPreviewCache() {
+        synchronized(linkPreviewCacheLock) {
+            linkPreviewCache.clear()
+        }
+        inFlightLinkPreviews.clear()
+        _linkPreviewsByUrl.value = persistentMapOf()
+    }
+
+    fun requestLinkPreview(url: String) {
+        if (!_linkPreviewsEnabled.value) return
+        val canonicalUrl = LinkPreviewUrl.canonicalize(url) ?: return
+        val cached = synchronized(linkPreviewCacheLock) {
+            linkPreviewCache.containsKey(canonicalUrl)
+        }
+        if (cached) return
+        val session = liveSession ?: return
+        val startGen = signOutGeneration.get()
+        if (!inFlightLinkPreviews.add(canonicalUrl)) return
+
+        scope.launch {
+            try {
+                val fetched = session.fetchLinkPreview(canonicalUrl)
+                if (liveSession !== session ||
+                    signOutGeneration.get() != startGen ||
+                    !_linkPreviewsEnabled.value
+                ) {
+                    return@launch
+                }
+                val ui = fetched?.let {
+                    LinkPreviewUi(
+                        url = it.url,
+                        title = it.title,
+                        description = it.description,
+                        siteName = it.siteName,
+                        imageMxc = it.imageMxc,
+                    )
+                }
+                val snapshot = synchronized(linkPreviewCacheLock) {
+                    linkPreviewCache[canonicalUrl] = ui
+                    linkPreviewCache.entries
+                        .mapNotNull { (k, v) -> v?.let { k to it } }
+                        .toMap()
+                        .toImmutableMap()
+                }
+                _linkPreviewsByUrl.value = snapshot
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.d(TAG, "requestLinkPreview failed: ${e.message}")
+                if (liveSession === session &&
+                    signOutGeneration.get() == startGen &&
+                    _linkPreviewsEnabled.value
+                ) {
+                    synchronized(linkPreviewCacheLock) {
+                        linkPreviewCache[canonicalUrl] = null
+                    }
+                }
+            } finally {
+                inFlightLinkPreviews.remove(canonicalUrl)
+            }
+        }
+    }
+
     fun sendVoiceNote(roomId: String, audioFile: File, durationMs: Long, waveform: List<Int>) {
         launchWithSession(noticeOnError = "Couldn't send voice note", logOp = "sendVoiceNote") { session ->
             try {
@@ -3565,6 +3660,59 @@ class ChatRepository(context: Context? = null) {
                 )
             } finally {
                 audioFile.delete()
+            }
+        }
+    }
+
+    fun sendVideoNote(roomId: String, videoFile: File, durationMs: Long, sizePx: Int = 480) {
+        if (!videoFile.exists() || videoFile.length() <= 0L) {
+            videoFile.delete()
+            return
+        }
+        val session = liveSession
+        if (session == null) {
+            videoFile.delete()
+            val flow = timelines.getOrPut(roomId) { MutableStateFlow(seedTimeline(roomId)) }
+            val seconds = ((durationMs.coerceAtLeast(1_000L)) / 1_000L).toInt()
+            val label = "%d:%02d".format(seconds / 60, seconds % 60)
+            val row = TimelineRowUi(
+                stableId = "local:${UUID.randomUUID()}",
+                senderName = "You",
+                isOwn = true,
+                showSenderHeader = false,
+                timeLabel = "Now",
+                dateGroupLabel = "Today",
+                sendState = SendStateUi.Sent,
+                content = MessageContentUi.VideoNote(
+                    durationLabel = label,
+                    mxcUri = "",
+                    encryptedFileJson = null,
+                    blurHash = null,
+                ),
+            )
+            flow.update { current -> (listOf(row) + current).toImmutableList() }
+            return
+        }
+        val startGen = signOutGeneration.get()
+        scope.launch {
+            try {
+                if (liveSession !== session || signOutGeneration.get() != startGen) return@launch
+                session.sendVideoNoteFile(
+                    roomId = roomId,
+                    filePath = videoFile.absolutePath,
+                    mimeType = "video/mp4",
+                    durationMs = durationMs.coerceAtLeast(400L).toULong(),
+                    sizePx = sizePx.coerceIn(120, 1080).toUInt(),
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "sendVideoNote failed: ${e.message}")
+                if (liveSession === session && signOutGeneration.get() == startGen) {
+                    _notices.tryEmit("Couldn't send video note")
+                }
+            } finally {
+                videoFile.delete()
             }
         }
     }

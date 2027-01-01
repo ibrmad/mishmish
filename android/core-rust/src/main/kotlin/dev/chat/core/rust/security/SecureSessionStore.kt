@@ -132,6 +132,12 @@ class SecureSessionStore(context: Context) {
 
     fun loadDraftsJson(): String? = readDecrypted(KEY_DRAFTS)
 
+    fun saveLinkPreviewsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LINK_PREVIEWS_ENABLED, enabled).commit()
+    }
+
+    fun loadLinkPreviewsEnabled(): Boolean = prefs.getBoolean(KEY_LINK_PREVIEWS_ENABLED, false)
+
     fun clearSession() {
         prefs.edit()
             .remove(KEY_SESSION_JSON)
@@ -143,6 +149,7 @@ class SecureSessionStore(context: Context) {
             .remove(KEY_EXPRESSION_LIBRARY)
             .remove(KEY_GIF_SEARCH_PREFS)
             .remove(KEY_DRAFTS)
+            .remove(KEY_LINK_PREVIEWS_ENABLED)
             .commit()
     }
 
@@ -159,6 +166,7 @@ class SecureSessionStore(context: Context) {
             .remove(KEY_EXPRESSION_LIBRARY)
             .remove(KEY_GIF_SEARCH_PREFS)
             .remove(KEY_DRAFTS)
+            .remove(KEY_LINK_PREVIEWS_ENABLED)
             .commit()
         File(appContext.filesDir, "matrix_core").deleteRecursively()
         SENSITIVE_CACHE_DIRS.forEach { dirName ->
@@ -248,6 +256,7 @@ class SecureSessionStore(context: Context) {
         const val KEY_EXPRESSION_LIBRARY = "expression_library_v1"
         const val KEY_GIF_SEARCH_PREFS = "gif_search_prefs_v1"
         const val KEY_DRAFTS = "room_drafts_v1"
+        const val KEY_LINK_PREVIEWS_ENABLED = "link_previews_enabled_v1"
         val SENSITIVE_CACHE_DIRS = listOf(
             "video_thumbs",
             "coil_image_cache",
@@ -259,6 +268,7 @@ class SecureSessionStore(context: Context) {
             "rendered_stickers",
             "voice_notes",
             "voice_recordings",
+            "video_notes",
         )
     }
 }

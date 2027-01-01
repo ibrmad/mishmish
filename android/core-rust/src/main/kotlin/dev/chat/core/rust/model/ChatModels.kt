@@ -283,6 +283,15 @@ data class OwnProfileUi(
     val avatarMxc: String? = null,
 )
 
+@Immutable
+data class LinkPreviewUi(
+    val url: String,
+    val title: String? = null,
+    val description: String? = null,
+    val siteName: String? = null,
+    val imageMxc: String? = null,
+)
+
 enum class CallHistoryDirection {
     Outgoing,
     Incoming,

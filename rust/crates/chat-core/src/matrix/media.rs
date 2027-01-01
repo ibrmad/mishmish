@@ -5,11 +5,15 @@ use std::time::{Duration, SystemTime};
 
 const MAX_MEDIA_CACHE_BYTES: u64 = 250 * 1024 * 1024; // 250 MB LRU cap
 const MAX_SINGLE_MEDIA_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024; // 64 MiB per-item safety ceiling
+const MAX_VIDEO_NOTE_BYTES: usize = 24 * 1024 * 1024; // 24 MiB ceiling for circular video notes
+const MAX_PREVIEW_URL_LEN: usize = 2_048;
+pub const VIDEO_NOTE_FILENAME: &str = "mishmish-video-note.mp4";
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use matrix_sdk::EncryptionState;
-use matrix_sdk::attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo};
+use matrix_sdk::attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseVideoInfo};
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
+use matrix_sdk::ruma::api::client::authenticated_media::get_media_preview;
 use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
 use matrix_sdk::ruma::events::GlobalAccountDataEventType;
 use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
@@ -21,6 +25,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 use crate::error::{ChatError, ChatResult};
+use crate::models::LinkPreview;
 
 use super::LiveMatrixSession;
 
@@ -108,6 +113,65 @@ impl LiveMatrixSession {
             .await
             .map_err(|e| ChatError::Media(e.to_string()))?;
         Ok(())
+    }
+
+    /// Uploads and sends a square circular video note as a standard E2EE-compatible `m.video`
+    /// attachment (`VIDEO_NOTE_FILENAME`) so Mishmish renders it circularly while other Matrix
+    /// clients play it natively as a square video.
+    pub async fn send_video_note_file(
+        &self,
+        room_id_str: &str,
+        file_path: &Path,
+        mime_type: &str,
+        duration_ms: u64,
+        size_px: u32,
+    ) -> ChatResult<()> {
+        let room = self.get_joined_room(room_id_str)?;
+        let bytes = read_local_file_bounded(file_path, MAX_VIDEO_NOTE_BYTES).await?;
+        let byte_size = UInt::try_from(bytes.len()).ok();
+        let mime = mime_type
+            .parse()
+            .map_err(|e| ChatError::Media(format!("invalid mime_type {mime_type}: {e}")))?;
+
+        let dim = UInt::from(size_px.clamp(120, 1080));
+        let video_info = BaseVideoInfo {
+            duration: Some(Duration::from_millis(duration_ms.clamp(400, 65_000))),
+            width: Some(dim),
+            height: Some(dim),
+            size: byte_size,
+            blurhash: None,
+        };
+        let config = AttachmentConfig::new().info(AttachmentInfo::Video(video_info));
+        room.send_attachment(VIDEO_NOTE_FILENAME, &mime, bytes, config)
+            .await
+            .map_err(|e| ChatError::Media(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Fetches a privacy-preserving `OpenGraph` URL preview proxied through the user's own
+    /// authenticated Matrix homeserver (`/_matrix/client/v1/media/preview_url`), never contacting
+    /// third-party domains directly from the device.
+    pub async fn fetch_link_preview(&self, url: &str) -> ChatResult<Option<LinkPreview>> {
+        let clean_url = validate_preview_url(url)?;
+        let request = get_media_preview::v1::Request::new(clean_url.clone());
+        let resp = match tokio::time::timeout(Duration::from_secs(6), self.client.send(request))
+            .await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(err)) => {
+                tracing::debug!(url = %clean_url, error = %err, "homeserver link preview unavailable");
+                return Ok(None);
+            }
+            Err(_) => {
+                tracing::debug!(url = %clean_url, "homeserver link preview timed out");
+                return Ok(None);
+            }
+        };
+
+        let Some(raw) = resp.data else {
+            return Ok(None);
+        };
+        Ok(parse_link_preview_json(&clean_url, raw.get()))
     }
 
     /// Uploads and sends a real E2EE-compatible Matrix `m.sticker` event over the room timeline.
@@ -562,6 +626,149 @@ mod tests {
             "invfdp.exe"
         );
     }
+
+    #[test]
+    fn validates_preview_urls_strictly() {
+        assert_eq!(
+            validate_preview_url("https://mishmi.sh/docs").unwrap(),
+            "https://mishmi.sh/docs"
+        );
+        // Zero-knowledge #fragment secrets must be stripped before contacting homeserver
+        assert_eq!(
+            validate_preview_url("https://mishmi.sh/share#secretKey123").unwrap(),
+            "https://mishmi.sh/share"
+        );
+        assert!(validate_preview_url("http://mishmi.sh").is_err());
+        assert!(validate_preview_url("https://localhost/secret").is_err());
+        assert!(validate_preview_url("https://127.0.0.1/admin").is_err());
+        assert!(validate_preview_url("https://[::1]/admin").is_err());
+        assert!(validate_preview_url("https://router.local/").is_err());
+        assert!(validate_preview_url("https://user:pass@mishmi.sh/").is_err());
+        assert!(validate_preview_url("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn parses_link_preview_json_and_only_accepts_mxc_images() {
+        let ok_json = r#"{
+            "og:title": "  Mishmish\nMessenger  ",
+            "og:description": "Private chat on Matrix.",
+            "og:site_name": "mishmi.sh",
+            "og:image": "mxc://mishmi.sh/abc123"
+        }"#;
+        let preview = parse_link_preview_json("https://mishmi.sh", ok_json).unwrap();
+        assert_eq!(preview.title.as_deref(), Some("Mishmish Messenger"));
+        assert_eq!(preview.description.as_deref(), Some("Private chat on Matrix."));
+        assert_eq!(preview.site_name.as_deref(), Some("mishmi.sh"));
+        assert_eq!(preview.image_mxc.as_deref(), Some("mxc://mishmi.sh/abc123"));
+
+        // Non-MXC external image URLs must be stripped so the device never leaks its IP
+        let external_img = r#"{
+            "og:title": "Article",
+            "og:image": "https://tracker.example/pixel.png"
+        }"#;
+        let stripped = parse_link_preview_json("https://example.org/post", external_img).unwrap();
+        assert_eq!(stripped.image_mxc, None);
+
+        // Empty metadata returns None
+        assert!(parse_link_preview_json("https://example.org", "{}").is_none());
+    }
+}
+
+pub fn validate_preview_url(raw: &str) -> ChatResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_PREVIEW_URL_LEN
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ChatError::Media("invalid preview URL".to_string()));
+    }
+    let mut parsed = url::Url::parse(trimmed)
+        .map_err(|_| ChatError::Media("invalid preview URL".to_string()))?;
+    if parsed.scheme() != "https" {
+        return Err(ChatError::Media(
+            "link previews only support https:// URLs".to_string(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ChatError::Media(
+            "link previews reject credentialed URLs".to_string(),
+        ));
+    }
+    let Some(host) = parsed.host() else {
+        return Err(ChatError::Media("preview URL missing host".to_string()));
+    };
+    match host {
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            let tld = lower.rsplit('.').next().unwrap_or("");
+            if lower.is_empty()
+                || !lower.contains('.')
+                || lower == "localhost"
+                || matches!(tld, "localhost" | "local" | "internal" | "arpa")
+            {
+                return Err(ChatError::Media(
+                    "link previews reject local or private hosts".to_string(),
+                ));
+            }
+        }
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => {
+            return Err(ChatError::Media(
+                "link previews reject IP literal hosts".to_string(),
+            ));
+        }
+    }
+    // Strip URL fragment so zero-knowledge keys in `#...` are never sent to the homeserver
+    parsed.set_fragment(None);
+    Ok(parsed.to_string())
+}
+
+fn sanitize_preview_text(raw: Option<&str>, max_chars: usize) -> Option<String> {
+    let text = raw?;
+    let collapsed: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|&c| !is_unsafe_filename_char(c))
+        .take(max_chars)
+        .collect();
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn parse_link_preview_json(url: &str, raw_json: &str) -> Option<LinkPreview> {
+    let value: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let obj = value.as_object()?;
+    let title = sanitize_preview_text(obj.get("og:title").and_then(|v| v.as_str()), 160);
+    let description =
+        sanitize_preview_text(obj.get("og:description").and_then(|v| v.as_str()), 240);
+    let site_name = sanitize_preview_text(obj.get("og:site_name").and_then(|v| v.as_str()), 64);
+    let image_mxc = obj
+        .get("og:image")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| {
+            s.starts_with("mxc://")
+                && s.len() <= 256
+                && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+        })
+        .map(ToString::to_string);
+
+    if title.is_none() && description.is_none() {
+        return None;
+    }
+
+    Some(LinkPreview {
+        url: url.to_string(),
+        title,
+        description,
+        site_name,
+        image_mxc,
+    })
 }
 
 fn is_unsafe_filename_char(ch: char) -> bool {

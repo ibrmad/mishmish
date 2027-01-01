@@ -112,6 +112,7 @@ import dev.chat.feature.timeline.components.TimelineBubbleRow
 import dev.chat.feature.timeline.components.TimelineJumpToLatestPill
 import dev.chat.feature.timeline.components.TimelinePinnedBannerHeight
 import dev.chat.feature.timeline.components.TimelineTopBar
+import dev.chat.feature.timeline.components.VideoNoteRecorderOverlay
 import dev.chat.feature.timeline.components.previewSnippet
 import java.io.File
 import kotlinx.collections.immutable.toImmutableList
@@ -150,6 +151,8 @@ fun TimelineScreen(
     val typingByRoom by repository.typingByRoom.collectAsStateWithLifecycle()
     val pinnedByRoom by repository.pinnedEventIdsByRoom.collectAsStateWithLifecycle()
     val draftsByRoom by repository.draftsByRoom.collectAsStateWithLifecycle()
+    val linkPreviewsEnabled by repository.linkPreviewsEnabled.collectAsStateWithLifecycle()
+    val linkPreviewsByUrl by repository.linkPreviewsByUrl.collectAsStateWithLifecycle()
     val typingNames = typingByRoom[room.roomId].orEmpty()
     val pinnedEventIds = pinnedByRoom[room.roomId].orEmpty()
     val orderedPinnedIds = remember(pinnedEventIds) { pinnedEventIds.asReversed() }
@@ -421,6 +424,43 @@ fun TimelineScreen(
             unreadDividerTargetId = null
             repository.sendMediaUri(context, room.roomId, uri)
             pendingAutoScroll++
+        }
+    }
+
+    var showVideoNoteRecorder by remember(room.roomId) { mutableStateOf(false) }
+
+    val videoNotePermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        val camGranted = results[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        hasAudioPermission = micGranted
+        if (camGranted && micGranted) {
+            showVideoNoteRecorder = true
+        } else {
+            repository.emitNoticeMessage("Camera and microphone permissions are needed for video notes")
+        }
+    }
+
+    fun requestVideoNoteRecorder() {
+        val camGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
+        val micGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (camGranted && micGranted) {
+            showVideoNoteRecorder = true
+        } else {
+            videoNotePermissionsLauncher.launch(
+                arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO),
+            )
         }
     }
 
@@ -941,6 +981,9 @@ fun TimelineScreen(
                                 },
                                 resolveVideoThumbnailFile = repository::resolveVideoThumbnailFile,
                                 resolveLottieStickerJson = repository::resolveLottieStickerJson,
+                                linkPreviewsEnabled = linkPreviewsEnabled,
+                                linkPreviewsByUrl = linkPreviewsByUrl,
+                                onRequestLinkPreview = repository::requestLinkPreview,
                                 onReply = {
                                     if (editTarget != null) {
                                         editTarget = null
@@ -1224,6 +1267,7 @@ fun TimelineScreen(
                 },
                 onTakePhoto = { requestCameraAndCapture(isVideo = false) },
                 onRecordVideo = { requestCameraAndCapture(isVideo = true) },
+                onRecordVideoNote = { requestVideoNoteRecorder() },
                 onPickFile = {
                     filePickerLauncher.launch(arrayOf("*/*"))
                 },
@@ -1387,6 +1431,24 @@ fun TimelineScreen(
                     )
                 },
                 onDismiss = { activeHeroVideo = null },
+            )
+        }
+
+        if (showVideoNoteRecorder) {
+            VideoNoteRecorderOverlay(
+                onRecorded = { file, durationMs, sizePx ->
+                    showVideoNoteRecorder = false
+                    unreadDividerTargetId = null
+                    repository.sendVideoNote(room.roomId, file, durationMs, sizePx)
+                    pendingAutoScroll++
+                },
+                onTooShort = {
+                    repository.emitNoticeMessage("Record a little longer for a video note")
+                },
+                onError = { msg ->
+                    repository.emitNoticeMessage(msg)
+                },
+                onDismiss = { showVideoNoteRecorder = false },
             )
         }
 

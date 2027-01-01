@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -26,7 +27,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -68,6 +73,7 @@ import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
 import dev.chat.core.rust.media.MatrixMediaRequest
+import dev.chat.core.rust.model.LinkPreviewUi
 import dev.chat.core.rust.model.MessageContentUi
 import dev.chat.core.rust.model.ReactionUi
 import dev.chat.core.rust.model.ReplyPreviewUi
@@ -75,6 +81,7 @@ import dev.chat.core.rust.model.SendStateUi
 import dev.chat.core.rust.model.SpanKindUi
 import dev.chat.core.rust.model.StyledSpanUi
 import dev.chat.core.rust.model.TimelineRowUi
+import dev.chat.core.rust.repo.LinkPreviewUrl
 import dev.chat.feature.timeline.audio.VoicePlaybackState
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -151,54 +158,106 @@ internal fun StickerBubbleContent(
 @Composable
 internal fun VideoNoteBubbleContent(
     content: MessageContentUi.VideoNote,
+    isOwn: Boolean = false,
+    timeLabel: String = "",
+    sendState: SendStateUi = SendStateUi.Sent,
+    resolveVideoThumbnailFile: (suspend (MatrixMediaRequest) -> java.io.File?)? = null,
     onClick: () -> Unit,
     onDoubleTapReact: () -> Unit,
     onLongPress: () -> Unit,
 ) {
     val palette = LocalChatPalette.current
-    Box(
-        modifier = Modifier
-            .size(188.dp)
-            .clip(CircleShape)
-            .background(
-                Brush.radialGradient(
-                    listOf(Color(0xFF473E36), Color(0xFF231E1A)),
+    var thumbFile by remember(content.mxcUri, content.encryptedFileJson) {
+        mutableStateOf<java.io.File?>(null)
+    }
+    LaunchedEffect(content.mxcUri, content.encryptedFileJson, resolveVideoThumbnailFile) {
+        if (resolveVideoThumbnailFile != null && content.mxcUri.startsWith("mxc://")) {
+            thumbFile = resolveVideoThumbnailFile(
+                MatrixMediaRequest(
+                    mxcUri = content.mxcUri,
+                    encryptedFileJson = content.encryptedFileJson,
+                    isThumbnail = false,
                 ),
             )
-            .border(2.dp, palette.cardBorder, CircleShape)
-            .combinedClickable(
-                onClick = onClick,
-                onDoubleClick = onDoubleTapReact,
-                onLongClick = onLongPress,
-            ),
-        contentAlignment = Alignment.Center,
+        }
+    }
+
+    Column(
+        horizontalAlignment = if (isOwn) Alignment.End else Alignment.Start,
     ) {
         Box(
             modifier = Modifier
-                .size(54.dp)
-                .coralGlow(CircleShape, strength = 0.7f, radius = 14.dp)
+                .size(196.dp)
                 .clip(CircleShape)
-                .background(palette.accent),
+                .background(
+                    Brush.radialGradient(
+                        listOf(Color(0xFF473E36), Color(0xFF231E1A)),
+                    ),
+                )
+                .border(2.dp, palette.cardBorder, CircleShape)
+                .combinedClickable(
+                    onClick = onClick,
+                    onDoubleClick = onDoubleTapReact,
+                    onLongClick = onLongPress,
+                ),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = PhosphorIcons.Fill.Play,
-                contentDescription = "Play video note",
-                tint = Color.White,
-                modifier = Modifier.size(26.dp),
+            thumbFile?.let { file ->
+                AsyncImage(
+                    model = file,
+                    contentDescription = "Video note preview",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.22f)),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(54.dp)
+                    .coralGlow(CircleShape, strength = 0.7f, radius = 14.dp)
+                    .clip(CircleShape)
+                    .background(palette.accent.copy(alpha = 0.92f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = PhosphorIcons.Fill.Play,
+                    contentDescription = "Play video note",
+                    tint = Color.White,
+                    modifier = Modifier.size(26.dp),
+                )
+            }
+            Text(
+                text = content.durationLabel,
+                color = Color.White,
+                style = MaterialTheme.typography.labelSmall.tabular(),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 12.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.58f))
+                    .padding(horizontal = 9.dp, vertical = 2.dp),
             )
         }
-        Text(
-            text = content.durationLabel,
-            color = Color.White,
-            style = MaterialTheme.typography.labelSmall.tabular(),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 12.dp)
-                .clip(CircleShape)
-                .background(Color.Black.copy(alpha = 0.55f))
-                .padding(horizontal = 8.dp, vertical = 2.dp),
-        )
+        if (timeLabel.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Surface(
+                shape = CircleShape,
+                color = palette.subtleSurface,
+                border = BorderStroke(1.dp, palette.cardBorder.copy(alpha = 0.7f)),
+            ) {
+                DeliveryStatusRow(
+                    timeLabel = timeLabel,
+                    isOwn = isOwn,
+                    sendState = sendState,
+                    metaColor = palette.secondaryText,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 2.dp),
+                )
+            }
+        }
     }
 }
 
@@ -418,6 +477,19 @@ internal fun RichTextContent(
                             pop()
                         }
 
+                        SpanKindUi.BlockQuote -> {
+                            pushStyle(
+                                SpanStyle(
+                                    fontStyle = FontStyle.Italic,
+                                    color = textColor.copy(alpha = 0.78f),
+                                ),
+                            )
+                            val atLineStart = length == 0 || toAnnotatedString().text.endsWith('\n')
+                            val formattedQuote = formatBlockQuoteText(span.text, atLineStart)
+                            append(formattedQuote)
+                            pop()
+                        }
+
                         else -> {
                             var cursor = 0
                             for (match in SAFE_URL_REGEX.findAll(span.text)) {
@@ -552,6 +624,13 @@ internal fun RichTextContent(
                     fontWeight = FontWeight.SemiBold,
                 )
 
+                SpanKindUi.BlockQuote -> Text(
+                    text = formatBlockQuoteText(span.text, atLineStart = true),
+                    color = textColor.copy(alpha = 0.78f),
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontStyle = FontStyle.Italic,
+                )
+
                 else -> {
                     val plainAnnotated = remember(span.text, linkTint) {
                         buildAnnotatedString {
@@ -568,6 +647,135 @@ internal fun RichTextContent(
                     )
                 }
             }
+        }
+    }
+}
+
+private fun formatBlockQuoteText(raw: String, atLineStart: Boolean): String {
+    if (raw.isEmpty()) return raw
+    val hasTrailingNewline = raw.endsWith('\n')
+    val body = if (hasTrailingNewline) raw.dropLast(1) else raw
+    val prefixedBody = body.replace("\n", "\n│ ")
+    return buildString(prefixedBody.length + 4) {
+        if (atLineStart) append("│ ")
+        append(prefixedBody)
+        if (hasTrailingNewline) append('\n')
+    }
+}
+
+/**
+ * Returns `(canonicalPreviewKey, originalClickableUrl)` for the first non-spoiler, non-code,
+ * non-mention `https://` URL in [spans]. The canonical key strips `#fragment` secrets before
+ * querying the homeserver, while `originalClickableUrl` preserves `#fragment` when tapped.
+ */
+internal fun extractFirstPreviewableHttpsUrl(spans: List<StyledSpanUi>): Pair<String, String>? {
+    for (span in spans) {
+        when (span.kind) {
+            SpanKindUi.Spoiler,
+            SpanKindUi.InlineCode,
+            SpanKindUi.CodeBlock,
+            SpanKindUi.UserMention,
+            -> continue
+            SpanKindUi.Link -> {
+                val safe = sanitizeClickableUrl(span.href ?: span.text, trimTrailingPunct = span.href == null)
+                if (safe != null && safe.startsWith("https://", ignoreCase = true) && !isSpoofedLinkLabel(span.text, safe)) {
+                    val canonical = LinkPreviewUrl.canonicalize(safe) ?: continue
+                    return canonical to safe
+                }
+            }
+            else -> {
+                for (match in SAFE_URL_REGEX.findAll(span.text)) {
+                    val safe = sanitizeClickableUrl(match.value, trimTrailingPunct = true)
+                    if (safe != null && safe.startsWith("https://", ignoreCase = true)) {
+                        val canonical = LinkPreviewUrl.canonicalize(safe) ?: continue
+                        return canonical to safe
+                    }
+                }
+            }
+        }
+    }
+    return null
+}
+
+@Composable
+internal fun LinkPreviewCard(
+    preview: LinkPreviewUi,
+    isOwn: Boolean,
+    textColor: Color,
+    metaColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalChatPalette.current
+    val cardBg = if (isOwn) Color.White.copy(alpha = 0.10f) else palette.subtleSurface
+    val accentBar = if (isOwn) Color(0xFFF79B7D) else palette.accent
+    val hostLabel = remember(preview.url, preview.siteName) {
+        preview.siteName?.takeIf { it.isNotBlank() }
+            ?: runCatching { android.net.Uri.parse(preview.url).host?.removePrefix("www.") }.getOrNull()
+            ?: preview.url
+    }
+    val thumbReq = remember(preview.imageMxc) {
+        preview.imageMxc?.takeIf { it.startsWith("mxc://") }?.let { mxc ->
+            MatrixMediaRequest(mxcUri = mxc, encryptedFileJson = null, widthPx = 180, heightPx = 180, isThumbnail = true)
+        }
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(cardBg)
+            .tactileClickable(onClick = onClick, feedback = TactileFeedback.Tap, pressedScale = 0.98f)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(3.dp)
+                .height(42.dp)
+                .clip(CircleShape)
+                .background(accentBar),
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = hostLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = accentBar,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            preview.title?.takeIf { it.isNotBlank() }?.let { title ->
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = textColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            preview.description?.takeIf { it.isNotBlank() }?.let { desc ->
+                Text(
+                    text = desc,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = metaColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (thumbReq != null) {
+            AsyncImage(
+                model = thumbReq,
+                contentDescription = preview.title ?: hostLabel,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(RoundedCornerShape(8.dp)),
+            )
         }
     }
 }
