@@ -46,6 +46,11 @@
         </activity>
 
         <service
+            android:name=".calls.OngoingCallService"
+            android:exported="false"
+            android:foregroundServiceType="phoneCall|microphone|camera" />
+
+        <service
             android:name=".notifications.MishmishPushService"
             android:exported="false">
             <intent-filter>

@@ -1,16 +1,28 @@
 package dev.chat.feature.calls
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
+import android.telecom.DisconnectCause
 import android.util.Log
+import androidx.compose.runtime.Immutable
+import androidx.core.content.ContextCompat
+import androidx.core.telecom.CallAttributesCompat
+import androidx.core.telecom.CallControlScope
+import androidx.core.telecom.CallEndpointCompat
 import androidx.core.telecom.CallsManager
 import dev.chat.core.rust.model.IncomingCallSignalUi
+import io.livekit.android.AudioOptions
 import io.livekit.android.LiveKit
+import io.livekit.android.LiveKitOverrides
 import io.livekit.android.RoomOptions
+import io.livekit.android.audio.NoAudioHandler
 import io.livekit.android.e2ee.E2EEOptions
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
@@ -18,30 +30,45 @@ import io.livekit.android.room.Room
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.VideoTrack
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
+@Immutable
 data class ActiveCallUiState(
     val callId: String,
     val roomId: String,
     val roomTitle: String,
     val isVideo: Boolean,
     val isDirect: Boolean = true,
+    val isOutgoing: Boolean = true,
     val isMuted: Boolean = false,
     val isSpeakerOn: Boolean = false,
+    val isOnHold: Boolean = false,
     val e2eeSFrameActive: Boolean = false,
     val remoteParticipantCount: Int = 0,
+    val connectedSinceMs: Long? = null,
     val statusLabel: String = "Connecting…",
+    val activeAudioRoute: CallAudioRouteOption? = null,
+    val availableAudioRoutes: ImmutableList<CallAudioRouteOption> = persistentListOf(),
 )
 
+@Immutable
 data class IncomingCallUiState(
     val callId: String,
     val roomId: String,
@@ -53,19 +80,40 @@ data class IncomingCallUiState(
 )
 
 /**
- * Manages active foreground MatrixRTC VoIP calls over `io.livekit:livekit-android` with strict
- * fail-closed SFrame E2EE and in-app incoming call ringing.
+ * Manages Matrix VoIP calls over `io.livekit:livekit-android` with strict fail-closed SFrame E2EE
+ * and Jetpack Core Telecom (`CallsManager.addCall`) integration for OS audio routing (Bluetooth,
+ * wired headset, speaker, earpiece), GSM call interruption handling, and Bluetooth/system hangup.
  */
 class TelecomCallManager(context: Context) {
+
+    private data class TelecomDisconnectRequest(
+        val cause: DisconnectCause,
+        val initiatedBySystem: Boolean,
+    )
 
     private val appContext = context.applicationContext
     private val callsManager = CallsManager(appContext)
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    @Volatile
+    private var telecomRegistered = false
+
+    private var usingFallbackAudio = false
+
+    /**
+     * Invoked when the system Telecom framework (Bluetooth button, Android Auto, GSM interruption)
+     * disconnects an active call so the app layer can send the Matrix hangup signal to peers.
+     */
+    var onSystemCallEnded: ((roomId: String, callId: String) -> Unit)? = null
+
     private var liveKitRoom: Room? = null
+    private var connectJob: Job? = null
     private var eventJob: Job? = null
     private var ringTimeoutJob: Job? = null
+    private var activeCallControlScope: CallControlScope? = null
+    private var telecomDisconnectSignal: CompletableDeferred<TelecomDisconnectRequest>? = null
+    private var telecomEndpoints: List<CallEndpointCompat> = emptyList()
     private var activeRingtone: Ringtone? = null
     private var hadRemotePeer: Boolean = false
     private val recentRingsByRoom = java.util.concurrent.ConcurrentHashMap<String, Pair<IncomingCallUiState, Long>>()
@@ -91,16 +139,17 @@ class TelecomCallManager(context: Context) {
         callsManager.registerAppWithTelecom(
             CallsManager.CAPABILITY_BASELINE or CallsManager.CAPABILITY_SUPPORTS_VIDEO_CALLING,
         )
+        telecomRegistered = true
     }
 
-    fun onIncomingCallSignal(signal: IncomingCallSignalUi) {
+    fun onIncomingCallSignal(signal: IncomingCallSignalUi, playRingtone: Boolean = true) {
         val now = System.currentTimeMillis()
         // Prune expired cached rings so recentRingsByRoom stays bounded
         recentRingsByRoom.entries.removeIf { (_, pair) -> now - pair.second > RECENT_RING_TTL_MS }
 
         if (signal.isRing) {
             if (signal.sframeKey.isBlank()) {
-                Log.w("ChatCall", "Ignoring incoming call ring without SFrame key")
+                Log.w(TAG, "Ignoring incoming call ring without SFrame key")
                 return
             }
             val state = IncomingCallUiState(
@@ -116,7 +165,9 @@ class TelecomCallManager(context: Context) {
             // Never interrupt an active call or clobber another currently ringing call
             if (_activeCall.value != null || _incomingCall.value != null) return
             _incomingCall.value = state
-            startRingtone()
+            if (playRingtone) {
+                startRingtone()
+            }
             ringTimeoutJob?.cancel()
             ringTimeoutJob = scope.launch {
                 delay(RING_TIMEOUT_MS)
@@ -138,7 +189,7 @@ class TelecomCallManager(context: Context) {
                 currentActive.isDirect &&
                 (currentActive.callId == signal.callId || currentActive.roomId == signal.roomId)
             ) {
-                endCall()
+                endCall(disconnectCauseCode = DisconnectCause.REMOTE)
             }
         }
     }
@@ -149,7 +200,7 @@ class TelecomCallManager(context: Context) {
      */
     fun peekRecentIncomingForRoom(roomId: String): IncomingCallUiState? {
         val (ring, ts) = recentRingsByRoom[roomId] ?: return null
-        if (System.currentTimeMillis() - ts > 90_000L) {
+        if (System.currentTimeMillis() - ts > RECENT_RING_TTL_MS) {
             recentRingsByRoom.remove(roomId)
             return null
         }
@@ -171,10 +222,14 @@ class TelecomCallManager(context: Context) {
         roomTitle: String,
         isVideo: Boolean,
         isDirect: Boolean = true,
+        isOutgoing: Boolean = true,
         sframeEnabled: Boolean = false,
         statusLabel: String = "Connecting…",
     ) {
         stopRingtone()
+        ringTimeoutJob?.cancel()
+        ringTimeoutJob = null
+        cleanupLiveKit()
         _incomingCall.value = null
         _activeCall.value = ActiveCallUiState(
             callId = callId,
@@ -182,39 +237,289 @@ class TelecomCallManager(context: Context) {
             roomTitle = roomTitle,
             isVideo = isVideo,
             isDirect = isDirect,
+            isOutgoing = isOutgoing,
             isSpeakerOn = isVideo,
             e2eeSFrameActive = sframeEnabled,
             statusLabel = statusLabel,
         )
-        applySpeakerphone(isVideo)
+        startTelecomSession(
+            callId = callId,
+            roomId = roomId,
+            roomTitle = roomTitle,
+            isVideo = isVideo,
+            isOutgoing = isOutgoing,
+        )
+        if (!telecomRegistered) {
+            usingFallbackAudio = true
+            applyFallbackSpeakerphone(isVideo)
+        }
+    }
+
+    private fun startTelecomSession(
+        callId: String,
+        roomId: String,
+        roomTitle: String,
+        isVideo: Boolean,
+        isOutgoing: Boolean,
+    ) {
+        // Gracefully signal any previous Telecom session to disconnect without cancelling its IPC
+        signalTelecomDisconnect(DisconnectCause.LOCAL, initiatedBySystem = false)
+        activeCallControlScope = null
+        telecomEndpoints = emptyList()
+        usingFallbackAudio = false
+
+        if (!telecomRegistered) {
+            try {
+                registerAppWithTelecom()
+            } catch (_: SecurityException) {
+                return
+            } catch (_: UnsupportedOperationException) {
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "Telecom registration unavailable: ${e.message}")
+                return
+            }
+        }
+
+        val disconnectSignal = CompletableDeferred<TelecomDisconnectRequest>()
+        telecomDisconnectSignal = disconnectSignal
+
+        val attributes = CallAttributesCompat(
+            displayName = roomTitle.trim().ifBlank { "Mishmish Call" },
+            address = Uri.parse("sip:${Uri.encode(roomId)}@mishmi.sh"),
+            direction = if (isOutgoing) {
+                CallAttributesCompat.DIRECTION_OUTGOING
+            } else {
+                CallAttributesCompat.DIRECTION_INCOMING
+            },
+            callType = if (isVideo) {
+                CallAttributesCompat.CALL_TYPE_VIDEO_CALL
+            } else {
+                CallAttributesCompat.CALL_TYPE_AUDIO_CALL
+            },
+            callCapabilities = CallAttributesCompat.SUPPORTS_SET_INACTIVE,
+        )
+
+        scope.launch {
+            try {
+                callsManager.addCall(
+                    callAttributes = attributes,
+                    onAnswer = { _ ->
+                        // Already joining LiveKit room once accepted
+                    },
+                    onDisconnect = { cause ->
+                        val current = _activeCall.value
+                        if (current != null && current.callId == callId) {
+                            cleanupAfterSystemDisconnect(current)
+                        }
+                        disconnectSignal.complete(
+                            TelecomDisconnectRequest(cause = cause, initiatedBySystem = true),
+                        )
+                    },
+                    onSetActive = {
+                        val current = _activeCall.value
+                        if (current != null && current.callId == callId) {
+                            _activeCall.value = current.copy(
+                                isOnHold = false,
+                                statusLabel = if (liveKitRoom == null) "Connecting…" else current.statusLabel,
+                            )
+                            val userMuted = _activeCall.value?.isMuted == true
+                            try {
+                                liveKitRoom?.localParticipant?.setMicrophoneEnabled(!userMuted)
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Unable to restore mic after hold: ${e.message}")
+                            }
+                            liveKitRoom?.let { refreshRemoteState(it) }
+                        }
+                    },
+                    onSetInactive = {
+                        val current = _activeCall.value
+                        if (current != null && current.callId == callId) {
+                            _activeCall.value = current.copy(
+                                isOnHold = true,
+                                statusLabel = "On hold",
+                            )
+                            try {
+                                liveKitRoom?.localParticipant?.setMicrophoneEnabled(false)
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Unable to mute mic for hold: ${e.message}")
+                            }
+                        }
+                    },
+                ) {
+                    launch {
+                        // If the user already hung up before Telecom finished addCall, disconnect immediately
+                        if (disconnectSignal.isCompleted || _activeCall.value?.callId != callId) {
+                            val req = if (disconnectSignal.isCompleted) {
+                                disconnectSignal.await()
+                            } else {
+                                TelecomDisconnectRequest(DisconnectCause(DisconnectCause.LOCAL), initiatedBySystem = false)
+                            }
+                            if (!req.initiatedBySystem) {
+                                withContext(NonCancellable) {
+                                    withTimeoutOrNull(2_000L) {
+                                        disconnect(req.cause)
+                                    }
+                                }
+                            }
+                            return@launch
+                        }
+
+                        activeCallControlScope = this@addCall
+                        usingFallbackAudio = false
+                        if (!isOutgoing) {
+                            answer(
+                                if (isVideo) {
+                                    CallAttributesCompat.CALL_TYPE_VIDEO_CALL
+                                } else {
+                                    CallAttributesCompat.CALL_TYPE_AUDIO_CALL
+                                },
+                            )
+                        }
+                        setActive()
+
+                        var appliedInitialRoute = false
+                        val endpointsJob = launch {
+                            availableEndpoints.collect { endpoints ->
+                                val current = _activeCall.value ?: return@collect
+                                if (current.callId != callId) return@collect
+                                telecomEndpoints = endpoints
+                                val options = endpoints.map { it.toAudioRouteOption() }.toImmutableList()
+                                _activeCall.value = current.copy(
+                                    availableAudioRoutes = options,
+                                )
+                                if (!appliedInitialRoute && options.isNotEmpty()) {
+                                    appliedInitialRoute = true
+                                    val preferred = CallAudioRoutingLogic.preferredDefaultRoute(options, current.isVideo)
+                                    val target = endpoints.firstOrNull {
+                                        it.identifier.toString() == preferred?.id
+                                    }
+                                    if (target != null) {
+                                        try {
+                                            requestEndpointChange(target)
+                                        } catch (e: Exception) {
+                                            Log.w(TAG, "Initial requestEndpointChange failed: ${e.message}")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        val currentEndpointJob = launch {
+                            currentCallEndpoint.collect { endpoint ->
+                                val current = _activeCall.value ?: return@collect
+                                if (current.callId != callId) return@collect
+                                val mapped = endpoint.toAudioRouteOption()
+                                _activeCall.value = current.copy(
+                                    activeAudioRoute = mapped,
+                                    isSpeakerOn = mapped.type == CallAudioRouteType.Speaker,
+                                )
+                            }
+                        }
+
+                        val muteJob = launch {
+                            // Drop initial Telecom default (false) so pre-connect user mute is preserved
+                            isMuted.drop(1).collect { systemMuted ->
+                                val current = _activeCall.value ?: return@collect
+                                if (current.callId == callId && current.isMuted != systemMuted && !current.isOnHold) {
+                                    _activeCall.value = current.copy(isMuted = systemMuted)
+                                    try {
+                                        liveKitRoom?.localParticipant?.setMicrophoneEnabled(!systemMuted)
+                                    } catch (e: Exception) {
+                                        Log.w(TAG, "System mute sync failed: ${e.message}")
+                                    }
+                                }
+                            }
+                        }
+
+                        try {
+                            val req = disconnectSignal.await()
+                            if (!req.initiatedBySystem) {
+                                withContext(NonCancellable) {
+                                    withTimeoutOrNull(2_000L) {
+                                        disconnect(req.cause)
+                                    }
+                                }
+                            }
+                        } finally {
+                            endpointsJob.cancel()
+                            currentEndpointJob.cancel()
+                            muteJob.cancel()
+                            if (activeCallControlScope === this@addCall) {
+                                activeCallControlScope = null
+                                telecomEndpoints = emptyList()
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Core Telecom addCall unavailable, falling back to AudioManager: ${e.message}")
+                if (_activeCall.value?.callId == callId) {
+                    usingFallbackAudio = true
+                    applyFallbackSpeakerphone(_activeCall.value?.isSpeakerOn ?: isVideo)
+                }
+            }
+        }
+    }
+
+    private fun cleanupAfterSystemDisconnect(ended: ActiveCallUiState) {
+        recentRingsByRoom.remove(ended.roomId)
+        stopRingtone()
+        cleanupLiveKit()
+        if (usingFallbackAudio) {
+            usingFallbackAudio = false
+            applyFallbackSpeakerphone(false)
+        }
+        _activeCall.value = null
+        activeCallControlScope = null
+        telecomEndpoints = emptyList()
+        onSystemCallEnded?.invoke(ended.roomId, ended.callId)
     }
 
     fun connectToLiveKit(
+        callId: String,
         livekitUrl: String,
         jwtToken: String,
-        enableVideo: Boolean,
         sframeKey: String? = null,
     ) {
-        scope.launch {
+        connectJob?.cancel()
+        connectJob = scope.launch {
+            var createdRoom: Room? = null
             try {
-                cleanupLiveKit()
+                if (_activeCall.value?.callId != callId) return@launch
+                cleanupLiveKit(cancelConnect = false)
                 updateStatus("Connecting…")
                 LiveKit.init(appContext)
                 // Fail-closed: never silently downgrade an encrypted call to plaintext
                 val key = sframeKey?.takeIf { it.isNotBlank() }
                     ?: run {
-                        Log.e("ChatCall", "Missing SFrame E2EE key; aborting call")
+                        Log.e(TAG, "Missing SFrame E2EE key; aborting call")
                         updateStatus("Couldn't start secure call")
-                        endCall()
+                        endCall(disconnectCauseCode = DisconnectCause.ERROR)
                         return@launch
                     }
                 val room = try {
                     val options = RoomOptions(e2eeOptions = E2EEOptions(sharedKey = key))
-                    LiveKit.create(appContext = appContext, options = options)
+                    if (telecomRegistered && !usingFallbackAudio) {
+                        // Let Android Core Telecom own OS audio focus & Bluetooth/speaker routing
+                        val overrides = LiveKitOverrides(
+                            audioOptions = AudioOptions(audioHandler = NoAudioHandler()),
+                        )
+                        LiveKit.create(appContext = appContext, options = options, overrides = overrides)
+                    } else {
+                        LiveKit.create(appContext = appContext, options = options)
+                    }
                 } catch (t: Throwable) {
-                    Log.e("ChatCall", "SFrame E2EE initialization failed; refusing unencrypted fallback", t)
+                    Log.e(TAG, "SFrame E2EE initialization failed; refusing unencrypted fallback", t)
                     updateStatus("Couldn't start call")
-                    endCall()
+                    endCall(disconnectCauseCode = DisconnectCause.ERROR)
+                    return@launch
+                }
+                createdRoom = room
+                if (_activeCall.value?.callId != callId) {
+                    room.release()
                     return@launch
                 }
                 liveKitRoom = room
@@ -224,25 +529,26 @@ class TelecomCallManager(context: Context) {
 
                 eventJob = launch {
                     room.events.collect { event ->
+                        if (_activeCall.value?.callId != callId) return@collect
                         when (event) {
                             is RoomEvent.ParticipantConnected -> {
-                                Log.d("ChatCall", "Peer joined: ${event.participant.identity}")
+                                Log.d(TAG, "Peer joined: ${event.participant.identity}")
                                 hadRemotePeer = true
                                 refreshRemoteState(room)
                             }
 
                             is RoomEvent.ParticipantDisconnected -> {
-                                Log.d("ChatCall", "Peer left: ${event.participant.identity}")
+                                Log.d(TAG, "Peer left: ${event.participant.identity}")
                                 val isDirectCall = _activeCall.value?.isDirect == true
                                 if (isDirectCall && hadRemotePeer && room.remoteParticipants.isEmpty()) {
-                                    endCall()
+                                    endCall(disconnectCauseCode = DisconnectCause.REMOTE)
                                 } else {
                                     refreshRemoteState(room)
                                 }
                             }
 
                             is RoomEvent.TrackSubscribed -> {
-                                Log.d("ChatCall", "Subscribed track: ${event.track.kind} from ${event.participant.identity}")
+                                Log.d(TAG, "Subscribed track: ${event.track.kind} from ${event.participant.identity}")
                                 if (event.track is VideoTrack) {
                                     _remoteVideoTrack.value = event.track as VideoTrack
                                 }
@@ -257,18 +563,18 @@ class TelecomCallManager(context: Context) {
                             }
 
                             is RoomEvent.TrackPublished -> {
-                                Log.d("ChatCall", "Remote track published: ${event.publication.kind}")
+                                Log.d(TAG, "Remote track published: ${event.publication.kind}")
                                 refreshRemoteState(room)
                             }
 
                             is RoomEvent.FailedToConnect -> {
-                                Log.e("ChatCall", "LiveKit FailedToConnect: ${event.error.message}")
+                                Log.e(TAG, "LiveKit FailedToConnect: ${event.error.message}")
                                 updateStatus("Connection failed: ${event.error.message}")
                             }
 
                             is RoomEvent.Disconnected -> {
-                                Log.d("ChatCall", "LiveKit Disconnected: ${event.reason}")
-                                endCall()
+                                Log.d(TAG, "LiveKit Disconnected: ${event.reason}")
+                                endCall(disconnectCauseCode = DisconnectCause.REMOTE)
                             }
 
                             else -> Unit
@@ -276,37 +582,56 @@ class TelecomCallManager(context: Context) {
                     }
                 }
 
-                Log.d("ChatCall", "Connecting LiveKit room=$livekitUrl sframe=true")
+                Log.d(TAG, "Connecting LiveKit room=$livekitUrl sframe=true")
                 room.connect(livekitUrl, jwtToken)
-                room.localParticipant.setMicrophoneEnabled(true)
-                if (enableVideo) {
+
+                // Re-verify call is still active after network connect so a quick hangup never leaves
+                // an orphaned room capturing mic/camera in the background.
+                val liveState = _activeCall.value
+                if (liveState == null || liveState.callId != callId) {
+                    cleanupLiveKit(cancelConnect = false)
+                    return@launch
+                }
+
+                val shouldEnableMic = !liveState.isMuted && !liveState.isOnHold
+                room.localParticipant.setMicrophoneEnabled(shouldEnableMic)
+                if (liveState.isVideo && hasCameraPermission()) {
                     room.localParticipant.setCameraEnabled(true)
                     _localVideoTrack.value =
                         room.localParticipant.getTrackPublication(Track.Source.CAMERA)?.track as? VideoTrack
                 }
                 refreshRemoteState(room)
             } catch (e: CancellationException) {
+                if (createdRoom != null && liveKitRoom === createdRoom) {
+                    cleanupLiveKit(cancelConnect = false)
+                }
                 throw e
             } catch (e: Exception) {
-                Log.e("ChatCall", "LiveKit connect failed", e)
-                updateStatus("Call failed: ${e.message ?: "connection error"}")
+                Log.e(TAG, "LiveKit connect failed", e)
+                if (_activeCall.value?.callId == callId) {
+                    updateStatus("Call failed: ${e.message ?: "connection error"}")
+                }
             }
         }
     }
 
     private fun refreshRemoteState(room: Room) {
+        val current = _activeCall.value ?: return
         val count = room.remoteParticipants.size
         if (count > 0) hadRemotePeer = true
         if (_remoteVideoTrack.value == null) {
             _remoteVideoTrack.value = findFirstRemoteVideo(room)
         }
+        val connectedAt = current.connectedSinceMs ?: if (count > 0) System.currentTimeMillis() else null
         val status = when {
+            current.isOnHold -> "On hold"
             count > 1 -> "Connected · $count in call"
             count == 1 -> "Connected"
             else -> "Ringing…"
         }
-        _activeCall.value = _activeCall.value?.copy(
+        _activeCall.value = current.copy(
             remoteParticipantCount = count,
+            connectedSinceMs = connectedAt,
             statusLabel = status,
         )
     }
@@ -325,20 +650,71 @@ class TelecomCallManager(context: Context) {
     }
 
     fun toggleMute() {
-        val nextMuted = !(_activeCall.value?.isMuted ?: false)
-        _activeCall.value = _activeCall.value?.copy(isMuted = nextMuted)
+        val current = _activeCall.value ?: return
+        val nextMuted = !current.isMuted
+        _activeCall.value = current.copy(isMuted = nextMuted)
         scope.launch {
             try {
-                liveKitRoom?.localParticipant?.setMicrophoneEnabled(!nextMuted)
-            } catch (_: Exception) {
+                if (!current.isOnHold) {
+                    liveKitRoom?.localParticipant?.setMicrophoneEnabled(!nextMuted)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "toggleMute failed: ${e.message}")
             }
         }
     }
 
+    fun selectAudioRoute(routeId: String) {
+        val controlScope = activeCallControlScope
+        val target = telecomEndpoints.firstOrNull { it.identifier.toString() == routeId }
+        if (controlScope != null && target != null) {
+            scope.launch {
+                try {
+                    controlScope.requestEndpointChange(target)
+                } catch (e: Exception) {
+                    Log.w(TAG, "requestEndpointChange failed: ${e.message}")
+                }
+            }
+            return
+        }
+        val fallbackOption = _activeCall.value?.availableAudioRoutes?.firstOrNull { it.id == routeId }
+        if (fallbackOption != null) {
+            val isSpeaker = fallbackOption.type == CallAudioRouteType.Speaker
+            _activeCall.value = _activeCall.value?.copy(
+                isSpeakerOn = isSpeaker,
+                activeAudioRoute = fallbackOption,
+            )
+            usingFallbackAudio = true
+            applyFallbackSpeakerphone(isSpeaker)
+        }
+    }
+
     fun toggleSpeaker() {
-        val nextSpeaker = !(_activeCall.value?.isSpeakerOn ?: false)
-        _activeCall.value = _activeCall.value?.copy(isSpeakerOn = nextSpeaker)
-        applySpeakerphone(nextSpeaker)
+        val current = _activeCall.value ?: return
+        val controlScope = activeCallControlScope
+        if (controlScope != null && telecomEndpoints.isNotEmpty()) {
+            val options = telecomEndpoints.map { it.toAudioRouteOption() }
+            val nextOption = CallAudioRoutingLogic.nextSpeakerToggleTarget(
+                current = current.activeAudioRoute,
+                available = options,
+            )
+            val target = telecomEndpoints.firstOrNull { it.identifier.toString() == nextOption?.id }
+            if (target != null) {
+                scope.launch {
+                    try {
+                        controlScope.requestEndpointChange(target)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "requestEndpointChange failed: ${e.message}")
+                    }
+                }
+                return
+            }
+        }
+
+        val nextSpeaker = !current.isSpeakerOn
+        _activeCall.value = current.copy(isSpeakerOn = nextSpeaker)
+        usingFallbackAudio = true
+        applyFallbackSpeakerphone(nextSpeaker)
     }
 
     fun switchCamera() {
@@ -349,11 +725,11 @@ class TelecomCallManager(context: Context) {
                 ?.track as? LocalVideoTrack
             localTrack?.switchCamera()
         } catch (e: Exception) {
-            Log.w("ChatCall", "switchCamera failed: ${e.message}")
+            Log.w(TAG, "switchCamera failed: ${e.message}")
         }
     }
 
-    private fun applySpeakerphone(enable: Boolean) {
+    private fun applyFallbackSpeakerphone(enable: Boolean) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 if (enable) {
@@ -367,35 +743,77 @@ class TelecomCallManager(context: Context) {
                 @Suppress("DEPRECATION")
                 audioManager.isSpeakerphoneOn = enable
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Fallback audio routing failed: ${e.message}")
         }
     }
 
     fun toggleVideo() {
-        val nextVideo = !(_activeCall.value?.isVideo ?: false)
-        _activeCall.value = _activeCall.value?.copy(isVideo = nextVideo)
+        val current = _activeCall.value ?: return
+        val nextVideo = !current.isVideo
+        if (nextVideo && !hasCameraPermission()) {
+            Log.w(TAG, "Refusing to enable video without CAMERA permission")
+            return
+        }
+        val callId = current.callId
         scope.launch {
-            try {
-                val room = liveKitRoom ?: return@launch
-                room.localParticipant.setCameraEnabled(nextVideo)
-                _localVideoTrack.value = if (nextVideo) {
-                    room.localParticipant.getTrackPublication(Track.Source.CAMERA)?.track as? VideoTrack
-                } else {
-                    null
+            val room = liveKitRoom
+            if (room != null) {
+                try {
+                    room.localParticipant.setCameraEnabled(nextVideo)
+                    _localVideoTrack.value = if (nextVideo) {
+                        room.localParticipant.getTrackPublication(Track.Source.CAMERA)?.track as? VideoTrack
+                    } else {
+                        null
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "setCameraEnabled($nextVideo) failed: ${e.message}")
+                    return@launch
                 }
-            } catch (_: Exception) {
+            }
+            if (_activeCall.value?.callId != callId) return@launch
+            _activeCall.value = _activeCall.value?.copy(isVideo = nextVideo)
+            try {
+                activeCallControlScope?.requestCallType(
+                    if (nextVideo) {
+                        CallAttributesCompat.CALL_TYPE_VIDEO_CALL
+                    } else {
+                        CallAttributesCompat.CALL_TYPE_AUDIO_CALL
+                    },
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "requestCallType failed: ${e.message}")
             }
         }
     }
 
-    fun endCall(): ActiveCallUiState? {
+    fun endCall(disconnectCauseCode: Int = DisconnectCause.LOCAL): ActiveCallUiState? {
         val ended = _activeCall.value
         ended?.roomId?.let { recentRingsByRoom.remove(it) }
         stopRingtone()
         cleanupLiveKit()
-        applySpeakerphone(false)
+        signalTelecomDisconnect(disconnectCauseCode, initiatedBySystem = false)
+        if (usingFallbackAudio) {
+            usingFallbackAudio = false
+            applyFallbackSpeakerphone(false)
+        }
         _activeCall.value = null
         return ended
+    }
+
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(appContext, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun signalTelecomDisconnect(causeCode: Int, initiatedBySystem: Boolean) {
+        val signal = telecomDisconnectSignal
+        telecomDisconnectSignal = null
+        signal?.complete(
+            TelecomDisconnectRequest(
+                cause = DisconnectCause(causeCode),
+                initiatedBySystem = initiatedBySystem,
+            ),
+        )
     }
 
     private fun startRingtone() {
@@ -421,7 +839,11 @@ class TelecomCallManager(context: Context) {
         activeRingtone = null
     }
 
-    private fun cleanupLiveKit() {
+    private fun cleanupLiveKit(cancelConnect: Boolean = true) {
+        if (cancelConnect) {
+            connectJob?.cancel()
+            connectJob = null
+        }
         eventJob?.cancel()
         eventJob = null
         hadRemotePeer = false
@@ -436,7 +858,36 @@ class TelecomCallManager(context: Context) {
         liveKitRoom = null
     }
 
+    private fun CallEndpointCompat.toAudioRouteOption(): CallAudioRouteOption {
+        val routeType = when (type) {
+            CallEndpointCompat.TYPE_EARPIECE -> CallAudioRouteType.Earpiece
+            CallEndpointCompat.TYPE_SPEAKER -> CallAudioRouteType.Speaker
+            CallEndpointCompat.TYPE_BLUETOOTH -> CallAudioRouteType.Bluetooth
+            CallEndpointCompat.TYPE_WIRED_HEADSET -> CallAudioRouteType.WiredHeadset
+            else -> CallAudioRouteType.Other
+        }
+        val fallbackLabel = when (routeType) {
+            CallAudioRouteType.Earpiece -> "Phone"
+            CallAudioRouteType.Speaker -> "Speaker"
+            CallAudioRouteType.Bluetooth -> "Bluetooth"
+            CallAudioRouteType.WiredHeadset -> "Headset"
+            CallAudioRouteType.Other -> "Audio"
+        }
+        val rawName = name.toString().trim()
+        val label = if (routeType == CallAudioRouteType.Bluetooth && rawName.isNotEmpty()) {
+            rawName
+        } else {
+            fallbackLabel
+        }
+        return CallAudioRouteOption(
+            id = identifier.toString(),
+            label = label,
+            type = routeType,
+        )
+    }
+
     private companion object {
+        const val TAG = "ChatCall"
         const val RECENT_RING_TTL_MS = 90_000L
         const val RING_TIMEOUT_MS = 45_000L
     }

@@ -19,6 +19,7 @@
 -keep class org.unifiedpush.android.** { *; }
 -keep class dev.chat.app.notifications.MishmishPushService { *; }
 -keep class dev.chat.app.notifications.NotificationActionReceiver { *; }
+-keep class dev.chat.app.calls.OngoingCallService { *; }
 
 # ------------------------------------------------------------------------------
 # LiveKit & WebRTC

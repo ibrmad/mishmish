@@ -36,11 +36,9 @@ class MishmishPushService : PushService() {
     override fun onMessage(message: PushMessage, instance: String) {
         val app = applicationContext as? ChatApplication ?: return
         val appContext = app.applicationContext
+        Log.d(TAG, "Push message received (${message.content.size} bytes, decrypted=${message.decrypted})")
         val rawText = runCatching { String(message.content, Charsets.UTF_8) }.getOrNull().orEmpty()
-        val parsed = parseMatrixPushPayload(rawText) ?: run {
-            Log.d(TAG, "Ignoring non-Matrix push payload (${message.content.size} bytes)")
-            return
-        }
+        val parsed = parseMatrixPushPayload(rawText)
 
         // Acquire the bounded wake lock synchronously before launching onto IO so the CPU cannot
         // suspend between onMessage() returning and coroutine dispatch.
@@ -55,6 +53,12 @@ class MishmishPushService : PushService() {
         app.pushScope.launch {
             try {
                 withTimeout(PUSH_RESOLVE_TIMEOUT_MS) {
+                    if (parsed == null) {
+                        // Bare WebPush wake-up ping: nudge Sliding Sync so live notification
+                        // handlers pick up newly arrived encrypted messages without /v3/sync.
+                        app.repository.wakeSyncForBackground()
+                        return@withTimeout
+                    }
                     val resolved = app.repository.resolvePushNotification(parsed.roomId, parsed.eventId)
                         ?: return@withTimeout
                     if (resolved.kind == PushNotificationKindUi.CallHangup) {
@@ -72,7 +76,7 @@ class MishmishPushService : PushService() {
                     }
                 }
             } catch (_: TimeoutCancellationException) {
-                Log.w(TAG, "Push decryption timed out for ${parsed.roomId}/${parsed.eventId}")
+                Log.w(TAG, "Push handling timed out")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

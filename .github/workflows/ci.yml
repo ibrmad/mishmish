@@ -49,4 +49,4 @@ jobs:
         run: ./scripts/check-android.sh --fast
       - name: Run Android unit tests
         working-directory: android
-        run: ./gradlew :core-rust:testDebugUnitTest :app:testDebugUnitTest --console=plain
+        run: ./gradlew :core-rust:testDebugUnitTest :feature-calls:testDebugUnitTest :app:testDebugUnitTest --console=plain

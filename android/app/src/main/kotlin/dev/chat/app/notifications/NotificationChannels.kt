@@ -10,6 +10,7 @@ import android.media.RingtoneManager
 object NotificationChannels {
     const val CHANNEL_MESSAGES = "mishmish_messages"
     const val CHANNEL_CALLS = "mishmish_calls"
+    const val CHANNEL_ONGOING_CALLS = "mishmish_ongoing_calls"
 
     fun ensureCreated(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -43,7 +44,20 @@ object NotificationChannels {
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
 
+        val ongoingCallsChannel = NotificationChannel(
+            CHANNEL_ONGOING_CALLS,
+            "Active calls",
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            description = "Ongoing voice and video call controls"
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+
         manager.createNotificationChannel(messagesChannel)
         manager.createNotificationChannel(callsChannel)
+        manager.createNotificationChannel(ongoingCallsChannel)
     }
 }

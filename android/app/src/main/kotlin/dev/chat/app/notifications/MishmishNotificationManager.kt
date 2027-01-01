@@ -54,11 +54,14 @@ object MishmishNotificationManager {
     const val ACTION_QUICK_REPLY = "sh.mishmi.app.ACTION_QUICK_REPLY"
     const val ACTION_MARK_READ = "sh.mishmi.app.ACTION_MARK_READ"
     const val ACTION_DECLINE_CALL = "sh.mishmi.app.ACTION_DECLINE_CALL"
+    const val ACTION_END_ACTIVE_CALL = "sh.mishmi.app.ACTION_END_ACTIVE_CALL"
     const val KEY_QUICK_REPLY_TEXT = "key_quick_reply_text"
 
     private const val CALL_NOTIFICATION_OFFSET = 100_000
     private const val MAX_MESSAGES_PER_ROOM = 6
     private const val PENDING_CALL_TTL_MS = 60_000L
+    private const val EVENT_DEDUPE_TTL_MS = 300_000L
+    private const val MAX_DEDUPE_EVENTS = 256
 
     private data class CachedMessage(
         val senderId: String,
@@ -70,6 +73,7 @@ object MishmishNotificationManager {
     private val secureRandom = SecureRandom()
     private val conversationHistory = ConcurrentHashMap<String, MutableList<CachedMessage>>()
     private val pendingCallPayloads = ConcurrentHashMap<String, PendingIncomingCallPayload>()
+    private val recentNotifiedEvents = ConcurrentHashMap<String, Long>()
 
     fun hasNotificationPermission(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -88,6 +92,12 @@ object MishmishNotificationManager {
             return
         }
         if (!hasNotificationPermission(context)) return
+        val dedupeKey = when (payload.kind) {
+            PushNotificationKindUi.VoiceCall, PushNotificationKindUi.VideoCall ->
+                "call:${payload.callId?.takeIf { it.isNotBlank() } ?: payload.eventId}"
+            else -> payload.eventId
+        }
+        if (!markEventNotifiedIfNew(dedupeKey)) return
         NotificationChannels.ensureCreated(context)
         when (payload.kind) {
             PushNotificationKindUi.VoiceCall, PushNotificationKindUi.VideoCall ->
@@ -434,9 +444,18 @@ object MishmishNotificationManager {
     }
 
     fun cancelCallNotification(context: Context, callId: String) {
+        markCallHandled(callId)
         pendingCallPayloads.entries.removeIf { it.value.callId == callId }
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.cancel(callNotificationId(callId))
+    }
+
+    /** Marks a callId as already handled (foreground ring or hangup) so a delayed push won't re-ring. */
+    fun markCallHandled(callId: String) {
+        val clean = callId.trim()
+        if (clean.isNotEmpty()) {
+            markEventNotifiedIfNew("call:$clean")
+        }
     }
 
     /**
@@ -446,8 +465,23 @@ object MishmishNotificationManager {
     fun cancelAll(context: Context) {
         conversationHistory.clear()
         pendingCallPayloads.clear()
+        recentNotifiedEvents.clear()
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.cancelAll()
+    }
+
+    internal fun markEventNotifiedIfNew(
+        eventId: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val clean = eventId.trim()
+        if (clean.isEmpty()) return true
+        recentNotifiedEvents.entries.removeIf { nowMs - it.value > EVENT_DEDUPE_TTL_MS }
+        if (recentNotifiedEvents.size >= MAX_DEDUPE_EVENTS) {
+            val oldestKey = recentNotifiedEvents.minByOrNull { it.value }?.key
+            if (oldestKey != null) recentNotifiedEvents.remove(oldestKey)
+        }
+        return recentNotifiedEvents.putIfAbsent(clean, nowMs) == null
     }
 
     fun sendTestNotification(context: Context) {

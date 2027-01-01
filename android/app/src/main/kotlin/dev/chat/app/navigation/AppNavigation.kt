@@ -206,6 +206,7 @@ fun ChatAppNavigation(
             roomTitle = req.roomTitle,
             isVideo = req.isVideo,
             isDirect = req.isDirect,
+            isOutgoing = req.isOutgoing,
             sframeEnabled = req.sframeKey.isNotBlank(),
         )
         if (req.isOutgoing) {
@@ -213,16 +214,43 @@ fun ChatAppNavigation(
         }
         scope.launch {
             val lkInfo = repository.fetchLiveKitJoinInfo(req.roomId)
+            // Bail out if the user hung up while fetching SFU credentials
+            if (callManager.activeCall.value?.callId != req.callId) return@launch
             if (lkInfo != null) {
                 callManager.connectToLiveKit(
+                    callId = req.callId,
                     livekitUrl = lkInfo.livekitUrl,
                     jwtToken = lkInfo.jwtToken,
-                    enableVideo = req.isVideo,
                     sframeKey = req.sframeKey,
                 )
             } else {
                 callManager.updateStatus("Couldn't connect to call server")
             }
+        }
+    }
+
+    val midCallCameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            if (callManager.activeCall.value?.isVideo == false) {
+                callManager.toggleVideo()
+            }
+        } else {
+            repository.emitNoticeMessage("Camera permission is needed for video")
+        }
+    }
+
+    fun toggleVideoWithPermission() {
+        val current = callManager.activeCall.value ?: return
+        if (!current.isVideo && ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CAMERA,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            midCallCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        } else {
+            callManager.toggleVideo()
         }
     }
 
@@ -350,7 +378,8 @@ fun ChatAppNavigation(
                     callManager = callManager,
                     onToggleMute = callManager::toggleMute,
                     onToggleSpeaker = callManager::toggleSpeaker,
-                    onToggleVideo = callManager::toggleVideo,
+                    onSelectAudioRoute = callManager::selectAudioRoute,
+                    onToggleVideo = ::toggleVideoWithPermission,
                     onSwitchCamera = callManager::switchCamera,
                     onHangUp = {
                         val ended = callManager.endCall()

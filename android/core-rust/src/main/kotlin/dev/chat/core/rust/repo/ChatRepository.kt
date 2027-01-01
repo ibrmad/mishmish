@@ -62,6 +62,8 @@ import uniffi.chat_ffi.FfiCallSignalKind
 import uniffi.chat_ffi.FfiCallSignalListener
 import uniffi.chat_ffi.FfiLiveKitJoinInfo
 import uniffi.chat_ffi.FfiMatrixSession
+import uniffi.chat_ffi.FfiNotificationListener
+import uniffi.chat_ffi.FfiPushNotification
 import uniffi.chat_ffi.FfiPushNotificationKind
 import uniffi.chat_ffi.FfiRoomListListener
 import uniffi.chat_ffi.FfiRoomSummary
@@ -117,6 +119,9 @@ class ChatRepository(context: Context? = null) {
     @Volatile
     private var typingSubscription: FfiSubscription? = null
 
+    @Volatile
+    private var notificationSubscription: FfiSubscription? = null
+
     private val timelineSubscriptions = ConcurrentHashMap<String, FfiSubscription>()
     private val roomObserveJobs = ConcurrentHashMap<String, Job>()
     private val paginatingRooms = ConcurrentHashMap.newKeySet<String>()
@@ -136,6 +141,9 @@ class ChatRepository(context: Context? = null) {
 
     private val _callSignals = MutableSharedFlow<IncomingCallSignalUi>(extraBufferCapacity = 16)
     val callSignals: SharedFlow<IncomingCallSignalUi> = _callSignals.asSharedFlow()
+
+    private val _liveNotifications = MutableSharedFlow<PushNotificationUi>(extraBufferCapacity = 32)
+    val liveNotifications: SharedFlow<PushNotificationUi> = _liveNotifications.asSharedFlow()
 
     private val _folders = MutableStateFlow<ImmutableList<FolderTabUi>>(
         persistentListOf(
@@ -202,6 +210,8 @@ class ChatRepository(context: Context? = null) {
                 ThemeMode.entries.find { it.name == saved }?.let { _themeMode.value = it }
             }
             _mutedRoomIds.value = store.loadMutedRoomIds()
+            val pushEnabled = store.loadPushEnabled()
+            _pushStatus.update { it.copy(enabled = pushEnabled) }
             if (liveSession != null) return@withLock true
             val savedJson = store.loadSessionJson() ?: return@withLock false
             if (_authState.value is AuthState.NeedsLogin) {
@@ -380,6 +390,7 @@ class ChatRepository(context: Context? = null) {
                 if (liveSession !== session || pendingPushEndpoint != cleanEndpoint || !isPushEnabled()) {
                     return@withLock Result.failure(IllegalStateException("Session or push state changed"))
                 }
+                Log.d(TAG, "Registered HTTP pusher via gateway=${Uri.parse(gatewayUrl).host}")
                 secureStore?.savePushEndpoint(cleanEndpoint, gatewayUrl)
                 if (!previousEndpoint.isNullOrBlank() && previousEndpoint != cleanEndpoint) {
                     try {
@@ -441,30 +452,13 @@ class ChatRepository(context: Context? = null) {
         withContext(Dispatchers.IO) {
             if (activeVisibleRoomId == roomId) return@withContext null
             if (!ensureSessionRestoredForBackground()) return@withContext null
+            if (!isPushEnabled()) return@withContext null
             // Check muted rooms after session restore so cold wake-ups have loaded _mutedRoomIds
             if (roomId in _mutedRoomIds.value) return@withContext null
             val session = liveSession ?: return@withContext null
             try {
                 val resolved = session.resolvePushNotification(roomId, eventId) ?: return@withContext null
-                PushNotificationUi(
-                    roomId = resolved.roomId,
-                    eventId = resolved.eventId,
-                    roomName = resolved.roomName,
-                    senderId = resolved.senderId,
-                    senderName = resolved.senderName,
-                    body = resolved.body,
-                    isDirect = resolved.isDirect,
-                    kind = when (resolved.kind) {
-                        FfiPushNotificationKind.MESSAGE -> PushNotificationKindUi.Message
-                        FfiPushNotificationKind.INVITE -> PushNotificationKindUi.Invite
-                        FfiPushNotificationKind.VOICE_CALL -> PushNotificationKindUi.VoiceCall
-                        FfiPushNotificationKind.VIDEO_CALL -> PushNotificationKindUi.VideoCall
-                        FfiPushNotificationKind.CALL_HANGUP -> PushNotificationKindUi.CallHangup
-                    },
-                    callId = resolved.callId,
-                    sframeKey = resolved.sframeKey,
-                    timestampMs = resolved.timestampMs,
-                )
+                resolved.toUi()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -472,6 +466,44 @@ class ChatRepository(context: Context? = null) {
                 null
             }
         }
+
+    /**
+     * Nudges the MSC4186 Sliding Sync service on a bare WebPush wake-up ping without invoking
+     * legacy `/v3/sync` (which would contend with `EncryptionSyncService` to-device delivery).
+     */
+    suspend fun wakeSyncForBackground() = withContext(Dispatchers.IO) {
+        if (!ensureSessionRestoredForBackground()) return@withContext
+        if (!isPushEnabled()) return@withContext
+        val session = liveSession ?: return@withContext
+        try {
+            session.startBackgroundSync()
+            kotlinx.coroutines.delay(2_500L)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "wakeSyncForBackground failed: ${e.message}")
+        }
+    }
+
+    private fun FfiPushNotification.toUi(): PushNotificationUi = PushNotificationUi(
+        roomId = roomId,
+        eventId = eventId,
+        roomName = roomName,
+        senderId = senderId,
+        senderName = senderName,
+        body = body,
+        isDirect = isDirect,
+        kind = when (kind) {
+            FfiPushNotificationKind.MESSAGE -> PushNotificationKindUi.Message
+            FfiPushNotificationKind.INVITE -> PushNotificationKindUi.Invite
+            FfiPushNotificationKind.VOICE_CALL -> PushNotificationKindUi.VoiceCall
+            FfiPushNotificationKind.VIDEO_CALL -> PushNotificationKindUi.VideoCall
+            FfiPushNotificationKind.CALL_HANGUP -> PushNotificationKindUi.CallHangup
+        },
+        callId = callId,
+        sframeKey = sframeKey,
+        timestampMs = timestampMs,
+    )
 
     suspend fun sendCallHangupFromNotification(roomId: String, callId: String) =
         withContext(Dispatchers.IO) {
@@ -629,6 +661,8 @@ class ChatRepository(context: Context? = null) {
         callSignalSubscription = null
         typingSubscription?.cancel()
         typingSubscription = null
+        notificationSubscription?.cancel()
+        notificationSubscription = null
         roomObserveJobs.values.forEach { it.cancel() }
         roomObserveJobs.clear()
         timelineSubscriptions.values.forEach { it.cancel() }
@@ -760,6 +794,17 @@ class ChatRepository(context: Context? = null) {
                             isDirect = event.isDirect,
                         ),
                     )
+                }
+            },
+        )
+
+        notificationSubscription?.cancel()
+        notificationSubscription = session.subscribeNotifications(
+            object : FfiNotificationListener {
+                override fun onNotification(notification: FfiPushNotification) {
+                    if (activeVisibleRoomId == notification.roomId) return
+                    if (notification.roomId in _mutedRoomIds.value) return
+                    _liveNotifications.tryEmit(notification.toUi())
                 }
             },
         )

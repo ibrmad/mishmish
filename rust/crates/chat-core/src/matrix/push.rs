@@ -1,9 +1,11 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use matrix_sdk::Room;
 use matrix_sdk::deserialized_responses::TimelineEventKind;
 use matrix_sdk::ruma::api::client::push::{PusherIds, PusherInit, PusherKind};
-use matrix_sdk::ruma::events::room::message::MessageType;
+use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation};
+use matrix_sdk::ruma::events::sticker::OriginalSyncStickerEvent;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::push::{HttpPusherData, PushFormat};
 use matrix_sdk::ruma::{EventId, RoomId};
@@ -11,6 +13,7 @@ use matrix_sdk_ui::notification_client::{
     NotificationClient, NotificationClientTimeouts, NotificationEvent, NotificationItem,
     NotificationProcessSetup, NotificationStatus, RawNotificationEvent,
 };
+use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::error::{ChatError, ChatResult};
@@ -19,6 +22,9 @@ use super::{LiveMatrixSession, build_http_client, normalize_homeserver_url};
 
 const CALL_SIGNAL_EVENT_TYPE: &str = "dev.chat.call.signal";
 const MAX_CALL_SIGNAL_AGE_MS: u64 = 60_000;
+const MAX_LIVE_NOTIFICATION_AGE_MS: u64 = 120_000;
+const DEFAULT_UNIFIEDPUSH_MATRIX_GATEWAY: &str =
+    "https://matrix.gateway.unifiedpush.org/_matrix/push/v1/notify";
 
 /// Kind of decrypted push notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +205,169 @@ impl LiveMatrixSession {
             | NotificationStatus::EventNotFound => Ok(None),
         }
     }
+
+    /// Subscribes to live decrypted incoming messages and stickers arriving over Sliding Sync so
+    /// native notifications fire immediately even while the app is running without a `UnifiedPush`
+    /// distributor (deduplicated by `event_id` on the client side).
+    pub fn subscribe_incoming_notifications<F>(&self, on_notification: F) -> JoinHandle<()>
+    where
+        F: Fn(PushNotificationEvent) + Send + Sync + 'static,
+    {
+        let client = self.client.clone();
+        let own_user_id = self.client.user_id().map(ToString::to_string);
+        let callback = Arc::new(on_notification);
+
+        let msg_handler = {
+            let own_uid = own_user_id.clone();
+            let cb = Arc::clone(&callback);
+            client.add_event_handler(move |ev: OriginalSyncRoomMessageEvent, room: Room| {
+                let own = own_uid.clone();
+                let cb = Arc::clone(&cb);
+                async move {
+                    if own.as_deref() == Some(ev.sender.as_str()) {
+                        return;
+                    }
+                    // Ignore message edits (`m.replace`) so editing a message does not re-notify
+                    if matches!(ev.content.relates_to, Some(Relation::Replacement(_))) {
+                        return;
+                    }
+                    let ev_ts_ms = u64::from(ev.origin_server_ts.get());
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                    if now_ms > 0 && now_ms.saturating_sub(ev_ts_ms) > MAX_LIVE_NOTIFICATION_AGE_MS {
+                        return;
+                    }
+                    let body = format_message_type_body(&ev.content.msgtype);
+                    let notif = build_live_notification_event(
+                        &room,
+                        ev.event_id.as_str(),
+                        ev.sender.as_str(),
+                        body,
+                        i64::try_from(ev_ts_ms).unwrap_or(0),
+                    )
+                    .await;
+                    cb(notif);
+                }
+            })
+        };
+
+        let sticker_handler = {
+            let own_uid = own_user_id;
+            let cb = Arc::clone(&callback);
+            client.add_event_handler(move |ev: OriginalSyncStickerEvent, room: Room| {
+                let own = own_uid.clone();
+                let cb = Arc::clone(&cb);
+                async move {
+                    if own.as_deref() == Some(ev.sender.as_str()) {
+                        return;
+                    }
+                    // Ignore message edits (`m.replace`) so editing a message does not re-notify
+                    if matches!(ev.content.relates_to, Some(Relation::Replacement(_))) {
+                        return;
+                    }
+                    let ev_ts_ms = u64::from(ev.origin_server_ts.get());
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                    if now_ms > 0 && now_ms.saturating_sub(ev_ts_ms) > MAX_LIVE_NOTIFICATION_AGE_MS {
+                        return;
+                    }
+                    let notif = build_live_notification_event(
+                        &room,
+                        ev.event_id.as_str(),
+                        ev.sender.as_str(),
+                        "Sent a sticker".to_string(),
+                        i64::try_from(ev_ts_ms).unwrap_or(0),
+                    )
+                    .await;
+                    cb(notif);
+                }
+            })
+        };
+
+        // Construct guard before spawning so aborting before the first Tokio poll still cleans up
+        let guard = NotificationHandlerGuard {
+            client: self.client.clone(),
+            handles: vec![msg_handler, sticker_handler],
+        };
+        self.rt_handle.spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        })
+    }
+}
+
+struct NotificationHandlerGuard {
+    client: matrix_sdk::Client,
+    handles: Vec<matrix_sdk::event_handler::EventHandlerHandle>,
+}
+
+impl Drop for NotificationHandlerGuard {
+    fn drop(&mut self) {
+        for h in self.handles.drain(..) {
+            self.client.remove_event_handler(h);
+        }
+    }
+}
+
+async fn build_live_notification_event(
+    room: &Room,
+    event_id: &str,
+    sender_id: &str,
+    body: String,
+    timestamp_ms: i64,
+) -> PushNotificationEvent {
+    let sender_display_name = matrix_sdk::ruma::UserId::parse(sender_id)
+        .ok()
+        .map(|uid| async move {
+            room.get_member_no_sync(&uid)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|m| m.display_name().map(ToString::to_string))
+        });
+    let resolved_member_name = match sender_display_name {
+        Some(fut) => fut.await,
+        None => None,
+    };
+    let sender_name = resolve_sender_name(resolved_member_name.as_deref(), sender_id);
+    let room_name = room
+        .display_name()
+        .await
+        .ok()
+        .map(|n| n.to_string())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sender_name.clone());
+    let is_direct = room.is_direct().await.unwrap_or(false);
+
+    PushNotificationEvent {
+        room_id: room.room_id().to_string(),
+        event_id: event_id.to_string(),
+        room_name,
+        sender_id: sender_id.to_string(),
+        sender_name,
+        body,
+        is_direct,
+        kind: PushNotificationKind::Message,
+        call_id: None,
+        sframe_key: None,
+        timestamp_ms,
+    }
+}
+
+fn format_message_type_body(msgtype: &MessageType) -> String {
+    match msgtype {
+        MessageType::Text(t) => t.body.clone(),
+        MessageType::Notice(n) => n.body.clone(),
+        MessageType::Emote(e) => format!("* {}", e.body),
+        MessageType::Image(_) => "Sent a photo".to_string(),
+        MessageType::Video(_) => "Sent a video".to_string(),
+        MessageType::Audio(_) => "Sent a voice message".to_string(),
+        MessageType::File(f) => format!("Sent a file: {}", f.body),
+        _ => "New message".to_string(),
+    }
 }
 
 /// Derives the standard `UnifiedPush` Matrix Push Gateway URL candidate from an endpoint URL.
@@ -213,13 +382,18 @@ fn unifiedpush_gateway_candidate(endpoint: &Url) -> Option<String> {
 }
 
 /// Probes `<origin>/_matrix/push/v1/notify` for `UnifiedPush` Matrix gateway discovery
-/// (`{"unifiedpush": {"gateway": "matrix"}}`). Falls back to the raw endpoint URL.
+/// (`{"unifiedpush": {"gateway": "matrix"}}`).
+///
+/// When the distributor's origin does not host a built-in Matrix Push Gateway (for example Sunup
+/// backed by Mozilla Autopush `updates.push.services.mozilla.com`), falls back to the standard
+/// `UnifiedPush` Matrix Push Gateway (`matrix.gateway.unifiedpush.org`) so `WebPush` endpoints
+/// receive properly formatted `TTL` headers instead of raw Matrix JSON.
 async fn discover_unifiedpush_gateway(endpoint: &Url) -> String {
-    let fallback = endpoint.as_str().to_string();
     if endpoint.path().ends_with("/_matrix/push/v1/notify") {
-        return fallback;
+        return endpoint.as_str().to_string();
     }
 
+    let fallback = default_gateway_for_endpoint(endpoint);
     let Some(candidate) = unifiedpush_gateway_candidate(endpoint) else {
         return fallback;
     };
@@ -242,6 +416,14 @@ async fn discover_unifiedpush_gateway(endpoint: &Url) -> String {
     }
 
     fallback
+}
+
+fn default_gateway_for_endpoint(endpoint: &Url) -> String {
+    if endpoint.path().ends_with("/_matrix/push/v1/notify") {
+        endpoint.as_str().to_string()
+    } else {
+        DEFAULT_UNIFIEDPUSH_MATRIX_GATEWAY.to_string()
+    }
 }
 
 fn resolve_sender_name(display_name: Option<&str>, sender_id: &str) -> String {
@@ -339,16 +521,7 @@ fn extract_timeline_notification_body(
         match msg_like {
             AnySyncMessageLikeEvent::RoomMessage(room_msg) => {
                 let orig = room_msg.as_original()?;
-                return Some(match &orig.content.msgtype {
-                    MessageType::Text(t) => t.body.clone(),
-                    MessageType::Notice(n) => n.body.clone(),
-                    MessageType::Emote(e) => format!("* {}", e.body),
-                    MessageType::Image(_) => "Sent a photo".to_string(),
-                    MessageType::Video(_) => "Sent a video".to_string(),
-                    MessageType::Audio(_) => "Sent a voice message".to_string(),
-                    MessageType::File(f) => format!("Sent a file: {}", f.body),
-                    _ => "New message".to_string(),
-                });
+                return Some(format_message_type_body(&orig.content.msgtype));
             }
             AnySyncMessageLikeEvent::Sticker(_) => return Some("Sent a sticker".to_string()),
             AnySyncMessageLikeEvent::RoomEncrypted(_) => return Some("New message".to_string()),
@@ -492,6 +665,14 @@ mod tests {
         assert_eq!(
             custom_port.as_ref().and_then(unifiedpush_gateway_candidate),
             Some("https://push.mishmi.sh:8443/_matrix/push/v1/notify".to_string())
+        );
+
+        // Sunup / Mozilla Autopush endpoints have no built-in Matrix gateway and must fall back
+        // to the UnifiedPush Matrix Push Gateway rather than posting raw Matrix JSON to Mozilla.
+        let sunup = Url::parse("https://updates.push.services.mozilla.com/wpush/v2/abc123").ok();
+        assert_eq!(
+            sunup.as_ref().map(default_gateway_for_endpoint),
+            Some(DEFAULT_UNIFIEDPUSH_MATRIX_GATEWAY.to_string())
         );
     }
 

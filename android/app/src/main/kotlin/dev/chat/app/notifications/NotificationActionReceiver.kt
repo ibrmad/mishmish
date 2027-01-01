@@ -104,6 +104,16 @@ class NotificationActionReceiver : BroadcastReceiver() {
                                 repository.sendCallHangupFromNotification(roomId, callId)
                             }
                         }
+
+                        MishmishNotificationManager.ACTION_END_ACTIVE_CALL -> {
+                            val ended = withContext(Dispatchers.Main.immediate) {
+                                app.telecomCallManager.endCall()
+                            }
+                            if (ended != null) {
+                                MishmishNotificationManager.cancelCallNotification(appContext, ended.callId)
+                                repository.sendCallHangupFromNotification(ended.roomId, ended.callId)
+                            }
+                        }
                     }
                 }
             } catch (_: TimeoutCancellationException) {

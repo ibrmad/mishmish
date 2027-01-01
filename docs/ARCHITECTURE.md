@@ -16,7 +16,7 @@ Mishmish splits protocol logic and UI cleanly across a shared Rust core (`rust/`
 │   ├── feature-auth/       # Welcome, homeserver discovery, sign-in, invite-code signup
 │   ├── feature-roomlist/   # Chats, folder filters, global search, calls list, settings & key backup
 │   ├── feature-timeline/   # Chat timeline, composer, replies, reactions, voice notes, stickers, media viewer
-│   └── feature-calls/      # Foreground LiveKit SFrame voice/video calls & incoming call ringing
+│   └── feature-calls/      # LiveKit SFrame voice/video calls, Core Telecom audio routing & incoming ringing
 ├── server/                 # Tuwunel + LiveKit + lk-jwt-service + Caddy + R2 backups
 ├── scripts/                # Portable Android Rust cross-compilation & 16 KB alignment check
 └── docs/                   # Architecture, design tokens, and brand SVG assets
@@ -37,12 +37,11 @@ Mishmish splits protocol logic and UI cleanly across a shared Rust core (`rust/`
 - **UI & Performance:** Jetpack Compose (`minSdk 29`, `targetSdk 37`), edge-to-edge insets, `@Immutable` UI models with `kotlinx.collections.immutable`, custom draw-phase spring feedback, and 16 KB ELF page-aligned `arm64-v8a` native libraries.
 - **Secure Storage (`SecureSessionStore.kt`):** Encrypts the persisted session JSON, SQLite store passphrase, recovery key, and muted room list using AES-256-GCM backed by Android Keystore. Sign-out wipes both encrypted preferences and local cache/store directories.
 - **Media & Audio:** Coil 3 with a custom `MatrixMediaFetcher` backed by Rust's decrypted media cache, SHA-256 bounded video thumbnail cache (50 MB LRU), and a shared Media3 `ExoPlayer` for voice notes and inline video playback.
-- **Calls (`feature-calls`):** Exchanges Matrix OpenID tokens with `lk-jwt-service` for LiveKit room JWTs, then connects with fail-closed SFrame E2EE (`E2EEOptions`). Missing or invalid SFrame keys abort the call rather than falling back to unencrypted media.
+- **Calls (`feature-calls` + `OngoingCallService`):** Exchanges Matrix OpenID tokens with `lk-jwt-service` for LiveKit room JWTs, then connects with fail-closed SFrame E2EE (`E2EEOptions`). Missing or invalid SFrame keys abort the call rather than falling back to unencrypted media. Active calls register with Android Core Telecom (`CallsManager.addCall`) for OS audio routing (Bluetooth, headset, speaker, earpiece) and GSM call interruption handling, backed by an Android 14+ `phoneCall|microphone|camera` foreground service with a persistent `CallStyle` notification.
 
 ## Known Gaps & Roadmap
 
 - **Push Notifications:** UnifiedPush (`event_id_only` Matrix pushers + `NotificationClient` decryption + Android `MessagingStyle` quick-reply & `CallStyle` alerts) is implemented; FCM via Sygnal is on the roadmap.
-- **Background Call Lifecycle:** Full `androidx.core:core-telecom` (`CallsManager.addCall`) and `ForegroundService` (`microphone`/`camera`) integration so calls survive screen lock and app switching.
 - **Call Key Rotation & Verification:** Per-participant MatrixRTC SFrame key rotation (currently exchanged via Megolm-encrypted room events) and interactive emoji/QR cross-signing verification.
 - **Animated Vector Stickers:** Wiring a native Lottie/ThorVG renderer to the existing `.tgs` Rust decoder.
 - **iOS Client:** Native SwiftUI frontend reusing `chat-core` and `chat-ffi`.

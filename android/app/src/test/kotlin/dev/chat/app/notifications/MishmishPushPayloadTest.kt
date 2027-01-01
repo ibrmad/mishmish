@@ -90,4 +90,14 @@ class MishmishPushPayloadTest {
         assertNull(MishmishNotificationManager.consumePendingCallNonce(expiredNonce, nowMs = now + 65_000L))
         assertFalse(expiredNonce.isBlank())
     }
+
+    @Test
+    fun deduplicatesRepeatedEventNotificationsWithinTtl() {
+        val t0 = 1_700_000_000_000L
+        val eventId = "${'$'}dedupe_evt_1"
+        assertTrue(MishmishNotificationManager.markEventNotifiedIfNew(eventId, nowMs = t0))
+        assertFalse(MishmishNotificationManager.markEventNotifiedIfNew(eventId, nowMs = t0 + 10_000L))
+        // Allowed again after TTL expires
+        assertTrue(MishmishNotificationManager.markEventNotifiedIfNew(eventId, nowMs = t0 + 305_000L))
+    }
 }

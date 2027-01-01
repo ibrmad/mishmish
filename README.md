@@ -1,6 +1,6 @@
 # Mishmish
 
-> **Status: Alpha (Under Active Development).** Mishmish is still under development, has not undergone a security audit, and is missing some daily-driver features (such as background push notifications). Expect breaking changes.
+> **Status: Alpha (Under Active Development).** Mishmish is still under development, has not undergone an independent security audit, and is still missing some daily-driver features (such as interactive device verification and FCM push). Expect breaking changes.
 
 A native Android Matrix 2.0 messenger backed by a shared Rust core (`matrix-sdk 0.21` + UniFFI) and a self-hosted Matrix server stack (`mishmi.sh`).
 
@@ -79,7 +79,7 @@ See [server/README.md](server/README.md) for production deployment (Tuwunel + Li
 Mishmish is in **alpha** and has not had an independent security audit. Known gaps in progress:
 
 - **Push notifications:** UnifiedPush (`event_id_only` + `MessagingStyle` quick-reply + `CallStyle` incoming calls) is implemented; install a UnifiedPush distributor such as ntfy or Sunup for background wake-ups. FCM via Sygnal is still on the roadmap.
-- **Background call lifecycle:** Foreground voice/video calls work over LiveKit with fail-closed SFrame E2EE, while Android `core-telecom` and foreground-service background protection are still in progress.
+- **Background call lifecycle:** Voice and video calls use LiveKit with fail-closed SFrame E2EE, Android Core Telecom (`CallsManager.addCall`) for OS audio routing and hold/disconnect sync, and an Android 14+ foreground call service (`phoneCall|microphone|camera`) with ongoing `CallStyle` controls.
 - **Verification & call key rotation:** Chat key backup/restore works in Settings; interactive emoji/QR device verification and per-participant MatrixRTC SFrame key rotation are on the roadmap.
 
 ## License

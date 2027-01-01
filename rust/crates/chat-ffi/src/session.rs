@@ -4,8 +4,8 @@ use std::sync::Arc;
 use chat_core::matrix::LiveMatrixSession;
 
 use crate::listeners::{
-    FfiCallSignalListener, FfiRoomListListener, FfiSubscription, FfiSyncStateListener,
-    FfiTimelineListener, FfiTypingListener,
+    FfiCallSignalListener, FfiNotificationListener, FfiRoomListListener, FfiSubscription,
+    FfiSyncStateListener, FfiTimelineListener, FfiTypingListener,
 };
 use crate::types::{
     FfiChatError, FfiDirectoryUser, FfiHomeserverInfo, FfiLiveKitJoinInfo, FfiPushNotification,
@@ -465,6 +465,16 @@ impl FfiMatrixSession {
     ) -> Arc<FfiSubscription> {
         let handle = self.inner.subscribe_call_signals(move |event| {
             listener.on_call_signal(event.into());
+        });
+        FfiSubscription::new(handle)
+    }
+
+    pub fn subscribe_notifications(
+        &self,
+        listener: Arc<dyn FfiNotificationListener>,
+    ) -> Arc<FfiSubscription> {
+        let handle = self.inner.subscribe_incoming_notifications(move |notif| {
+            listener.on_notification(notif.into());
         });
         FfiSubscription::new(handle)
     }

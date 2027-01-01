@@ -16,25 +16,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import com.adamglin.PhosphorIcons
-import com.adamglin.phosphoricons.Fill
-import com.adamglin.phosphoricons.Regular
-import com.adamglin.phosphoricons.fill.Lock
-import com.adamglin.phosphoricons.fill.Microphone
-import com.adamglin.phosphoricons.fill.MicrophoneSlash
-import com.adamglin.phosphoricons.fill.PhoneDisconnect
-import com.adamglin.phosphoricons.fill.SpeakerHigh
-import com.adamglin.phosphoricons.fill.VideoCamera
-import com.adamglin.phosphoricons.fill.VideoCameraSlash
-import com.adamglin.phosphoricons.regular.CameraRotate
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,9 +38,25 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.adamglin.PhosphorIcons
+import com.adamglin.phosphoricons.Fill
+import com.adamglin.phosphoricons.Regular
+import com.adamglin.phosphoricons.fill.Bluetooth
+import com.adamglin.phosphoricons.fill.Check
+import com.adamglin.phosphoricons.fill.Headphones
+import com.adamglin.phosphoricons.fill.Lock
+import com.adamglin.phosphoricons.fill.Microphone
+import com.adamglin.phosphoricons.fill.MicrophoneSlash
+import com.adamglin.phosphoricons.fill.Phone
+import com.adamglin.phosphoricons.fill.PhoneDisconnect
+import com.adamglin.phosphoricons.fill.SpeakerHigh
+import com.adamglin.phosphoricons.fill.VideoCamera
+import com.adamglin.phosphoricons.fill.VideoCameraSlash
+import com.adamglin.phosphoricons.regular.CameraRotate
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.tabular
@@ -53,6 +64,7 @@ import dev.chat.core.design.components.tactileClickable
 import io.livekit.android.renderer.TextureViewRenderer
 import io.livekit.android.room.Room
 import io.livekit.android.room.track.VideoTrack
+import kotlinx.coroutines.delay
 import livekit.org.webrtc.RendererCommon
 
 private val CallStageTop = Color(0xFF1F1A17)
@@ -70,6 +82,7 @@ fun CallOverlayScreen(
     callManager: TelecomCallManager,
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit,
+    onSelectAudioRoute: (String) -> Unit,
     onToggleVideo: () -> Unit,
     onSwitchCamera: () -> Unit,
     onHangUp: () -> Unit,
@@ -78,6 +91,64 @@ fun CallOverlayScreen(
     val remoteVideo by callManager.remoteVideoTrack.collectAsStateWithLifecycle()
     val localVideo by callManager.localVideoTrack.collectAsStateWithLifecycle()
     val room by callManager.roomState.collectAsStateWithLifecycle()
+    var showAudioPicker by remember { mutableStateOf(false) }
+
+    var elapsedMs by remember(callState.callId, callState.connectedSinceMs) {
+        mutableLongStateOf(
+            callState.connectedSinceMs?.let { (System.currentTimeMillis() - it).coerceAtLeast(0L) } ?: 0L,
+        )
+    }
+    LaunchedEffect(callState.callId, callState.connectedSinceMs) {
+        val startedAt = callState.connectedSinceMs ?: return@LaunchedEffect
+        while (true) {
+            elapsedMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
+            delay(1_000L)
+        }
+    }
+
+    val statusSubtitle = remember(callState.statusLabel, callState.connectedSinceMs, elapsedMs, callState.isOnHold) {
+        when {
+            callState.isOnHold -> "On hold"
+            callState.connectedSinceMs != null -> {
+                val timer = CallAudioRoutingLogic.formatDuration(elapsedMs)
+                if (callState.remoteParticipantCount > 1) {
+                    "$timer · ${callState.remoteParticipantCount} in call"
+                } else {
+                    timer
+                }
+            }
+            else -> callState.statusLabel
+        }
+    }
+
+    val activeRoute = callState.activeAudioRoute
+    val hasMultipleRoutes = callState.availableAudioRoutes.size > 2
+    val audioIcon = if (hasMultipleRoutes) {
+        when (activeRoute?.type) {
+            CallAudioRouteType.Bluetooth -> PhosphorIcons.Fill.Bluetooth
+            CallAudioRouteType.WiredHeadset -> PhosphorIcons.Fill.Headphones
+            CallAudioRouteType.Earpiece -> PhosphorIcons.Fill.Phone
+            else -> PhosphorIcons.Fill.SpeakerHigh
+        }
+    } else {
+        PhosphorIcons.Fill.SpeakerHigh
+    }
+    val audioLabel = if (hasMultipleRoutes) {
+        when (activeRoute?.type) {
+            CallAudioRouteType.Bluetooth -> activeRoute.label.take(10)
+            CallAudioRouteType.WiredHeadset -> "Headset"
+            CallAudioRouteType.Speaker -> "Speaker"
+            CallAudioRouteType.Earpiece -> "Phone"
+            else -> "Audio"
+        }
+    } else {
+        "Speaker"
+    }
+    val audioButtonActive = if (hasMultipleRoutes) {
+        activeRoute?.type != CallAudioRouteType.Earpiece
+    } else {
+        callState.isSpeakerOn
+    }
 
     Box(
         modifier = modifier
@@ -171,10 +242,12 @@ fun CallOverlayScreen(
                 color = CallWarmWhite,
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = callState.statusLabel,
+                text = statusSubtitle,
                 color = CallWarmMuted,
                 style = MaterialTheme.typography.bodyMedium.tabular(),
             )
@@ -200,12 +273,68 @@ fun CallOverlayScreen(
                         active = callState.isMuted,
                         onClick = onToggleMute,
                     )
-                    CallControlButton(
-                        icon = PhosphorIcons.Fill.SpeakerHigh,
-                        label = "Speaker",
-                        active = callState.isSpeakerOn,
-                        onClick = onToggleSpeaker,
-                    )
+                    Box {
+                        CallControlButton(
+                            icon = audioIcon,
+                            label = audioLabel,
+                            active = audioButtonActive,
+                            onClick = {
+                                if (callState.availableAudioRoutes.size > 2) {
+                                    showAudioPicker = true
+                                } else {
+                                    onToggleSpeaker()
+                                }
+                            },
+                        )
+                        DropdownMenu(
+                            expanded = showAudioPicker,
+                            onDismissRequest = { showAudioPicker = false },
+                            containerColor = CallDockSurface,
+                        ) {
+                            callState.availableAudioRoutes.forEach { route ->
+                                val isSelected = route.id == activeRoute?.id
+                                val routeIcon = when (route.type) {
+                                    CallAudioRouteType.Bluetooth -> PhosphorIcons.Fill.Bluetooth
+                                    CallAudioRouteType.WiredHeadset -> PhosphorIcons.Fill.Headphones
+                                    CallAudioRouteType.Speaker -> PhosphorIcons.Fill.SpeakerHigh
+                                    else -> PhosphorIcons.Fill.Phone
+                                }
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = route.label,
+                                            color = CallWarmWhite,
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = routeIcon,
+                                            contentDescription = null,
+                                            tint = if (isSelected) CallSage else CallWarmMuted,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    },
+                                    trailingIcon = if (isSelected) {
+                                        {
+                                            Icon(
+                                                imageVector = PhosphorIcons.Fill.Check,
+                                                contentDescription = "Selected",
+                                                tint = CallSage,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onClick = {
+                                        showAudioPicker = false
+                                        onSelectAudioRoute(route.id)
+                                    },
+                                )
+                            }
+                        }
+                    }
                     CallControlButton(
                         icon = if (callState.isVideo) PhosphorIcons.Fill.VideoCamera else PhosphorIcons.Fill.VideoCameraSlash,
                         label = "Video",
@@ -314,6 +443,8 @@ private fun CallControlButton(
             text = label,
             color = CallWarmMuted,
             style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

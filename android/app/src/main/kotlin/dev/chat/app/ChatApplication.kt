@@ -1,7 +1,9 @@
 package dev.chat.app
 
+import android.app.Activity
 import android.app.Application
 import android.os.Build
+import android.os.Bundle
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
@@ -10,10 +12,13 @@ import coil3.disk.directory
 import coil3.gif.AnimatedImageDecoder
 import coil3.memory.MemoryCache
 import coil3.request.crossfade
+import dev.chat.app.calls.OngoingCallService
 import dev.chat.app.notifications.MishmishNotificationManager
 import dev.chat.app.notifications.NotificationChannels
 import dev.chat.app.notifications.UnifiedPushController
 import dev.chat.core.rust.media.MatrixMediaFetcher
+import dev.chat.core.rust.model.PushNotificationKindUi
+import dev.chat.core.rust.model.PushNotificationUi
 import dev.chat.core.rust.repo.AuthState
 import dev.chat.core.rust.repo.ChatRepository
 import dev.chat.feature.calls.TelecomCallManager
@@ -22,6 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 class ChatApplication : Application(), SingletonImageLoader.Factory {
 
@@ -36,17 +42,64 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
     lateinit var telecomCallManager: TelecomCallManager
         private set
 
+    @Volatile
+    private var ongoingCallServiceStarted = false
+
+    private val startedActivities = AtomicInteger(0)
+
+    val isAppInForeground: Boolean
+        get() = startedActivities.get() > 0
+
+    fun ensureOngoingCallServiceIfActive() {
+        if (telecomCallManager.activeCall.value != null && !ongoingCallServiceStarted) {
+            ongoingCallServiceStarted = OngoingCallService.start(this)
+        }
+    }
+
+    fun onOngoingCallServiceStopped() {
+        ongoingCallServiceStarted = false
+    }
+
     override fun onCreate() {
         super.onCreate()
+        registerActivityLifecycleCallbacks(
+            object : ActivityLifecycleCallbacks {
+                override fun onActivityStarted(activity: Activity) {
+                    startedActivities.incrementAndGet()
+                }
+                override fun onActivityStopped(activity: Activity) {
+                    startedActivities.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
+                }
+                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+                override fun onActivityResumed(activity: Activity) = Unit
+                override fun onActivityPaused(activity: Activity) = Unit
+                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+                override fun onActivityDestroyed(activity: Activity) = Unit
+            },
+        )
         NotificationChannels.ensureCreated(this)
         repository = ChatRepository(this)
         telecomCallManager = TelecomCallManager(this).apply {
+            onSystemCallEnded = { roomId, callId ->
+                repository.sendCallHangup(roomId, callId)
+            }
             try {
                 registerAppWithTelecom()
             } catch (_: SecurityException) {
                 // Telecom registration may require runtime permissions on some OEM builds
             } catch (_: UnsupportedOperationException) {
                 // Emulator images without telecom feature
+            }
+        }
+        // Keep OngoingCallService synchronized with active VoIP call lifecycle
+        appScope.launch {
+            telecomCallManager.activeCall.collect { active ->
+                if (active != null && !ongoingCallServiceStarted) {
+                    ongoingCallServiceStarted = OngoingCallService.start(this@ChatApplication)
+                } else if (active == null && ongoingCallServiceStarted) {
+                    ongoingCallServiceStarted = false
+                    OngoingCallService.stop(this@ChatApplication)
+                }
             }
         }
         // Sync UnifiedPush distributor registration when signed in, and clear notifications/push on sign-out
@@ -61,6 +114,8 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                     is AuthState.NeedsLogin -> {
                         if (wasLive) {
                             wasLive = false
+                            telecomCallManager.dismissIncomingCall()
+                            telecomCallManager.endCall()
                             MishmishNotificationManager.cancelAll(this@ChatApplication)
                             UnifiedPushController.unregisterOnSignOut(this@ChatApplication)
                         }
@@ -69,13 +124,53 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                 }
             }
         }
+        // Post native Android MessagingStyle notifications for live incoming messages while running
+        // (deduplicated by eventId with UnifiedPush so messages never double-notify).
+        appScope.launch {
+            repository.liveNotifications.collect { notif ->
+                if (!repository.pushStatus.value.enabled) return@collect
+                MishmishNotificationManager.showNotification(this@ChatApplication, notif)
+            }
+        }
         // Route real-time Megolm-encrypted incoming Matrix call signals directly to TelecomCallManager
         appScope.launch {
             repository.callSignals.collect { signal ->
                 if (!signal.isRing) {
                     MishmishNotificationManager.cancelCallNotification(this@ChatApplication, signal.callId)
+                    telecomCallManager.onIncomingCallSignal(signal, playRingtone = false)
+                } else if (isAppInForeground) {
+                    // Foreground incoming call overlay owns ringing; mark handled so delayed push won't duplicate
+                    MishmishNotificationManager.markCallHandled(signal.callId)
+                    telecomCallManager.onIncomingCallSignal(signal, playRingtone = true)
+                } else {
+                    val canAlertInBackground = repository.pushStatus.value.enabled &&
+                        signal.roomId !in repository.mutedRoomIds.value &&
+                        telecomCallManager.activeCall.value == null &&
+                        telecomCallManager.incomingCall.value == null &&
+                        MishmishNotificationManager.hasNotificationPermission(this@ChatApplication)
+                    if (canAlertInBackground) {
+                        MishmishNotificationManager.showNotification(
+                            this@ChatApplication,
+                            PushNotificationUi(
+                                roomId = signal.roomId,
+                                eventId = "live_call_${signal.callId}",
+                                roomName = signal.roomName,
+                                senderId = signal.callerId,
+                                senderName = signal.callerName,
+                                body = if (signal.isVideo) "Incoming video call" else "Incoming voice call",
+                                isDirect = signal.isDirect,
+                                kind = if (signal.isVideo) PushNotificationKindUi.VideoCall else PushNotificationKindUi.VoiceCall,
+                                callId = signal.callId,
+                                sframeKey = signal.sframeKey,
+                                timestampMs = System.currentTimeMillis(),
+                            ),
+                        )
+                        // CHANNEL_CALLS notification plays the ringtone; don't double-ring in TelecomCallManager
+                        telecomCallManager.onIncomingCallSignal(signal, playRingtone = false)
+                    } else {
+                        telecomCallManager.onIncomingCallSignal(signal, playRingtone = false)
+                    }
                 }
-                telecomCallManager.onIncomingCallSignal(signal)
             }
         }
     }

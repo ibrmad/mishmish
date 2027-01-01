@@ -67,7 +67,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        (application as ChatApplication).repository.ensureSyncActive()
+        val app = application as ChatApplication
+        app.repository.ensureSyncActive()
+        app.ensureOngoingCallServiceIfActive()
     }
 
     override fun onUserLeaveHint() {
