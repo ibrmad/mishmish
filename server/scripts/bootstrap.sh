@@ -8,9 +8,9 @@ GEN_DIR="${SERVER_DIR}/generated"
 
 if [[ ! -f "${ENV_FILE}" ]]; then
   cp "${SERVER_DIR}/.env.example" "${ENV_FILE}"
-  chmod 600 "${ENV_FILE}"
   echo "Created ${ENV_FILE} from .env.example."
 fi
+chmod 600 "${ENV_FILE}"
 
 gen_secret() {
   openssl rand -hex 32
@@ -117,14 +117,18 @@ export CADDY_WELL_KNOWN_BLOCK
 # Optional invite-code self-signup (safe by default: disabled unless TUWUNEL_REGISTRATION_TOKEN is non-empty)
 if [[ -n "${TUWUNEL_REGISTRATION_TOKEN:-}" ]]; then
   read -r -d '' TUWUNEL_REGISTRATION_CONFIG <<EOF || true
-# Token-gated self-signup enabled (only users with this invite code can register)
+# Token-gated self-signup enabled (only users with this invite code can register).
+# grant_admin_to_first_user is disabled so an invite registrant can never become admin;
+# provision the operator admin explicitly via ./scripts/create-user.sh <user> --admin.
 enable = true
 token = "${TUWUNEL_REGISTRATION_TOKEN}"
+grant_admin_to_first_user = false
 EOF
-  SIGNUP_STATUS="invite-code self-signup enabled (TUWUNEL_REGISTRATION_TOKEN set)"
+  SIGNUP_STATUS="invite-code self-signup enabled (TUWUNEL_REGISTRATION_TOKEN set; first-user auto-admin disabled)"
 else
   TUWUNEL_REGISTRATION_CONFIG="# Public self-signup disabled (set TUWUNEL_REGISTRATION_TOKEN in .env to enable invite-only signup)
-enable = false"
+enable = false
+grant_admin_to_first_user = true"
   SIGNUP_STATUS="disabled (admin-only via ./scripts/create-user.sh)"
 fi
 export TUWUNEL_REGISTRATION_CONFIG

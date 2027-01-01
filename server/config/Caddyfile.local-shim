@@ -1,8 +1,0 @@
-https://localhost:8448 {
-    tls internal
-    reverse_proxy synapse:8008
-}
-
-http://127.0.0.1:7880 {
-    reverse_proxy livekit:7880
-}

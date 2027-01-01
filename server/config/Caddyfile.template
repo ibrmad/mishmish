@@ -16,8 +16,9 @@ ${CADDY_WELL_KNOWN_BLOCK}
 ${MATRIX_HOST}, ${MATRIX_HOST}:8448 {
     import security_headers
 
-    # Block unauthenticated Synapse-compat version disclosure endpoint
-    handle /_synapse/admin/v1/server_version {
+    # Block all Synapse-compat admin routes from the public internet
+    # (operator provisioning via ./scripts/create-user.sh reaches Tuwunel directly on the internal network)
+    handle /_synapse/admin/* {
         respond 404
     }
 

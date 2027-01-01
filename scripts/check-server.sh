@@ -32,6 +32,8 @@ if os.path.exists(caddy_tpl):
     text = open(caddy_tpl, encoding="utf-8").read()
     if re.search(r"handle_path\s+/_matrix/", text):
         errors.append("Caddyfile.template uses handle_path on /_matrix/* (strips prefix); use handle instead")
+    if "handle /_synapse/admin/*" not in text:
+        errors.append("Caddyfile.template must block public /_synapse/admin/* routes")
 
 livekit_tpl = os.path.join(server_dir, "config/livekit.yaml.template")
 if os.path.exists(livekit_tpl):
@@ -70,9 +72,12 @@ print("OK: Caddy, LiveKit, Compose pins, and portable IP invariants clean")
 PY
 
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 && [[ -f "${SERVER_DIR}/docker-compose.yml" ]]; then
-  echo "=== [server] Validating docker-compose.yml syntax ==="
+  echo "=== [server] Validating docker-compose.yml & dev override syntax ==="
   docker compose --env-file "${SERVER_DIR}/.env.example" -f "${SERVER_DIR}/docker-compose.yml" config >/dev/null
-  echo "OK: docker-compose.yml config valid"
+  if [[ -f "${SERVER_DIR}/docker-compose.dev.yml" ]]; then
+    docker compose --env-file "${SERVER_DIR}/.env.example" -f "${SERVER_DIR}/docker-compose.yml" -f "${SERVER_DIR}/docker-compose.dev.yml" config >/dev/null
+  fi
+  echo "OK: docker-compose.yml and dev override configs valid"
 fi
 
 echo "=== [server] All Server checks passed ==="

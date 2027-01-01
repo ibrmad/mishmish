@@ -56,8 +56,23 @@ if [[ -z "${TUWUNEL_REGISTRATION_SHARED_SECRET:-}" || "${TUWUNEL_REGISTRATION_SH
 fi
 
 if [[ -z "${BASE_URL}" ]]; then
-  : "${MATRIX_HOST:=matrix.${MATRIX_DOMAIN}}"
-  BASE_URL="https://${MATRIX_HOST}"
+  # Caddy blocks /_synapse/admin/* publicly. Prefer local loopback (dev) or the running
+  # Tuwunel container's internal Docker bridge IP (Linux VPS).
+  if curl -fsS --max-time 2 http://127.0.0.1:8008/_matrix/client/versions >/dev/null 2>&1; then
+    BASE_URL="http://127.0.0.1:8008"
+  elif command -v docker >/dev/null 2>&1; then
+    CONTAINER_ID="$(cd "${SERVER_DIR}" && docker compose ps -q tuwunel 2>/dev/null | head -n 1 || true)"
+    if [[ -n "${CONTAINER_ID}" ]]; then
+      CONTAINER_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "${CONTAINER_ID}" 2>/dev/null | awk 'NF{print; exit}' || true)"
+      if [[ -n "${CONTAINER_IP}" ]]; then
+        BASE_URL="http://${CONTAINER_IP}:8008"
+      fi
+    fi
+  fi
+fi
+if [[ -z "${BASE_URL}" ]]; then
+  echo "ERROR: Could not reach local Tuwunel on 127.0.0.1:8008 or Docker bridge. Start Tuwunel or pass --url." >&2
+  exit 1
 fi
 BASE_URL="${BASE_URL%/}"
 
@@ -76,7 +91,7 @@ if [[ "${PASSWORD}" != "${PASSWORD_CONFIRM}" ]]; then
 fi
 
 python3 - "${BASE_URL}" "${USERNAME}" "${IS_ADMIN}" <<'PY' 3<<EOF
-import hashlib, hmac, json, os, sys, urllib.error, urllib.parse, urllib.request
+import hashlib, hmac, ipaddress, json, os, sys, urllib.error, urllib.parse, urllib.request
 
 base_url, username, is_admin_str = sys.argv[1:4]
 is_admin = is_admin_str == "true"
@@ -91,8 +106,16 @@ password, secret = lines[0], lines[1]
 endpoint = f"{base_url}/_synapse/admin/v1/register"
 parsed = urllib.parse.urlparse(base_url)
 headers = {"Accept": "application/json"}
-# Only set X-Forwarded-For when bypassing Caddy directly against loopback in local dev/smoke tests
-if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+# Set X-Forwarded-For when connecting directly to Tuwunel on loopback or Docker bridge (bypassing Caddy)
+host = parsed.hostname or ""
+is_local_or_private = host == "localhost"
+if not is_local_or_private:
+    try:
+        ip = ipaddress.ip_address(host)
+        is_local_or_private = ip.is_loopback or ip.is_private
+    except ValueError:
+        pass
+if is_local_or_private:
     headers["X-Forwarded-For"] = "127.0.0.1"
 
 try:

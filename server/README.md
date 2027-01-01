@@ -4,7 +4,7 @@ Single-VPS Docker Compose stack for Mishmish:
 
 - **Tuwunel (`v2.1.1`):** Rust Matrix homeserver with embedded RocksDB (~50-200 MB RAM), Simplified Sliding Sync (`MSC4186`), Authenticated Media (`MSC3916`), MatrixRTC (`MSC4140`/`MSC4143`/`MSC4354`/`MSC4502`), and online `SIGUSR2` RocksDB snapshots.
 - **LiveKit (`v1.14.1`) + `lk-jwt-service`:** SFrame E2EE voice/video calls with `room.auto_create: false`, ICE over UDP/TCP, and embedded STUN/TURN.
-- **Caddy (`2-alpine`):** Automatic Let's Encrypt HTTPS, HTTP/3, `.well-known` delegation, WebSocket proxying, and hardened security headers.
+- **Caddy (`2.11.9-alpine`):** Automatic Let's Encrypt HTTPS, HTTP/3, `.well-known` delegation, WebSocket proxying, and hardened security headers.
 - **Sygnal (`--profile push`, optional):** FCM v1 push gateway reserved for background notifications.
 
 ## 1. VPS Prep & Firewall
@@ -89,9 +89,11 @@ curl -fsS https://yourdomain.com/.well-known/matrix/server
 
 ## Local Development
 
+Pure-Rust local stack (`Tuwunel + LiveKit + lk-jwt-service`, bound strictly to `127.0.0.1`):
+
 ```bash
 cd server
-docker compose -f docker-compose.local.yml up -d
+./scripts/start-local-dev.sh
 adb reverse tcp:8008 tcp:8008
 adb reverse tcp:7880 tcp:7880
 adb reverse tcp:8082 tcp:8082

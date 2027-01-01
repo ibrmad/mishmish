@@ -1,17 +1,30 @@
 # Local Development Override for the Rust Tuwunel Stack (no public domain / Let's Encrypt needed)
-# Usage: docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+# Usage: ./scripts/start-local-dev.sh
+#   (or: docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d)
 # Pair with: adb reverse tcp:8008 tcp:8008 && adb reverse tcp:7880 tcp:7880 && adb reverse tcp:8082 tcp:8082
 
 services:
   tuwunel:
+    environment:
+      # Local dev runs without Caddy TLS proxy; use direct peer IP and loopback well-known URLs
+      TUWUNEL_HTTP__IP_SOURCE: "connect_info"
+      TUWUNEL_WELL_KNOWN__CLIENT: "http://127.0.0.1:8008"
+      TUWUNEL_WELL_KNOWN__LIVEKIT_URL: "http://127.0.0.1:8082"
+      TUWUNEL_FEDERATION__ENABLE: "false"
     ports:
       - "127.0.0.1:8008:8008"
 
   livekit:
-    ports:
-      - "127.0.0.1:7880:7880"
+    # Bind node IP to loopback so local adb-reverse WebRTC calls work offline without STUN WAN discovery
+    command: ["--config", "/etc/livekit.yaml", "--node-ip=127.0.0.1"]
+    # Override base public WebRTC ports so local dev never exposes LiveKit onto LAN interfaces
+    ports: !override
+      - "127.0.0.1:7880:7880/tcp"
+      - "127.0.0.1:7881:7881/tcp"
 
   lk-jwt-service:
+    environment:
+      LIVEKIT_URL: "ws://127.0.0.1:7880"
     ports:
       - "127.0.0.1:8082:8080"
 

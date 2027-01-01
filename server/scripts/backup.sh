@@ -79,7 +79,8 @@ if [[ "${SKIP_SNAPSHOT}" != "true" ]]; then
     done
 
     if [[ "${READY}" != "true" ]]; then
-      echo "WARNING: Timed out waiting for new RocksDB backup ID. Check 'docker compose logs --tail 30 tuwunel'." >&2
+      echo "ERROR: Timed out waiting for new RocksDB backup ID; refusing to upload a stale snapshot. Check 'docker compose logs --tail 30 tuwunel'." >&2
+      exit 1
     fi
   else
     echo "INFO: Tuwunel container not running locally; skipping SIGUSR2 trigger."
