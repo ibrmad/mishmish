@@ -6,7 +6,7 @@ import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -44,6 +43,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -59,16 +61,14 @@ import com.adamglin.phosphoricons.regular.CaretRight
 import com.adamglin.phosphoricons.regular.Copy
 import com.adamglin.phosphoricons.regular.Info
 import com.adamglin.phosphoricons.regular.MagnifyingGlass
-import com.adamglin.phosphoricons.regular.Moon
 import com.adamglin.phosphoricons.regular.PaperPlaneTilt
 import com.adamglin.phosphoricons.regular.PencilSimple
 import com.adamglin.phosphoricons.regular.SignOut
-import com.adamglin.phosphoricons.regular.Sun
 import com.adamglin.phosphoricons.regular.Trash
-import dev.chat.core.design.components.IconMedallion
+import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.TactileAvatar
-import dev.chat.core.design.components.TactileCard
 import dev.chat.core.design.components.TactileFeedback
+import dev.chat.core.design.components.chatMotionSpec
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -169,383 +169,294 @@ internal fun SettingsDestinationContent(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 132.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(top = 14.dp, bottom = 128.dp),
     ) {
-        item {
+        item(key = "settings_title") {
             Text(
                 text = "Settings",
                 style = MaterialTheme.typography.headlineLarge,
                 color = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier.padding(horizontal = 4.dp),
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
             )
         }
 
-        // Profile Hero Card
-        item {
-            TactileCard(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TactileAvatar(
-                        seedKey = identityLabel,
-                        displayName = displayHandleName,
-                        avatarModel = matrixAvatarRequest(ownProfile?.avatarMxc, sizePx = 220),
-                        size = 58.dp,
+        // Full-bleed Profile Header (no outer card box)
+        item(key = "profile_header") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 8.dp, top = 10.dp, bottom = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TactileAvatar(
+                    seedKey = identityLabel,
+                    displayName = displayHandleName,
+                    avatarModel = matrixAvatarRequest(ownProfile?.avatarMxc, sizePx = 240),
+                    size = 62.dp,
+                )
+                Spacer(Modifier.width(14.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = displayHandleName,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = displayHandleName,
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = identityLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(5.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val statusDotColor = when (syncStatus) {
+                            SyncStatusUi.Connected -> palette.onlineGreen
+                            SyncStatusUi.Offline, is SyncStatusUi.Error -> palette.warning
+                            SyncStatusUi.Idle -> palette.secondaryText
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(statusDotColor),
                         )
                         Text(
-                            text = identityLabel,
-                            style = MaterialTheme.typography.bodySmall,
+                            text = buildString {
+                                append(syncLabel)
+                                append(" · $roomCount $chatNoun")
+                                if (mutedCount > 0) append(" · $mutedCount muted")
+                            },
+                            style = MaterialTheme.typography.labelSmall.tabular(),
                             color = palette.secondaryText,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Spacer(Modifier.height(5.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            val statusDotColor = when (syncStatus) {
-                                SyncStatusUi.Connected -> palette.onlineGreen
-                                SyncStatusUi.Offline, is SyncStatusUi.Error -> palette.warning
-                                SyncStatusUi.Idle -> palette.secondaryText
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(statusDotColor),
-                            )
-                            Text(
-                                text = syncLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = palette.secondaryText,
-                            )
-                        }
-                    }
-                    if (authState is AuthState.Live) {
-                        IconMedallion(
-                            icon = PhosphorIcons.Regular.PencilSimple,
-                            contentDescription = "Edit profile",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            containerColor = palette.subtleSurface,
-                            visualSize = 38.dp,
-                            iconSize = 18.dp,
-                            onClick = { showEditProfileDialog = true },
-                        )
-                        IconMedallion(
-                            icon = PhosphorIcons.Regular.Copy,
-                            contentDescription = "Copy Matrix handle",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            containerColor = palette.subtleSurface,
-                            visualSize = 38.dp,
-                            iconSize = 18.dp,
-                            onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("Mishmish handle", identityLabel))
-                                repository.emitNoticeMessage("Copied $identityLabel")
-                            },
-                        )
                     }
                 }
-                HorizontalDivider(color = palette.divider, thickness = 1.dp)
+                if (authState is AuthState.Live) {
+                    SettingsActionIcon(
+                        icon = PhosphorIcons.Regular.PencilSimple,
+                        contentDescription = "Edit profile",
+                        onClick = { showEditProfileDialog = true },
+                    )
+                    SettingsActionIcon(
+                        icon = PhosphorIcons.Regular.Copy,
+                        contentDescription = "Copy handle",
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("Mishmish handle", identityLabel))
+                            repository.emitNoticeMessage("Copied $identityLabel")
+                        },
+                    )
+                }
+            }
+            SettingsSectionDivider()
+        }
+
+        // Appearance (Sleek unboxed segmented switcher)
+        item(key = "appearance_section") {
+            SettingsSectionLabel("Appearance")
+            Surface(
+                shape = CircleShape,
+                color = palette.subtleSurface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Text(
-                        text = "Chats",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.secondaryText,
-                    )
-                    Text(
-                        text = buildString {
-                            append("$roomCount $chatNoun")
-                            if (mutedCount > 0) append(" · $mutedCount muted")
-                        },
-                        style = MaterialTheme.typography.labelLarge.tabular(),
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                }
-            }
-        }
-
-        // Appearance Card (Live System / Light / Dark switcher)
-        item {
-            SettingsSectionLabel("Appearance")
-            Spacer(Modifier.height(6.dp))
-            TactileCard(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        IconMedallion(
-                            icon = if (palette.isDark) PhosphorIcons.Regular.Moon else PhosphorIcons.Regular.Sun,
-                            contentDescription = null,
-                            tint = palette.accentContent,
-                            containerColor = palette.accentSoft,
-                            visualSize = 38.dp,
-                            iconSize = 19.dp,
+                    ThemeMode.entries.forEach { mode ->
+                        val selected = mode == themeMode
+                        val activeBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
+                        val activeInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
+                        val pillBg by animateColorAsState(
+                            targetValue = if (selected) activeBg else Color.Transparent,
+                            animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+                            label = "theme_pill_bg",
                         )
-                        Column {
-                            Text(
-                                text = "Theme",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            Text(
-                                text = if (palette.isDark) "Dark" else "Light",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.secondaryText,
-                            )
-                        }
-                    }
-
-                    Surface(
-                        shape = CircleShape,
-                        color = palette.subtleSurface,
-                        border = BorderStroke(1.dp, palette.cardBorder.copy(alpha = 0.65f)),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
+                        val pillInk by animateColorAsState(
+                            targetValue = if (selected) activeInk else palette.secondaryText,
+                            animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+                            label = "theme_pill_ink",
+                        )
+                        Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .clip(CircleShape)
+                                .background(pillBg)
+                                .tactileClickable(
+                                    onClick = { repository.setThemeMode(mode) },
+                                    role = Role.Tab,
+                                    feedback = TactileFeedback.Tap,
+                                    pressedScale = 0.95f,
+                                )
+                                .semantics { this.selected = selected },
+                            contentAlignment = Alignment.Center,
                         ) {
-                            ThemeMode.entries.forEach { mode ->
-                                val selected = mode == themeMode
-                                val activeBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
-                                val activeInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 48.dp)
-                                        .clip(CircleShape)
-                                        .background(if (selected) activeBg else Color.Transparent)
-                                        .tactileClickable(
-                                            onClick = { repository.setThemeMode(mode) },
-                                            feedback = TactileFeedback.Tap,
-                                            pressedScale = 0.95f,
-                                        ),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = mode.label,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                        color = if (selected) activeInk else palette.secondaryText,
-                                    )
-                                }
-                            }
+                            Text(
+                                text = mode.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = pillInk,
+                            )
                         }
                     }
                 }
             }
+            Spacer(Modifier.height(10.dp))
+            SettingsSectionDivider()
         }
 
-        // Notifications Card (UnifiedPush + Android notification permission + test trigger)
-        item {
+        // Notifications
+        item(key = "notifications_section") {
             SettingsSectionLabel("Notifications")
-            Spacer(Modifier.height(6.dp))
-            TactileCard(modifier = Modifier.fillMaxWidth()) {
-                val pushBadge = when {
-                    !hasNotificationPermission -> "Allow"
-                    pushStatus.registered -> "Active"
-                    authState !is AuthState.Live -> "Preview"
-                    else -> "Setup"
-                }
-                val pushBadgeColor = when {
-                    !hasNotificationPermission -> palette.accentContent
-                    pushStatus.registered -> palette.onlineGreen
-                    else -> palette.secondaryText
-                }
-                val pushSubtitle = when {
-                    !hasNotificationPermission -> "Allow Android notifications for new messages and calls"
-                    authState !is AuthState.Live -> "Sign in to receive background alerts"
-                    else -> pushStatus.statusDetail
-                }
-                SettingsRowItem(
-                    icon = PhosphorIcons.Regular.Bell,
-                    iconTint = if (pushStatus.registered && hasNotificationPermission) palette.onlineGreen else palette.accentContent,
-                    iconBg = if (pushStatus.registered && hasNotificationPermission) palette.onlineSoft else palette.accentSoft,
-                    title = "Background push",
-                    subtitle = pushSubtitle,
-                    trailingLabel = pushBadge,
-                    trailingColor = pushBadgeColor,
-                    onClick = onConfigureNotifications,
-                )
-                HorizontalDivider(
-                    color = palette.divider,
-                    thickness = 1.dp,
-                    modifier = Modifier.padding(start = 66.dp, end = 16.dp),
-                )
-                SettingsRowItem(
-                    icon = PhosphorIcons.Regular.PaperPlaneTilt,
-                    iconTint = MaterialTheme.colorScheme.onSurface,
-                    iconBg = palette.subtleSurface,
-                    title = "Send test notification",
-                    subtitle = "Preview message alerts and quick reply",
-                    onClick = onSendTestNotification,
-                )
+            val pushBadge = when {
+                !hasNotificationPermission -> "Allow"
+                pushStatus.registered -> "Active"
+                authState !is AuthState.Live -> "Preview"
+                else -> "Setup"
             }
+            val pushBadgeColor = when {
+                !hasNotificationPermission -> palette.accentContent
+                pushStatus.registered -> palette.onlineGreen
+                else -> palette.secondaryText
+            }
+            val pushSubtitle = when {
+                !hasNotificationPermission -> "Allow Android notifications for new messages and calls"
+                authState !is AuthState.Live -> "Sign in to receive background alerts"
+                else -> pushStatus.statusDetail
+            }
+            SettingsRowItem(
+                icon = PhosphorIcons.Regular.Bell,
+                iconTint = if (pushStatus.registered && hasNotificationPermission) palette.onlineGreen else palette.accentContent,
+                title = "Background push",
+                subtitle = pushSubtitle,
+                trailingLabel = pushBadge,
+                trailingColor = pushBadgeColor,
+                onClick = onConfigureNotifications,
+            )
+            SettingsInsetDivider()
+            SettingsRowItem(
+                icon = PhosphorIcons.Regular.PaperPlaneTilt,
+                iconTint = palette.secondaryText,
+                title = "Send test notification",
+                subtitle = "Preview message alerts and quick reply",
+                onClick = onSendTestNotification,
+            )
+            SettingsSectionDivider()
         }
 
-        // Privacy & Security Card (Device Verification + Key Backup + RAM Search)
-        item {
+        // Privacy & Security
+        item(key = "privacy_section") {
             SettingsSectionLabel("Privacy & security")
-            Spacer(Modifier.height(6.dp))
-            TactileCard(modifier = Modifier.fillMaxWidth()) {
-                val isDeviceVerified = deviceVerificationState == "Verified"
-                val verifyBadge = when {
-                    authState !is AuthState.Live -> "Preview"
-                    isDeviceVerified -> "Verified"
-                    deviceVerificationState == "Unverified" -> "Verify"
-                    else -> "Check"
-                }
-                val verifySubtitle = when {
-                    authState !is AuthState.Live -> "Sign in to verify your devices"
-                    isDeviceVerified -> "This phone is trusted across your account"
-                    else -> "Match emojis with another signed-in device"
-                }
-                SettingsRowItem(
-                    icon = PhosphorIcons.Fill.Check,
-                    iconTint = if (isDeviceVerified) palette.onlineGreen else palette.accentContent,
-                    iconBg = if (isDeviceVerified) palette.onlineSoft else palette.accentSoft,
-                    title = "Device verification",
-                    subtitle = verifySubtitle,
-                    trailingLabel = verifyBadge,
-                    trailingColor = if (isDeviceVerified) palette.onlineGreen else palette.accentContent,
-                    onClick = if (authState is AuthState.Live && !isDeviceVerified) {
-                        { repository.startSelfVerification() }
-                    } else {
-                        null
-                    },
-                )
-                HorizontalDivider(
-                    color = palette.divider,
-                    thickness = 1.dp,
-                    modifier = Modifier.padding(start = 66.dp, end = 16.dp),
-                )
-                SettingsRowItem(
-                    icon = PhosphorIcons.Fill.Lock,
-                    iconTint = if (recoveryState == "Enabled") palette.onlineGreen else palette.accentContent,
-                    iconBg = if (recoveryState == "Enabled") palette.onlineSoft else palette.accentSoft,
-                    title = "Chat key backup",
-                    subtitle = "Keep older messages readable on new phones",
-                    trailingLabel = backupStatusLabel,
-                    trailingColor = backupStatusColor,
-                    onClick = if (authState is AuthState.Live) {
-                        {
-                            recoveryState = repository.getE2eeRecoveryState()
-                            showKeyBackupDialog = true
-                        }
-                    } else {
-                        null
-                    },
-                )
-                HorizontalDivider(
-                    color = palette.divider,
-                    thickness = 1.dp,
-                    modifier = Modifier.padding(start = 66.dp, end = 16.dp),
-                )
-                SettingsRowItem(
-                    icon = PhosphorIcons.Regular.MagnifyingGlass,
-                    iconTint = MaterialTheme.colorScheme.onSurface,
-                    iconBg = palette.subtleSurface,
-                    title = "Message search",
-                    subtitle = "Stored in memory only, never saved to disk",
-                    trailingLabel = "Private",
-                    trailingColor = palette.onlineGreen,
-                    onClick = null,
-                )
+            val isDeviceVerified = deviceVerificationState == "Verified"
+            val verifyBadge = when {
+                authState !is AuthState.Live -> "Preview"
+                isDeviceVerified -> "Verified"
+                deviceVerificationState == "Unverified" -> "Verify"
+                else -> "Check"
             }
+            val verifySubtitle = when {
+                authState !is AuthState.Live -> "Sign in to verify your devices"
+                isDeviceVerified -> "This phone is trusted across your account"
+                else -> "Match emojis with another signed-in device"
+            }
+            SettingsRowItem(
+                icon = PhosphorIcons.Fill.Check,
+                iconTint = if (isDeviceVerified) palette.onlineGreen else palette.accentContent,
+                title = "Device verification",
+                subtitle = verifySubtitle,
+                trailingLabel = verifyBadge,
+                trailingColor = if (isDeviceVerified) palette.onlineGreen else palette.accentContent,
+                onClick = if (authState is AuthState.Live && !isDeviceVerified) {
+                    { repository.startSelfVerification() }
+                } else {
+                    null
+                },
+            )
+            SettingsInsetDivider()
+            SettingsRowItem(
+                icon = PhosphorIcons.Fill.Lock,
+                iconTint = if (recoveryState == "Enabled") palette.onlineGreen else palette.accentContent,
+                title = "Chat key backup",
+                subtitle = "Keep older messages readable on new phones",
+                trailingLabel = backupStatusLabel,
+                trailingColor = backupStatusColor,
+                onClick = if (authState is AuthState.Live) {
+                    {
+                        recoveryState = repository.getE2eeRecoveryState()
+                        showKeyBackupDialog = true
+                    }
+                } else {
+                    null
+                },
+            )
+            SettingsInsetDivider()
+            SettingsRowItem(
+                icon = PhosphorIcons.Regular.MagnifyingGlass,
+                iconTint = palette.secondaryText,
+                title = "Message search",
+                subtitle = "Stored in memory only, never saved to disk",
+                trailingLabel = "Private",
+                trailingColor = palette.onlineGreen,
+                onClick = null,
+            )
+            SettingsSectionDivider()
         }
 
-        // Storage & Cache Card (Real Cache Size + One-Tap Clear)
-        item {
-            SettingsSectionLabel("Storage")
-            Spacer(Modifier.height(6.dp))
-            TactileCard(modifier = Modifier.fillMaxWidth()) {
-                SettingsRowItem(
-                    icon = PhosphorIcons.Regular.Trash,
-                    iconTint = MaterialTheme.colorScheme.onSurface,
-                    iconBg = palette.subtleSurface,
-                    title = "Storage & cache",
-                    subtitle = "Cached photos, videos, and stickers",
-                    trailingLabel = formatByteSize(cacheBytes),
-                    trailingColor = palette.accentContent,
-                    onClick = { showClearCacheDialog = true },
-                )
-            }
-        }
-
-        // Connection, About & Account Actions Card
-        item {
-            SettingsSectionLabel("Account")
-            Spacer(Modifier.height(6.dp))
-            TactileCard(modifier = Modifier.fillMaxWidth()) {
-                SettingsRowItem(
-                    icon = PhosphorIcons.Regular.ArrowsClockwise,
-                    iconTint = MaterialTheme.colorScheme.onSurface,
-                    iconBg = palette.subtleSurface,
-                    title = "Reconnect",
-                    subtitle = "Sync messages now",
-                    onClick = {
-                        onRetrySync()
-                        repository.emitNoticeMessage("Reconnecting…")
-                    },
-                )
-                HorizontalDivider(
-                    color = palette.divider,
-                    thickness = 1.dp,
-                    modifier = Modifier.padding(start = 66.dp, end = 16.dp),
-                )
-                SettingsRowItem(
-                    icon = PhosphorIcons.Regular.Info,
-                    iconTint = MaterialTheme.colorScheme.onSurface,
-                    iconBg = palette.subtleSurface,
-                    title = "About Mishmish",
-                    subtitle = "mishmi.sh · v0.1.0",
-                    onClick = { showAboutDialog = true },
-                )
-                HorizontalDivider(
-                    color = palette.divider,
-                    thickness = 1.dp,
-                    modifier = Modifier.padding(start = 66.dp, end = 16.dp),
-                )
-                SettingsRowItem(
-                    icon = PhosphorIcons.Regular.SignOut,
-                    iconTint = palette.destructive,
-                    iconBg = palette.destructiveSoft,
-                    title = "Sign out",
-                    titleColor = palette.destructive,
-                    subtitle = "Removes your session and local keys from this phone",
-                    showChevron = false,
-                    onClick = onRequestSignOut,
-                )
-            }
+        // Storage & Account
+        item(key = "storage_and_account_section") {
+            SettingsSectionLabel("Storage & account")
+            SettingsRowItem(
+                icon = PhosphorIcons.Regular.Trash,
+                iconTint = palette.secondaryText,
+                title = "Storage & cache",
+                subtitle = "Cached photos, videos, and stickers",
+                trailingLabel = formatByteSize(cacheBytes),
+                trailingColor = palette.accentContent,
+                onClick = { showClearCacheDialog = true },
+            )
+            SettingsInsetDivider()
+            SettingsRowItem(
+                icon = PhosphorIcons.Regular.ArrowsClockwise,
+                iconTint = palette.secondaryText,
+                title = "Reconnect",
+                subtitle = "Sync messages now",
+                onClick = {
+                    onRetrySync()
+                    repository.emitNoticeMessage("Reconnecting…")
+                },
+            )
+            SettingsInsetDivider()
+            SettingsRowItem(
+                icon = PhosphorIcons.Regular.Info,
+                iconTint = palette.secondaryText,
+                title = "About Mishmish",
+                subtitle = "mishmi.sh · v0.1.0",
+                onClick = { showAboutDialog = true },
+            )
+            SettingsInsetDivider()
+            SettingsRowItem(
+                icon = PhosphorIcons.Regular.SignOut,
+                iconTint = palette.destructive,
+                title = "Sign out",
+                titleColor = palette.destructive,
+                subtitle = "Removes your session and local keys from this phone",
+                showChevron = false,
+                onClick = onRequestSignOut,
+            )
         }
     }
 
@@ -611,13 +522,55 @@ internal fun SettingsDestinationContent(
 }
 
 @Composable
+private fun SettingsActionIcon(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .tactileClickable(onClick = onClick, pressedScale = 0.88f),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+@Composable
 private fun SettingsSectionLabel(text: String) {
     val palette = LocalChatPalette.current
     Text(
         text = text,
-        style = MaterialTheme.typography.labelLarge,
-        color = palette.secondaryText,
-        modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 6.dp),
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = palette.accentContent,
+        modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 6.dp),
+    )
+}
+
+@Composable
+private fun SettingsInsetDivider() {
+    val palette = LocalChatPalette.current
+    HorizontalDivider(
+        color = palette.divider.copy(alpha = 0.72f),
+        thickness = 0.5.dp,
+        modifier = Modifier.padding(start = 56.dp, end = 20.dp),
+    )
+}
+
+@Composable
+private fun SettingsSectionDivider() {
+    val palette = LocalChatPalette.current
+    HorizontalDivider(
+        color = palette.divider.copy(alpha = 0.85f),
+        thickness = 0.5.dp,
     )
 }
 
@@ -625,7 +578,6 @@ private fun SettingsSectionLabel(text: String) {
 private fun SettingsRowItem(
     icon: ImageVector,
     iconTint: Color,
-    iconBg: Color,
     title: String,
     subtitle: String? = null,
     titleColor: Color = MaterialTheme.colorScheme.onSurface,
@@ -638,7 +590,7 @@ private fun SettingsRowItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 62.dp)
+            .heightIn(min = 58.dp)
             .then(
                 if (onClick != null) {
                     Modifier.tactileClickable(onClick = onClick, pressedScale = 0.985f)
@@ -646,18 +598,16 @@ private fun SettingsRowItem(
                     Modifier
                 },
             )
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconMedallion(
-            icon = icon,
+        Icon(
+            imageVector = icon,
             contentDescription = null,
             tint = iconTint,
-            containerColor = iconBg,
-            visualSize = 38.dp,
-            iconSize = 19.dp,
+            modifier = Modifier.size(21.dp),
         )
-        Spacer(Modifier.width(14.dp))
+        Spacer(Modifier.width(15.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
@@ -668,6 +618,7 @@ private fun SettingsRowItem(
                 overflow = TextOverflow.Ellipsis,
             )
             if (subtitle != null) {
+                Spacer(Modifier.height(2.dp))
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
@@ -691,7 +642,7 @@ private fun SettingsRowItem(
             Icon(
                 imageVector = PhosphorIcons.Regular.CaretRight,
                 contentDescription = null,
-                tint = palette.secondaryText.copy(alpha = 0.55f),
+                tint = palette.secondaryText.copy(alpha = 0.50f),
                 modifier = Modifier.size(14.dp),
             )
         }

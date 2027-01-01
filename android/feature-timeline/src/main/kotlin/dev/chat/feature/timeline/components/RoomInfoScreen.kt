@@ -45,18 +45,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.adamglin.PhosphorIcons
 import com.adamglin.phosphoricons.Bold
@@ -77,11 +73,9 @@ import com.adamglin.phosphoricons.regular.Link
 import com.adamglin.phosphoricons.regular.PencilSimple
 import com.adamglin.phosphoricons.regular.ShareNetwork
 import com.adamglin.phosphoricons.regular.SignOut
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.chat.core.design.components.IconMedallion
 import dev.chat.core.design.components.TactileAvatar
-import dev.chat.core.design.components.TactileCard
 import dev.chat.core.design.components.TactileFeedback
+import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -97,11 +91,11 @@ import dev.chat.core.rust.model.VerificationStageUi
 import dev.chat.core.rust.repo.ChatRepository
 
 /**
- * Full-screen Chat & Group Profile screen:
- * - Avatar, room name, topic, and quick actions (Voice, Video, Pin, Mute)
- * - Shared Media gallery grid (photos & videos straight from timeline)
- * - Room members list with power-level badges + live directory Invite dialog
- * - Edit group name/topic & Leave conversation
+ * Full-bleed Chat & Group Profile screen:
+ * - Avatar, room name, topic, and tonal quick actions (Voice, Video, Pin, Mute)
+ * - Group link row with copy/share actions
+ * - Edge-to-edge Shared Media gallery grid
+ * - Virtualized Room Members list with verification/moderation actions + Leave conversation
  */
 @Composable
 fun RoomInfoScreen(
@@ -183,34 +177,26 @@ fun RoomInfoScreen(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
-            verticalArrangement = Arrangement.spacedBy(0.dp),
+            contentPadding = PaddingValues(top = 4.dp, bottom = 36.dp),
         ) {
             item(key = "header_nav") {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 14.dp),
+                        .height(56.dp)
+                        .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    IconMedallion(
+                    RoomInfoActionIcon(
                         icon = PhosphorIcons.Bold.ArrowLeft,
                         contentDescription = "Back",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        containerColor = palette.subtleSurface,
-                        visualSize = 40.dp,
-                        iconSize = 19.dp,
                         onClick = onBack,
                     )
                     if (canEditGroup) {
-                        IconMedallion(
+                        RoomInfoActionIcon(
                             icon = PhosphorIcons.Regular.PencilSimple,
                             contentDescription = "Edit group",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            containerColor = palette.subtleSurface,
-                            visualSize = 40.dp,
-                            iconSize = 19.dp,
                             onClick = { showEditDialog = true },
                         )
                     }
@@ -221,7 +207,7 @@ fun RoomInfoScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 4.dp, bottom = 18.dp),
+                        .padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 18.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     val roomAvatarMxc = details?.avatarMxc ?: room.avatarMxc
@@ -299,13 +285,13 @@ fun RoomInfoScreen(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         QuickActionTile(
                             icon = PhosphorIcons.Fill.Phone,
                             label = "Voice",
                             tint = palette.onlineGreen,
-                            iconBg = palette.onlineSoft,
+                            tileBg = palette.onlineSoft,
                             onClick = onStartVoiceCall,
                             modifier = Modifier.weight(1f),
                         )
@@ -313,7 +299,7 @@ fun RoomInfoScreen(
                             icon = PhosphorIcons.Fill.VideoCamera,
                             label = "Video",
                             tint = MaterialTheme.colorScheme.onSurface,
-                            iconBg = palette.subtleSurface,
+                            tileBg = palette.subtleSurface,
                             onClick = onStartVideoCall,
                             modifier = Modifier.weight(1f),
                         )
@@ -321,7 +307,7 @@ fun RoomInfoScreen(
                             icon = PhosphorIcons.Fill.PushPin,
                             label = if (isPinned) "Pinned" else "Pin",
                             tint = if (isPinned) palette.accentContent else MaterialTheme.colorScheme.onSurface,
-                            iconBg = if (isPinned) palette.accentSoft else palette.subtleSurface,
+                            tileBg = if (isPinned) palette.accentSoft else palette.subtleSurface,
                             onClick = {
                                 repository.toggleRoomPinned(room.roomId, !isPinned) {
                                     reloadNonce++
@@ -333,267 +319,204 @@ fun RoomInfoScreen(
                             icon = if (isMuted) PhosphorIcons.Fill.BellSlash else PhosphorIcons.Fill.Bell,
                             label = if (isMuted) "Muted" else "Mute",
                             tint = if (isMuted) palette.accentContent else MaterialTheme.colorScheme.onSurface,
-                            iconBg = if (isMuted) palette.accentSoft else palette.subtleSurface,
+                            tileBg = if (isMuted) palette.accentSoft else palette.subtleSurface,
                             onClick = { repository.toggleRoomMuted(room.roomId) },
                             modifier = Modifier.weight(1f),
                         )
                     }
                 }
+                HorizontalDivider(color = palette.divider.copy(alpha = 0.85f), thickness = 0.5.dp)
             }
 
             val inviteLink = details?.inviteLink
             if (!room.isDirect && !inviteLink.isNullOrBlank()) {
                 item(key = "group_invite_link") {
-                    TactileCard(
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 14.dp),
-                        shape = RoundedCornerShape(22.dp),
+                            .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            IconMedallion(
-                                icon = PhosphorIcons.Regular.Link,
-                                contentDescription = null,
-                                tint = palette.accentContent,
-                                containerColor = palette.accentSoft,
-                                visualSize = 38.dp,
-                                iconSize = 18.dp,
+                        Icon(
+                            imageVector = PhosphorIcons.Regular.Link,
+                            contentDescription = null,
+                            tint = palette.accentContent,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Group link",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
                             )
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Group link",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                                Text(
-                                    text = inviteLink,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.secondaryText,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            IconMedallion(
-                                icon = PhosphorIcons.Regular.Copy,
-                                contentDescription = "Copy group link",
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                containerColor = palette.subtleSurface,
-                                visualSize = 36.dp,
-                                iconSize = 17.dp,
-                                onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("Group link", inviteLink))
-                                    repository.emitNoticeMessage("Group link copied")
-                                },
-                            )
-                            IconMedallion(
-                                icon = PhosphorIcons.Regular.ShareNetwork,
-                                contentDescription = "Share group link",
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                containerColor = palette.subtleSurface,
-                                visualSize = 36.dp,
-                                iconSize = 17.dp,
-                                onClick = {
-                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "text/plain"
-                                        putExtra(Intent.EXTRA_TEXT, inviteLink)
-                                    }
-                                    try {
-                                        context.startActivity(Intent.createChooser(shareIntent, "Share group link"))
-                                    } catch (_: Exception) {
-                                        repository.emitNoticeMessage("Couldn't share link")
-                                    }
-                                },
+                            Text(
+                                text = inviteLink,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.secondaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        RoomInfoActionIcon(
+                            icon = PhosphorIcons.Regular.Copy,
+                            contentDescription = "Copy group link",
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("Group link", inviteLink))
+                                repository.emitNoticeMessage("Group link copied")
+                            },
+                        )
+                        RoomInfoActionIcon(
+                            icon = PhosphorIcons.Regular.ShareNetwork,
+                            contentDescription = "Share group link",
+                            onClick = {
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, inviteLink)
+                                }
+                                try {
+                                    context.startActivity(Intent.createChooser(shareIntent, "Share group link"))
+                                } catch (_: Exception) {
+                                    repository.emitNoticeMessage("Couldn't share link")
+                                }
+                            },
+                        )
                     }
+                    HorizontalDivider(color = palette.divider.copy(alpha = 0.85f), thickness = 0.5.dp)
                 }
             }
 
             if (sharedMedia.isNotEmpty()) {
                 item(key = "shared_media") {
-                    TactileCard(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 14.dp),
-                        shape = RoundedCornerShape(22.dp),
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
                     ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(
-                                    text = "Shared media",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                                Text(
-                                    text = "${sharedMedia.size}",
-                                    style = MaterialTheme.typography.labelMedium.tabular(),
-                                    color = palette.secondaryText,
-                                )
-                            }
-                            Spacer(Modifier.height(10.dp))
-                            val rowsChunked = sharedMedia.take(9).chunked(3)
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                rowsChunked.forEach { rowItems ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        rowItems.forEach { (item, sender, time) ->
-                                            SharedMediaThumb(
-                                                item = item,
-                                                resolveVideoThumbnailFile = repository::resolveVideoThumbnailFile,
-                                                onClick = {
-                                                    if (item.isVideo) {
-                                                        onOpenVideo(
-                                                            HeroVideoPayload(
-                                                                mxcUri = item.mxcUri,
-                                                                encryptedFileJson = item.encryptedFileJson,
-                                                                senderName = sender,
-                                                                timeLabel = time,
-                                                            ),
-                                                        )
-                                                    } else {
-                                                        onOpenPhoto(
-                                                            HeroPhotoPayload(
-                                                                mxcUri = item.mxcUri,
-                                                                encryptedFileJson = item.encryptedFileJson,
-                                                                senderName = sender,
-                                                                timeLabel = time,
-                                                            ),
-                                                        )
-                                                    }
-                                                },
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                        }
-                                        repeat(3 - rowItems.size) {
-                                            Spacer(Modifier.weight(1f))
-                                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "Shared media",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.accentContent,
+                            )
+                            Text(
+                                text = "${sharedMedia.size}",
+                                style = MaterialTheme.typography.labelMedium.tabular(),
+                                color = palette.secondaryText,
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        val rowsChunked = sharedMedia.take(9).chunked(3)
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            rowsChunked.forEach { rowItems ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    rowItems.forEach { (item, sender, time) ->
+                                        SharedMediaThumb(
+                                            item = item,
+                                            resolveVideoThumbnailFile = repository::resolveVideoThumbnailFile,
+                                            onClick = {
+                                                if (item.isVideo) {
+                                                    onOpenVideo(
+                                                        HeroVideoPayload(
+                                                            mxcUri = item.mxcUri,
+                                                            encryptedFileJson = item.encryptedFileJson,
+                                                            senderName = sender,
+                                                            timeLabel = time,
+                                                        ),
+                                                    )
+                                                } else {
+                                                    onOpenPhoto(
+                                                        HeroPhotoPayload(
+                                                            mxcUri = item.mxcUri,
+                                                            encryptedFileJson = item.encryptedFileJson,
+                                                            senderName = sender,
+                                                            timeLabel = time,
+                                                        ),
+                                                    )
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                    repeat(3 - rowItems.size) {
+                                        Spacer(Modifier.weight(1f))
                                     }
                                 }
                             }
                         }
                     }
+                    HorizontalDivider(color = palette.divider.copy(alpha = 0.85f), thickness = 0.5.dp)
                 }
             }
 
             val members = details?.members.orEmpty()
             if (members.isNotEmpty() || !room.isDirect) {
-                val hasMembers = members.isNotEmpty()
-                val headerShape = if (hasMembers) {
-                    RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
-                } else {
-                    RoundedCornerShape(22.dp)
-                }
-                val borderColor = palette.cardBorder
                 item(key = "members_header") {
-                    Surface(
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = if (hasMembers) 0.dp else 14.dp),
-                        shape = headerShape,
-                        color = palette.cardSurface,
-                        border = if (hasMembers) null else BorderStroke(1.dp, borderColor),
+                            .padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Column(
-                            modifier = if (hasMembers) {
-                                Modifier.drawWithContent {
-                                    drawContent()
-                                    val stroke = 1.dp.toPx()
-                                    val half = stroke / 2f
-                                    val r = (22.dp.toPx() - half).coerceAtLeast(0f)
-                                    val path = Path().apply {
-                                        moveTo(half, size.height)
-                                        lineTo(half, half + r)
-                                        arcTo(
-                                            rect = Rect(half, half, half + 2 * r, half + 2 * r),
-                                            startAngleDegrees = 180f,
-                                            sweepAngleDegrees = 90f,
-                                            forceMoveTo = false,
-                                        )
-                                        lineTo(size.width - half - r, half)
-                                        arcTo(
-                                            rect = Rect(size.width - half - 2 * r, half, size.width - half, half + 2 * r),
-                                            startAngleDegrees = 270f,
-                                            sweepAngleDegrees = 90f,
-                                            forceMoveTo = false,
-                                        )
-                                        lineTo(size.width - half, size.height)
-                                    }
-                                    drawPath(path, color = borderColor, style = Stroke(width = stroke))
-                                }
-                            } else {
-                                Modifier
-                            },
-                        ) {
-                            Row(
+                        Text(
+                            text = "Members (${members.size})",
+                            style = MaterialTheme.typography.labelMedium.tabular(),
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accentContent,
+                            modifier = Modifier.padding(vertical = 6.dp),
+                        )
+                        if (!room.isDirect) {
+                            Box(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                    .heightIn(min = 48.dp)
+                                    .tactileClickable(
+                                        onClick = { showInviteDialog = true },
+                                        feedback = TactileFeedback.Confirm,
+                                        pressedScale = 0.92f,
+                                    ),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Text(
-                                    text = "Members (${members.size})",
-                                    style = MaterialTheme.typography.titleSmall.tabular(),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.padding(vertical = 6.dp),
-                                )
-                                if (!room.isDirect) {
-                                    Box(
-                                        modifier = Modifier
-                                            .heightIn(min = 48.dp)
-                                            .tactileClickable(
-                                                onClick = { showInviteDialog = true },
-                                                feedback = TactileFeedback.Confirm,
-                                                pressedScale = 0.92f,
-                                            ),
-                                        contentAlignment = Alignment.Center,
+                                Surface(
+                                    shape = CircleShape,
+                                    color = palette.accentSoft,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                                     ) {
-                                        Surface(
-                                            shape = CircleShape,
-                                            color = palette.accentSoft,
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                            ) {
-                                                Icon(
-                                                    imageVector = PhosphorIcons.Bold.Plus,
-                                                    contentDescription = "Invite member",
-                                                    tint = palette.accentContent,
-                                                    modifier = Modifier.size(13.dp),
-                                                )
-                                                Text(
-                                                    text = "Invite",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = palette.accentContent,
-                                                )
-                                            }
-                                        }
+                                        Icon(
+                                            imageVector = PhosphorIcons.Bold.Plus,
+                                            contentDescription = null,
+                                            tint = palette.accentContent,
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                        Text(
+                                            text = "Invite",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.accentContent,
+                                        )
                                     }
                                 }
-                            }
-                            if (hasMembers) {
-                                HorizontalDivider(
-                                    color = palette.divider,
-                                    thickness = 1.dp,
-                                )
                             }
                         }
+                    }
+                    if (members.isEmpty()) {
+                        HorizontalDivider(
+                            color = palette.divider.copy(alpha = 0.85f),
+                            thickness = 0.5.dp,
+                        )
                     }
                 }
 
@@ -603,123 +526,65 @@ fun RoomInfoScreen(
                     contentType = { _, _ -> "room_member" },
                 ) { idx, member ->
                     val isLast = idx == members.lastIndex
-                    val rowShape = if (isLast) {
-                        RoundedCornerShape(bottomStart = 22.dp, bottomEnd = 22.dp)
-                    } else {
-                        RoundedCornerShape(0.dp)
-                    }
                     val canManageMember = !room.isDirect &&
                         !member.isSelf &&
                         selfPowerLevel >= 50L &&
                         selfPowerLevel > member.powerLevel
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = if (isLast) 14.dp else 0.dp),
-                        shape = rowShape,
-                        color = palette.cardSurface,
-                    ) {
-                        Column(
-                            modifier = Modifier.drawWithContent {
-                                drawContent()
-                                val stroke = 1.dp.toPx()
-                                val half = stroke / 2f
-                                if (isLast) {
-                                    val r = (22.dp.toPx() - half).coerceAtLeast(0f)
-                                    val path = Path().apply {
-                                        moveTo(half, 0f)
-                                        lineTo(half, size.height - half - r)
-                                        arcTo(
-                                            rect = Rect(half, size.height - half - 2 * r, half + 2 * r, size.height - half),
-                                            startAngleDegrees = 180f,
-                                            sweepAngleDegrees = -90f,
-                                            forceMoveTo = false,
-                                        )
-                                        lineTo(size.width - half - r, size.height - half)
-                                        arcTo(
-                                            rect = Rect(
-                                                size.width - half - 2 * r,
-                                                size.height - half - 2 * r,
-                                                size.width - half,
-                                                size.height - half,
-                                            ),
-                                            startAngleDegrees = 90f,
-                                            sweepAngleDegrees = -90f,
-                                            forceMoveTo = false,
-                                        )
-                                        lineTo(size.width - half, 0f)
-                                    }
-                                    drawPath(path, color = borderColor, style = Stroke(width = stroke))
-                                } else {
-                                    drawLine(
-                                        color = borderColor,
-                                        start = Offset(half, 0f),
-                                        end = Offset(half, size.height),
-                                        strokeWidth = stroke,
-                                    )
-                                    drawLine(
-                                        color = borderColor,
-                                        start = Offset(size.width - half, 0f),
-                                        end = Offset(size.width - half, size.height),
-                                        strokeWidth = stroke,
-                                    )
-                                }
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        MemberRowItem(
+                            member = member,
+                            onClick = if (canManageMember) {
+                                { selectedMemberForAction = member }
+                            } else {
+                                null
                             },
-                        ) {
-                            MemberRowItem(
-                                member = member,
-                                onClick = if (canManageMember) {
-                                    { selectedMemberForAction = member }
-                                } else {
-                                    null
-                                },
-                                onVerifyMember = if (!member.isSelf && !member.isInvited && !member.isVerified) {
-                                    { repository.startUserVerification(member.userId) }
-                                } else {
-                                    null
-                                },
+                            onVerifyMember = if (!member.isSelf && !member.isInvited && !member.isVerified) {
+                                { repository.startUserVerification(member.userId) }
+                            } else {
+                                null
+                            },
+                        )
+                        if (!isLast) {
+                            HorizontalDivider(
+                                color = palette.divider.copy(alpha = 0.72f),
+                                thickness = 0.5.dp,
+                                modifier = Modifier.padding(start = 74.dp, end = 20.dp),
                             )
-                            if (!isLast) {
-                                HorizontalDivider(
-                                    color = palette.divider,
-                                    thickness = 1.dp,
-                                    modifier = Modifier.padding(start = 68.dp, end = 16.dp),
-                                )
-                            }
+                        } else {
+                            HorizontalDivider(
+                                color = palette.divider.copy(alpha = 0.85f),
+                                thickness = 0.5.dp,
+                            )
                         }
                     }
                 }
             }
 
-            item(key = "leave_card") {
-                TactileCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 58.dp)
-                            .tactileClickable(
-                                onClick = { showLeaveDialog = true },
-                                pressedScale = 0.985f,
-                            )
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        IconMedallion(
-                            icon = PhosphorIcons.Regular.SignOut,
-                            contentDescription = null,
-                            tint = palette.destructive,
-                            containerColor = palette.destructiveSoft,
-                            visualSize = 38.dp,
-                            iconSize = 18.dp,
+            item(key = "leave_row") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 58.dp)
+                        .tactileClickable(
+                            onClick = { showLeaveDialog = true },
+                            pressedScale = 0.985f,
                         )
-                        Spacer(Modifier.width(14.dp))
-                        Text(
-                            text = if (room.isDirect) "Leave chat" else "Leave group",
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.destructive,
-                        )
-                    }
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = PhosphorIcons.Regular.SignOut,
+                        contentDescription = null,
+                        tint = palette.destructive,
+                        modifier = Modifier.size(21.dp),
+                    )
+                    Spacer(Modifier.width(15.dp))
+                    Text(
+                        text = if (room.isDirect) "Leave chat" else "Leave group",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.destructive,
+                    )
                 }
             }
         }
@@ -793,40 +658,57 @@ fun RoomInfoScreen(
 }
 
 @Composable
+private fun RoomInfoActionIcon(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .tactileClickable(onClick = onClick, pressedScale = 0.88f),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+@Composable
 private fun QuickActionTile(
     icon: ImageVector,
     label: String,
     tint: Color,
-    iconBg: Color,
+    tileBg: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
         modifier = modifier
+            .heightIn(min = 66.dp)
             .clip(RoundedCornerShape(16.dp))
-            .tactileClickable(onClick = onClick, pressedScale = 0.92f)
-            .padding(vertical = 8.dp, horizontal = 4.dp),
+            .background(tileBg)
+            .tactileClickable(onClick = onClick, pressedScale = 0.94f)
+            .padding(vertical = 11.dp, horizontal = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(48.dp)
-                .clip(CircleShape)
-                .background(iconBg),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = tint,
-                modifier = Modifier.size(21.dp),
-            )
-        }
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(20.dp),
+        )
         Text(
             text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurface,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = tint,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -841,6 +723,7 @@ private fun SharedMediaThumb(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalChatPalette.current
+    val reduced = rememberReducedMotion()
     val req = remember(item.mxcUri, item.encryptedFileJson) {
         MatrixMediaRequest(
             mxcUri = item.mxcUri,
@@ -856,18 +739,23 @@ private fun SharedMediaThumb(
             videoThumbFile = resolveVideoThumbnailFile(req)
         }
     }
+    val model: Any? = if (item.isVideo) videoThumbFile else req
+    val imageModel = rememberAnimatedImageRequest(data = model, reducedMotion = reduced)
     Box(
         modifier = modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(10.dp))
             .background(palette.subtleSurface)
             .tactileClickable(onClick = onClick, pressedScale = 0.94f),
     ) {
-        val model: Any? = if (item.isVideo) videoThumbFile else req
-        if (model != null) {
+        if (imageModel != null) {
             AsyncImage(
-                model = model,
-                contentDescription = if (item.isVideo) "Video preview" else "Photo",
+                model = imageModel,
+                contentDescription = when {
+                    item.isVideo -> "Video preview"
+                    item.isGif -> "Animated GIF"
+                    else -> "Photo"
+                },
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -876,7 +764,7 @@ private fun SharedMediaThumb(
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .size(36.dp)
+                    .size(34.dp)
                     .clip(CircleShape)
                     .background(Color.Black.copy(alpha = 0.56f)),
                 contentAlignment = Alignment.Center,
@@ -885,7 +773,7 @@ private fun SharedMediaThumb(
                     imageVector = PhosphorIcons.Fill.Play,
                     contentDescription = "Play video",
                     tint = Color.White,
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier.size(15.dp),
                 )
             }
         }
@@ -909,7 +797,7 @@ private fun MemberRowItem(
                     Modifier
                 },
             )
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         TactileAvatar(

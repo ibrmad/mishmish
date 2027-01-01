@@ -2,6 +2,7 @@ package dev.chat.feature.roomlist
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -10,6 +11,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -44,6 +46,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,13 +54,19 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.shadow.Shadow
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
@@ -66,14 +75,17 @@ import com.adamglin.PhosphorIcons
 import com.adamglin.phosphoricons.Bold
 import com.adamglin.phosphoricons.Fill
 import com.adamglin.phosphoricons.Regular
+import com.adamglin.phosphoricons.bold.Checks
 import com.adamglin.phosphoricons.bold.Plus
 import com.adamglin.phosphoricons.bold.X
+import com.adamglin.phosphoricons.fill.Bell
 import com.adamglin.phosphoricons.fill.BellSlash
 import com.adamglin.phosphoricons.fill.Phone
 import com.adamglin.phosphoricons.fill.PushPin
 import com.adamglin.phosphoricons.regular.ChatCircleText
 import com.adamglin.phosphoricons.regular.MagnifyingGlass
 import dev.chat.core.design.components.CapsuleTabOption
+import dev.chat.core.design.components.ChatHaptics
 import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.FocusLiftWell
 import dev.chat.core.design.components.IconMedallion
@@ -94,7 +106,9 @@ import dev.chat.core.rust.model.FolderTabUi
 import dev.chat.core.rust.model.MessageSearchHitUi
 import dev.chat.core.rust.model.RoomSummaryUi
 import dev.chat.core.rust.model.SyncStatusUi
+import kotlin.math.abs
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 
 @Composable
@@ -248,10 +262,11 @@ internal fun ChatsDestinationContent(
             modifier = Modifier.padding(vertical = 2.dp),
         )
 
-        // Swipeable Full-Bleed Folder Pages (true LazyColumn virtualization + smooth item placement)
+        // Full-Bleed Folder Pages (tabs switch smoothly via LiquidCapsuleTabs; rows own horizontal swipe actions)
         val reduced = rememberReducedMotion()
         HorizontalPager(
             state = pagerState,
+            userScrollEnabled = false,
             key = { page -> folders.getOrNull(page)?.id?.toString() ?: page },
             modifier = Modifier.weight(1f),
         ) { page ->
@@ -303,13 +318,40 @@ internal fun ChatsDestinationContent(
                                     )
                             },
                         ) {
-                            RoomRowItem(
-                                room = room,
-                                typingNames = typingByRoom[room.roomId].orEmpty(),
-                                onClick = { onRoomClick(room) },
-                                onLongPress = { if (!room.isInvited) quickActionRoom = room },
-                                onJoinCall = { onJoinActiveCall(room) },
-                            )
+                            SwipeableRoomRow(
+                                roomId = room.roomId,
+                                enabled = !room.isInvited,
+                                rightActionLabel = when {
+                                    room.unreadCount > 0 -> "Read"
+                                    room.isPinned -> "Unpin"
+                                    else -> "Pin"
+                                },
+                                rightActionIcon = if (room.unreadCount > 0) {
+                                    PhosphorIcons.Bold.Checks
+                                } else {
+                                    PhosphorIcons.Fill.PushPin
+                                },
+                                rightActionColor = if (room.unreadCount > 0) palette.onlineGreen else palette.accent,
+                                leftActionLabel = if (room.isMuted) "Unmute" else "Mute",
+                                leftActionIcon = if (room.isMuted) PhosphorIcons.Fill.Bell else PhosphorIcons.Fill.BellSlash,
+                                leftActionColor = palette.warning,
+                                onSwipeRight = {
+                                    if (room.unreadCount > 0) {
+                                        onMarkRead(room)
+                                    } else {
+                                        onTogglePin(room)
+                                    }
+                                },
+                                onSwipeLeft = { onToggleMute(room) },
+                            ) {
+                                RoomRowItem(
+                                    room = room,
+                                    typingNames = typingByRoom[room.roomId].orEmpty(),
+                                    onClick = { onRoomClick(room) },
+                                    onLongPress = { if (!room.isInvited) quickActionRoom = room },
+                                    onJoinCall = { onJoinActiveCall(room) },
+                                )
+                            }
                             if (index < filteredRooms.lastIndex) {
                                 HorizontalDivider(
                                     color = palette.divider.copy(alpha = 0.72f),
@@ -553,6 +595,175 @@ private fun ActiveCallHighlightBanner(
                     color = Color.White,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun SwipeableRoomRow(
+    roomId: String,
+    enabled: Boolean,
+    rightActionLabel: String,
+    rightActionIcon: ImageVector,
+    rightActionColor: Color,
+    leftActionLabel: String,
+    leftActionIcon: ImageVector,
+    leftActionColor: Color,
+    onSwipeRight: () -> Unit,
+    onSwipeLeft: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val palette = LocalChatPalette.current
+    val density = LocalDensity.current
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    val reduced = rememberReducedMotion()
+
+    val maxDragPx = with(density) { 92.dp.toPx() }
+    val thresholdPx = with(density) { 58.dp.toPx() }
+    val offsetX = remember(roomId) { Animatable(0f) }
+    var hapticFired by remember(roomId) { mutableStateOf(false) }
+
+    val latestOnRight by rememberUpdatedState(onSwipeRight)
+    val latestOnLeft by rememberUpdatedState(onSwipeLeft)
+    val latestReduced by rememberUpdatedState(reduced)
+
+    LaunchedEffect(enabled) {
+        if (!enabled && offsetX.value != 0f) {
+            offsetX.snapTo(0f)
+        }
+    }
+
+    val showReveal by remember(roomId) { derivedStateOf { abs(offsetX.value) > 2f } }
+    val isRight by remember(roomId) { derivedStateOf { offsetX.value > 0f } }
+    val reached by remember(roomId, thresholdPx) { derivedStateOf { abs(offsetX.value) >= thresholdPx } }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (enabled) {
+                    Modifier.pointerInput(roomId, enabled) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { hapticFired = false },
+                            onDragEnd = {
+                                val finalOffset = offsetX.value
+                                if (finalOffset >= thresholdPx) {
+                                    latestOnRight()
+                                } else if (finalOffset <= -thresholdPx) {
+                                    latestOnLeft()
+                                }
+                                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                    if (latestReduced) {
+                                        offsetX.snapTo(0f)
+                                    } else {
+                                        offsetX.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = spring(
+                                                dampingRatio = 0.82f,
+                                                stiffness = 500f,
+                                            ),
+                                        )
+                                    }
+                                }
+                            },
+                            onDragCancel = {
+                                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                    if (latestReduced) {
+                                        offsetX.snapTo(0f)
+                                    } else {
+                                        offsetX.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = spring(
+                                                dampingRatio = 0.84f,
+                                                stiffness = 500f,
+                                            ),
+                                        )
+                                    }
+                                }
+                            },
+                            onHorizontalDrag = { change, dragAmount ->
+                                change.consume()
+                                val cur = offsetX.value
+                                val damped = if (abs(cur) >= thresholdPx &&
+                                    ((cur > 0f && dragAmount > 0f) || (cur < 0f && dragAmount < 0f))
+                                ) {
+                                    dragAmount * 0.24f
+                                } else {
+                                    dragAmount * 0.64f
+                                }
+                                val next = (cur + damped).coerceIn(-maxDragPx, maxDragPx)
+                                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                    offsetX.snapTo(next)
+                                }
+                                val crossedNow = abs(next) >= thresholdPx
+                                if (crossedNow && !hapticFired) {
+                                    hapticFired = true
+                                    ChatHaptics.confirm(view)
+                                } else if (!crossedNow && hapticFired) {
+                                    hapticFired = false
+                                }
+                            },
+                        )
+                    }
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
+        if (showReveal) {
+            val bgColor = if (isRight) rightActionColor else leftActionColor
+            val icon = if (isRight) rightActionIcon else leftActionIcon
+            val label = if (isRight) rightActionLabel else leftActionLabel
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(bgColor.copy(alpha = if (reached) 0.22f else 0.12f))
+                    .padding(horizontal = 20.dp),
+                contentAlignment = if (isRight) AbsoluteAlignment.CenterLeft else AbsoluteAlignment.CenterRight,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.graphicsLayer {
+                        val p = (abs(offsetX.value) / thresholdPx).coerceIn(0f, 1.15f)
+                        val s = if (p >= 1f) 1.04f else (0.82f + 0.18f * p)
+                        scaleX = s
+                        scaleY = s
+                        alpha = (p * 1.3f).coerceIn(0f, 1f)
+                    },
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(if (reached) bgColor else bgColor.copy(alpha = 0.22f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = if (reached) Color.White else bgColor,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = bgColor,
+                    )
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer { translationX = offsetX.value }
+                .background(palette.canvasBackground),
+        ) {
+            content()
         }
     }
 }
