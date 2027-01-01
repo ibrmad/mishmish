@@ -340,6 +340,8 @@ private val ChatShapes = Shapes(
 @Composable
 fun ChatTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
+    forceDarkStatusBars: Boolean = false,
+    forceDarkNavigationBars: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val palette = if (darkTheme) WarmDarkPalette else WarmLightPalette
@@ -349,8 +351,8 @@ fun ChatTheme(
         SideEffect {
             val window = (view.context as? Activity)?.window ?: return@SideEffect
             val insetsController = WindowCompat.getInsetsController(window, view)
-            insetsController.isAppearanceLightStatusBars = !darkTheme
-            insetsController.isAppearanceLightNavigationBars = !darkTheme
+            insetsController.isAppearanceLightStatusBars = !darkTheme && !forceDarkStatusBars
+            insetsController.isAppearanceLightNavigationBars = !darkTheme && !forceDarkNavigationBars
         }
     }
 

@@ -29,6 +29,9 @@ import io.livekit.android.e2ee.E2EEOptions
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.room.Room
+import io.livekit.android.room.participant.ConnectionQuality
+import io.livekit.android.room.participant.Participant
+import io.livekit.android.room.track.CameraPosition
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.VideoTrack
@@ -59,18 +62,27 @@ data class ActiveCallUiState(
     val callId: String,
     val roomId: String,
     val roomTitle: String,
+    val avatarMxc: String? = null,
     val isVideo: Boolean,
+    val hasActiveVideoSurface: Boolean = false,
+    val isFrontCamera: Boolean = true,
     val isDirect: Boolean = true,
     val isOutgoing: Boolean = true,
     val isMuted: Boolean = false,
     val isSpeakerOn: Boolean = false,
     val isOnHold: Boolean = false,
+    val isReconnecting: Boolean = false,
+    val isLocalSpeaking: Boolean = false,
+    val isRemoteSpeaking: Boolean = false,
+    val activeSpeakerName: String? = null,
+    val connectionQuality: CallConnectionQuality = CallConnectionQuality.Unknown,
     val e2eeSFrameActive: Boolean = false,
     val remoteParticipantCount: Int = 0,
     val connectedSinceMs: Long? = null,
     val statusLabel: String = "Connecting…",
     val activeAudioRoute: CallAudioRouteOption? = null,
     val availableAudioRoutes: ImmutableList<CallAudioRouteOption> = persistentListOf(),
+    val participants: ImmutableList<CallParticipantUi> = persistentListOf(),
 )
 
 @Immutable
@@ -79,6 +91,7 @@ data class IncomingCallUiState(
     val roomId: String,
     val roomTitle: String,
     val callerName: String,
+    val avatarMxc: String? = null,
     val isVideo: Boolean,
     val isDirect: Boolean = true,
 )
@@ -158,6 +171,9 @@ class TelecomCallManager(context: Context) {
 
     private val _remoteVideoTrack = MutableStateFlow<VideoTrack?>(null)
     val remoteVideoTrack: StateFlow<VideoTrack?> = _remoteVideoTrack.asStateFlow()
+
+    private val _remoteVideoTracks = MutableStateFlow<Map<String, VideoTrack>>(emptyMap())
+    val remoteVideoTracks: StateFlow<Map<String, VideoTrack>> = _remoteVideoTracks.asStateFlow()
 
     private val _localVideoTrack = MutableStateFlow<VideoTrack?>(null)
     val localVideoTrack: StateFlow<VideoTrack?> = _localVideoTrack.asStateFlow()
@@ -296,6 +312,7 @@ class TelecomCallManager(context: Context) {
         isOutgoing: Boolean = true,
         sframeEnabled: Boolean = false,
         statusLabel: String = "Connecting…",
+        avatarMxc: String? = null,
     ) {
         stopRingtone()
         ringTimeoutJob?.cancel()
@@ -307,7 +324,9 @@ class TelecomCallManager(context: Context) {
             callId = callId,
             roomId = roomId,
             roomTitle = roomTitle,
+            avatarMxc = avatarMxc,
             isVideo = isVideo,
+            isFrontCamera = true,
             isDirect = isDirect,
             isOutgoing = isOutgoing,
             isSpeakerOn = isVideo,
@@ -682,21 +701,45 @@ class TelecomCallManager(context: Context) {
 
                             is RoomEvent.TrackSubscribed -> {
                                 Log.d(TAG, "Subscribed track: ${event.track.kind} from ${event.participant.identity}")
-                                if (event.track is VideoTrack) {
-                                    _remoteVideoTrack.value = event.track as VideoTrack
-                                }
                                 refreshRemoteState(room)
                             }
 
                             is RoomEvent.TrackUnsubscribed -> {
-                                if (event.track is VideoTrack && _remoteVideoTrack.value == event.track) {
-                                    _remoteVideoTrack.value = findFirstRemoteVideo(room)
-                                }
                                 refreshRemoteState(room)
                             }
 
-                            is RoomEvent.TrackPublished -> {
-                                Log.d(TAG, "Remote track published: ${event.publication.kind}")
+                            is RoomEvent.TrackPublished,
+                            is RoomEvent.TrackUnpublished,
+                            is RoomEvent.TrackMuted,
+                            is RoomEvent.TrackUnmuted,
+                            is RoomEvent.ParticipantNameChanged,
+                            -> {
+                                refreshRemoteState(room)
+                            }
+
+                            is RoomEvent.ActiveSpeakersChanged -> {
+                                refreshRemoteState(room, activeSpeakers = event.speakers)
+                            }
+
+                            is RoomEvent.ConnectionQualityChanged -> {
+                                refreshRemoteState(room)
+                            }
+
+                            is RoomEvent.Reconnecting -> {
+                                val current = _activeCall.value
+                                if (current != null && current.callId == callId) {
+                                    _activeCall.value = current.copy(
+                                        isReconnecting = true,
+                                        statusLabel = "Reconnecting…",
+                                    )
+                                }
+                            }
+
+                            is RoomEvent.Reconnected -> {
+                                val current = _activeCall.value
+                                if (current != null && current.callId == callId) {
+                                    _activeCall.value = current.copy(isReconnecting = false)
+                                }
                                 refreshRemoteState(room)
                             }
 
@@ -978,34 +1021,99 @@ class TelecomCallManager(context: Context) {
         return ids.takeIf { it.isNotEmpty() }
     }
 
-    private fun refreshRemoteState(room: Room) {
+    private fun refreshRemoteState(
+        room: Room,
+        activeSpeakers: List<Participant>? = null,
+    ) {
         val current = _activeCall.value ?: return
-        val count = room.remoteParticipants.size
+        val remoteMap = room.remoteParticipants
+        val count = remoteMap.size
         if (count > 0) hadRemotePeer = true
-        if (_remoteVideoTrack.value == null) {
-            _remoteVideoTrack.value = findFirstRemoteVideo(room)
+
+        val videoByIdentity = LinkedHashMap<String, VideoTrack>()
+        for (participant in remoteMap.values) {
+            val id = participant.identity?.value ?: participant.sid.value
+            val videoTrack = participant.videoTrackPublications
+                .firstOrNull { (pub, track) -> track is VideoTrack && !pub.muted }
+                ?.second as? VideoTrack
+            if (videoTrack != null) {
+                videoByIdentity[id] = videoTrack
+            }
         }
+        _remoteVideoTracks.value = videoByIdentity
+
+        val speakerIds: Set<String> = if (activeSpeakers != null) {
+            activeSpeakers.mapTo(HashSet()) { it.identity?.value ?: it.sid.value }
+        } else {
+            buildSet {
+                if (room.localParticipant.isSpeaking) {
+                    add(room.localParticipant.identity?.value ?: room.localParticipant.sid.value)
+                }
+                for (p in remoteMap.values) {
+                    if (p.isSpeaking) add(p.identity?.value ?: p.sid.value)
+                }
+            }
+        }
+
+        val localId = room.localParticipant.identity?.value ?: room.localParticipant.sid.value
+        val localSpeaking = localId in speakerIds && !current.isMuted && !current.isOnHold
+
+        val remoteParticipantsUi = remoteMap.values.map { participant ->
+            val id = participant.identity?.value ?: participant.sid.value
+            val hasVideo = id in videoByIdentity
+            CallParticipantUi(
+                identity = id,
+                displayName = CallLayoutLogic.resolveParticipantDisplayName(
+                    identity = participant.identity?.value,
+                    liveKitName = participant.name,
+                    isDirect = current.isDirect,
+                    roomTitle = current.roomTitle,
+                ),
+                isLocal = false,
+                isSpeaking = id in speakerIds,
+                isMuted = !participant.isMicrophoneEnabled,
+                isVideoEnabled = hasVideo,
+                connectionQuality = participant.connectionQuality.toUiQuality(),
+            )
+        }
+
+        val primaryRemote = CallLayoutLogic.selectPrimaryRemoteParticipant(
+            remoteParticipants = remoteParticipantsUi,
+            remoteVideoIds = videoByIdentity.keys,
+        )
+        _remoteVideoTrack.value = primaryRemote?.identity?.let { videoByIdentity[it] }
+            ?: videoByIdentity.values.firstOrNull()
+        val hasVideoSurface = _remoteVideoTrack.value != null || _localVideoTrack.value != null
+
+        val activeRemoteSpeaker = remoteParticipantsUi.firstOrNull { it.isSpeaking }
         val connectedAt = current.connectedSinceMs ?: if (count > 0) System.currentTimeMillis() else null
         val status = when {
+            current.isReconnecting -> "Reconnecting…"
             current.isOnHold -> "On hold"
-            count > 1 -> "Connected · $count in call"
+            count > 1 -> "${count + 1} in call"
             count == 1 -> "Connected"
             else -> "Ringing…"
         }
+
         _activeCall.value = current.copy(
+            hasActiveVideoSurface = hasVideoSurface,
             remoteParticipantCount = count,
             connectedSinceMs = connectedAt,
             statusLabel = status,
+            isLocalSpeaking = localSpeaking,
+            isRemoteSpeaking = activeRemoteSpeaker != null,
+            activeSpeakerName = activeRemoteSpeaker?.displayName,
+            connectionQuality = room.localParticipant.connectionQuality.toUiQuality(),
+            participants = remoteParticipantsUi.toImmutableList(),
         )
     }
 
-    private fun findFirstRemoteVideo(room: Room): VideoTrack? {
-        for (participant in room.remoteParticipants.values) {
-            for ((_, track) in participant.videoTrackPublications) {
-                if (track is VideoTrack) return track
-            }
-        }
-        return null
+    private fun ConnectionQuality.toUiQuality(): CallConnectionQuality = when (this) {
+        ConnectionQuality.EXCELLENT -> CallConnectionQuality.Excellent
+        ConnectionQuality.GOOD -> CallConnectionQuality.Good
+        ConnectionQuality.POOR -> CallConnectionQuality.Poor
+        ConnectionQuality.LOST -> CallConnectionQuality.Lost
+        ConnectionQuality.UNKNOWN -> CallConnectionQuality.Unknown
     }
 
     fun updateStatus(statusLabel: String) {
@@ -1082,11 +1190,21 @@ class TelecomCallManager(context: Context) {
 
     fun switchCamera() {
         try {
+            val current = _activeCall.value ?: return
             val localTrack = liveKitRoom
                 ?.localParticipant
                 ?.getTrackPublication(Track.Source.CAMERA)
                 ?.track as? LocalVideoTrack
-            localTrack?.switchCamera()
+            if (localTrack != null) {
+                val targetPosition = if (current.isFrontCamera) {
+                    CameraPosition.BACK
+                } else {
+                    CameraPosition.FRONT
+                }
+                localTrack.switchCamera(position = targetPosition)
+                val actualFront = localTrack.options.position != CameraPosition.BACK
+                _activeCall.value = current.copy(isFrontCamera = actualFront)
+            }
         } catch (e: Exception) {
             Log.w(TAG, "switchCamera failed: ${e.message}")
         }
@@ -1121,13 +1239,18 @@ class TelecomCallManager(context: Context) {
         val callId = current.callId
         scope.launch {
             val room = liveKitRoom
+            var updatedFrontCamera: Boolean? = null
             if (room != null) {
                 try {
                     room.localParticipant.setCameraEnabled(nextVideo)
-                    _localVideoTrack.value = if (nextVideo) {
+                    val track = if (nextVideo) {
                         room.localParticipant.getTrackPublication(Track.Source.CAMERA)?.track as? VideoTrack
                     } else {
                         null
+                    }
+                    _localVideoTrack.value = track
+                    if (nextVideo) {
+                        updatedFrontCamera = (track as? LocalVideoTrack)?.options?.position != CameraPosition.BACK
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "setCameraEnabled($nextVideo) failed: ${e.message}")
@@ -1135,7 +1258,12 @@ class TelecomCallManager(context: Context) {
                 }
             }
             if (_activeCall.value?.callId != callId) return@launch
-            _activeCall.value = _activeCall.value?.copy(isVideo = nextVideo)
+            val hasSurface = _remoteVideoTrack.value != null || _localVideoTrack.value != null
+            _activeCall.value = _activeCall.value?.copy(
+                isVideo = nextVideo,
+                hasActiveVideoSurface = hasSurface,
+                isFrontCamera = updatedFrontCamera ?: (_activeCall.value?.isFrontCamera ?: true),
+            )
             try {
                 activeCallControlScope?.requestCallType(
                     if (nextVideo) {
@@ -1226,6 +1354,7 @@ class TelecomCallManager(context: Context) {
         activeKeyProvider = null
         keyRingState.clear()
         _remoteVideoTrack.value = null
+        _remoteVideoTracks.value = emptyMap()
         _localVideoTrack.value = null
         _roomState.value = null
         try {

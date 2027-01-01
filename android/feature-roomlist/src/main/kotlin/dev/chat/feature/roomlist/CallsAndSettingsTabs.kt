@@ -25,7 +25,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,7 +47,9 @@ import com.adamglin.phosphoricons.bold.ArrowUpRight
 import com.adamglin.phosphoricons.fill.Phone
 import com.adamglin.phosphoricons.fill.PhoneDisconnect
 import com.adamglin.phosphoricons.fill.VideoCamera
+import dev.chat.core.design.components.CapsuleTabOption
 import dev.chat.core.design.components.IconMedallion
+import dev.chat.core.design.components.LiquidCapsuleTabs
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.tabular
@@ -67,7 +73,25 @@ internal fun CallsDestinationContent(
     val palette = LocalChatPalette.current
     val joinedRooms = remember(rooms) { rooms.filterNot { it.isInvited } }
     val roomById = remember(joinedRooms) { joinedRooms.associateBy { it.roomId } }
-    val recentCalls = remember(callHistory) { callHistory.take(15) }
+
+    var selectedFilterIndex by rememberSaveable { mutableIntStateOf(0) }
+    val missedCount = remember(callHistory) {
+        callHistory.count { it.direction == CallHistoryDirection.Missed }
+    }
+    val filterOptions = remember(missedCount) {
+        listOf(
+            CapsuleTabOption(title = "All", id = "calls_all"),
+            CapsuleTabOption(title = "Missed", badgeCount = missedCount, id = "calls_missed"),
+        )
+    }
+    val filteredHistory = remember(callHistory, selectedFilterIndex) {
+        val source = if (selectedFilterIndex == 1) {
+            callHistory.filter { it.direction == CallHistoryDirection.Missed }
+        } else {
+            callHistory
+        }
+        groupConsecutiveCallHistory(source).take(20)
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -76,68 +100,93 @@ internal fun CallsDestinationContent(
         contentPadding = PaddingValues(top = 14.dp, bottom = 116.dp),
     ) {
         item(key = "calls_title") {
-            Text(
-                text = "Calls",
-                style = MaterialTheme.typography.headlineLarge,
-                color = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
-            )
-        }
-
-        if (callHistory.isNotEmpty()) {
-            item(key = "recent_calls_header") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 20.dp, end = 12.dp, top = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "Recent",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = palette.secondaryText,
-                    )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Calls",
+                    style = MaterialTheme.typography.headlineLarge,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                if (callHistory.isNotEmpty()) {
                     TextButton(
                         onClick = onClearCallHistory,
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Text(
                             text = "Clear",
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.labelLarge,
                             color = palette.accentContent,
                         )
                     }
                 }
             }
+        }
 
-            itemsIndexed(
-                items = recentCalls,
-                key = { idx, entry -> "recent_${idx}_${entry.id}" },
-                contentType = { _, _ -> "call_history" },
-            ) { index, entry ->
-                val targetRoom = roomById[entry.roomId]
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    CallHistoryRowItem(
-                        entry = entry,
-                        avatarMxc = targetRoom?.avatarMxc ?: entry.avatarMxc,
-                        canCall = targetRoom != null,
-                        onRedial = {
-                            if (targetRoom != null) {
-                                if (entry.isVideo) {
-                                    onStartVideoCall(targetRoom)
-                                } else {
-                                    onStartVoiceCall(targetRoom)
-                                }
-                            }
-                        },
+        if (callHistory.isNotEmpty()) {
+            item(key = "calls_filter_tabs") {
+                LiquidCapsuleTabs(
+                    options = filterOptions,
+                    selectedIndex = selectedFilterIndex,
+                    onSelect = { selectedFilterIndex = it },
+                    contentPadding = PaddingValues(horizontal = 20.dp),
+                    modifier = Modifier.padding(top = 2.dp, bottom = 4.dp),
+                )
+            }
+
+            if (filteredHistory.isEmpty()) {
+                item(key = "calls_missed_empty") {
+                    Text(
+                        text = "No missed calls",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.secondaryText,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
                     )
-                    if (index < recentCalls.lastIndex) {
-                        HorizontalDivider(
-                            color = palette.divider.copy(alpha = 0.72f),
-                            thickness = 0.5.dp,
-                            modifier = Modifier.padding(start = 78.dp, end = 18.dp),
+                }
+            } else {
+                item(key = "recent_calls_header") {
+                    Text(
+                        text = if (selectedFilterIndex == 1) "Missed" else "Recent",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = palette.secondaryText,
+                        modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 4.dp),
+                    )
+                }
+
+                itemsIndexed(
+                    items = filteredHistory,
+                    key = { _, group -> "recent_${group.latest.id}" },
+                    contentType = { _, _ -> "call_history" },
+                ) { index, group ->
+                    val entry = group.latest
+                    val targetRoom = roomById[entry.roomId]
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        CallHistoryRowItem(
+                            entry = entry,
+                            repeatCount = group.count,
+                            avatarMxc = targetRoom?.avatarMxc ?: entry.avatarMxc,
+                            canCall = targetRoom != null,
+                            onRedial = {
+                                if (targetRoom != null) {
+                                    if (entry.isVideo) {
+                                        onStartVideoCall(targetRoom)
+                                    } else {
+                                        onStartVoiceCall(targetRoom)
+                                    }
+                                }
+                            },
                         )
+                        if (index < filteredHistory.lastIndex) {
+                            HorizontalDivider(
+                                color = palette.divider.copy(alpha = 0.72f),
+                                thickness = 0.5.dp,
+                                modifier = Modifier.padding(start = 78.dp, end = 18.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -156,7 +205,7 @@ internal fun CallsDestinationContent(
                         contentDescription = null,
                         tint = palette.onlineGreen,
                         containerColor = palette.onlineSoft,
-                        visualSize = 56.dp,
+                        visualSize = 58.dp,
                         iconSize = 24.dp,
                     )
                     Spacer(Modifier.height(16.dp))
@@ -201,7 +250,7 @@ internal fun CallsDestinationContent(
                     text = "Start a call",
                     style = MaterialTheme.typography.labelLarge,
                     color = palette.secondaryText,
-                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 4.dp),
+                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 4.dp),
                 )
             }
 
@@ -214,7 +263,12 @@ internal fun CallsDestinationContent(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 18.dp, end = 8.dp, top = 11.dp, bottom = 11.dp),
+                            .tactileClickable(
+                                onClick = { onStartVoiceCall(room) },
+                                onClickLabel = "Voice call ${room.displayName}",
+                                pressedScale = 0.985f,
+                            )
+                            .padding(start = 18.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         TactileAvatar(
@@ -232,56 +286,52 @@ internal fun CallsDestinationContent(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                text = if (room.activeCallParticipants > 0) {
-                                    "${room.activeCallParticipants} in call now"
-                                } else if (room.isDirect) {
-                                    "Direct chat"
-                                } else {
-                                    "Group chat"
-                                },
-                                style = MaterialTheme.typography.bodySmall.tabular(),
-                                color = if (room.activeCallParticipants > 0) {
-                                    palette.onlineGreen
-                                } else {
-                                    palette.secondaryText
-                                },
-                            )
+                            Spacer(Modifier.height(2.dp))
+                            if (room.activeCallParticipants > 0) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(palette.onlineGreen),
+                                    )
+                                    Text(
+                                        text = "${room.activeCallParticipants} in call now",
+                                        style = MaterialTheme.typography.bodySmall.tabular(),
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.onlineGreen,
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = if (room.isDirect) "Direct chat" else "Group chat",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.secondaryText,
+                                )
+                            }
                         }
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .tactileClickable(
-                                    onClick = { onStartVoiceCall(room) },
-                                    pressedScale = 0.88f,
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = PhosphorIcons.Fill.Phone,
-                                contentDescription = "Voice call ${room.displayName}",
-                                tint = palette.onlineGreen,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .tactileClickable(
-                                    onClick = { onStartVideoCall(room) },
-                                    pressedScale = 0.88f,
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = PhosphorIcons.Fill.VideoCamera,
-                                contentDescription = "Video call ${room.displayName}",
-                                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
+
+                        IconMedallion(
+                            icon = PhosphorIcons.Fill.Phone,
+                            contentDescription = "Voice call ${room.displayName}",
+                            tint = palette.onlineGreen,
+                            containerColor = palette.onlineSoft,
+                            visualSize = 38.dp,
+                            iconSize = 18.dp,
+                            onClick = { onStartVoiceCall(room) },
+                        )
+                        IconMedallion(
+                            icon = PhosphorIcons.Fill.VideoCamera,
+                            contentDescription = "Video call ${room.displayName}",
+                            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.86f),
+                            containerColor = palette.subtleSurface,
+                            visualSize = 38.dp,
+                            iconSize = 18.dp,
+                            onClick = { onStartVideoCall(room) },
+                        )
                     }
                     if (index < joinedRooms.lastIndex) {
                         HorizontalDivider(
@@ -296,15 +346,44 @@ internal fun CallsDestinationContent(
     }
 }
 
+private data class GroupedCallHistory(
+    val latest: CallHistoryEntryUi,
+    val count: Int,
+)
+
+private fun groupConsecutiveCallHistory(entries: List<CallHistoryEntryUi>): List<GroupedCallHistory> {
+    if (entries.isEmpty()) return emptyList()
+    val grouped = ArrayList<GroupedCallHistory>(entries.size)
+    var current = entries.first()
+    var count = 1
+    for (i in 1 until entries.size) {
+        val next = entries[i]
+        if (next.roomId == current.roomId &&
+            next.direction == current.direction &&
+            next.isVideo == current.isVideo
+        ) {
+            count++
+        } else {
+            grouped.add(GroupedCallHistory(latest = current, count = count))
+            current = next
+            count = 1
+        }
+    }
+    grouped.add(GroupedCallHistory(latest = current, count = count))
+    return grouped
+}
+
 @Composable
 private fun CallHistoryRowItem(
     entry: CallHistoryEntryUi,
+    repeatCount: Int,
     avatarMxc: String?,
     canCall: Boolean,
     onRedial: () -> Unit,
 ) {
     val palette = LocalChatPalette.current
     val context = LocalContext.current
+    val isMissed = entry.direction == CallHistoryDirection.Missed
     val (dirIcon, dirTint, dirLabel) = when (entry.direction) {
         CallHistoryDirection.Outgoing -> Triple(PhosphorIcons.Bold.ArrowUpRight, palette.onlineGreen, "Outgoing")
         CallHistoryDirection.Incoming -> Triple(PhosphorIcons.Bold.ArrowDownLeft, palette.onlineGreen, "Incoming")
@@ -313,24 +392,18 @@ private fun CallHistoryRowItem(
     val durationText = formatCallDurationShort(entry.durationMs)
     val timeText = remember(entry.timestampMs, context) {
         if (entry.timestampMs > 0L) {
-            DateUtils.formatDateTime(
-                context,
-                entry.timestampMs,
-                DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_ABBREV_MONTH,
-            )
+            formatCallTimestamp(context, entry.timestampMs)
         } else {
             ""
         }
     }
+    val displayTitle = if (repeatCount > 1) "${entry.roomName} ($repeatCount)" else entry.roomName
     val subtitle = buildString {
         append(dirLabel)
+        if (entry.isVideo) append(" video")
         if (durationText != null) {
             append(" · ")
             append(durationText)
-        }
-        if (timeText.isNotEmpty()) {
-            append(" · ")
-            append(timeText)
         }
     }
 
@@ -339,12 +412,16 @@ private fun CallHistoryRowItem(
             .fillMaxWidth()
             .then(
                 if (canCall) {
-                    Modifier.tactileClickable(onClick = onRedial, pressedScale = 0.985f)
+                    Modifier.tactileClickable(
+                        onClick = onRedial,
+                        onClickLabel = "Call ${entry.roomName} again",
+                        pressedScale = 0.985f,
+                    )
                 } else {
                     Modifier
                 },
             )
-            .padding(start = 18.dp, end = 8.dp, top = 11.dp, bottom = 11.dp),
+            .padding(start = 18.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         TactileAvatar(
@@ -355,18 +432,29 @@ private fun CallHistoryRowItem(
         )
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = entry.roomName,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = if (entry.direction == CallHistoryDirection.Missed) FontWeight.Bold else FontWeight.SemiBold,
-                color = if (entry.direction == CallHistoryDirection.Missed) {
-                    palette.destructive
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                },
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = displayTitle,
+                    style = MaterialTheme.typography.titleMedium.tabular(),
+                    fontWeight = if (isMissed) FontWeight.Bold else FontWeight.SemiBold,
+                    color = if (isMissed) palette.destructive else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (timeText.isNotEmpty()) {
+                    Text(
+                        text = timeText,
+                        style = MaterialTheme.typography.labelSmall.tabular(),
+                        color = palette.secondaryText,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Spacer(Modifier.height(2.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -387,21 +475,41 @@ private fun CallHistoryRowItem(
             }
         }
         if (canCall) {
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .tactileClickable(onClick = onRedial, pressedScale = 0.88f),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (entry.isVideo) PhosphorIcons.Fill.VideoCamera else PhosphorIcons.Fill.Phone,
-                    contentDescription = "Call ${entry.roomName} again",
-                    tint = palette.onlineGreen,
-                    modifier = Modifier.size(20.dp),
-                )
+            Spacer(Modifier.width(10.dp))
+            // Unified icon color semantics: sage for voice, warm neutral for video, crimson for missed
+            val medallionBg = when {
+                isMissed -> palette.destructiveSoft
+                entry.isVideo -> palette.subtleSurface
+                else -> palette.onlineSoft
             }
+            val medallionTint = when {
+                isMissed -> palette.destructive
+                entry.isVideo -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.86f)
+                else -> palette.onlineGreen
+            }
+            IconMedallion(
+                icon = if (entry.isVideo) PhosphorIcons.Fill.VideoCamera else PhosphorIcons.Fill.Phone,
+                contentDescription = "Call ${entry.roomName} again",
+                tint = medallionTint,
+                containerColor = medallionBg,
+                visualSize = 38.dp,
+                iconSize = 18.dp,
+                onClick = onRedial,
+            )
         }
+    }
+}
+
+private fun formatCallTimestamp(context: android.content.Context, timestampMs: Long): String {
+    val timeOnly = DateUtils.formatDateTime(context, timestampMs, DateUtils.FORMAT_SHOW_TIME)
+    return when {
+        DateUtils.isToday(timestampMs) -> timeOnly
+        DateUtils.isToday(timestampMs + DateUtils.DAY_IN_MILLIS) -> "Yesterday"
+        else -> DateUtils.formatDateTime(
+            context,
+            timestampMs,
+            DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH,
+        )
     }
 }
 

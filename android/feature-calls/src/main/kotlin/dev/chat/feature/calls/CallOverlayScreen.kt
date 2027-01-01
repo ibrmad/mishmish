@@ -1,7 +1,16 @@
 package dev.chat.feature.calls
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,71 +24,47 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.shadow.Shadow
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.adamglin.PhosphorIcons
-import com.adamglin.phosphoricons.Fill
-import com.adamglin.phosphoricons.Regular
-import com.adamglin.phosphoricons.fill.Bluetooth
-import com.adamglin.phosphoricons.fill.Check
-import com.adamglin.phosphoricons.fill.Headphones
-import com.adamglin.phosphoricons.fill.Lock
-import com.adamglin.phosphoricons.fill.Microphone
-import com.adamglin.phosphoricons.fill.MicrophoneSlash
-import com.adamglin.phosphoricons.fill.Phone
-import com.adamglin.phosphoricons.fill.PhoneDisconnect
-import com.adamglin.phosphoricons.fill.SpeakerHigh
-import com.adamglin.phosphoricons.fill.VideoCamera
-import com.adamglin.phosphoricons.fill.VideoCameraSlash
-import com.adamglin.phosphoricons.regular.CameraRotate
+import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.TactileAvatar
-import dev.chat.core.design.components.TactileFeedback
+import dev.chat.core.design.components.chatMotionSpec
+import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
-import dev.chat.core.design.components.tactileClickable
-import io.livekit.android.renderer.TextureViewRenderer
-import io.livekit.android.room.Room
-import io.livekit.android.room.track.VideoTrack
+import dev.chat.core.rust.media.matrixAvatarRequest
 import kotlinx.coroutines.delay
-import livekit.org.webrtc.RendererCommon
-
-private val CallStageTop = Color(0xFF1F1A17)
-private val CallStageBottom = Color(0xFF13100E)
-private val CallDockSurface = Color(0xFF26211D)
-private val CallDockBorder = Color(0xFF3A322C)
-private val CallWarmWhite = Color(0xFFF7F3EC)
-private val CallWarmMuted = Color(0xFFB7ADA3)
-private val CallSage = Color(0xFF52B788)
-private val CallEndCrimson = Color(0xFFC43627)
+import kotlinx.coroutines.launch
 
 @Composable
 fun CallOverlayScreen(
     callState: ActiveCallUiState,
     callManager: TelecomCallManager,
+    avatarMxc: String? = callState.avatarMxc,
+    isInPictureInPictureMode: Boolean = false,
+    endedStatusOverride: String? = null,
+    onMinimize: () -> Unit = {},
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit,
     onSelectAudioRoute: (String) -> Unit,
@@ -89,9 +74,26 @@ fun CallOverlayScreen(
     modifier: Modifier = Modifier,
 ) {
     val remoteVideo by callManager.remoteVideoTrack.collectAsStateWithLifecycle()
+    val remoteVideoTracks by callManager.remoteVideoTracks.collectAsStateWithLifecycle()
     val localVideo by callManager.localVideoTrack.collectAsStateWithLifecycle()
     val room by callManager.roomState.collectAsStateWithLifecycle()
-    var showAudioPicker by remember { mutableStateOf(false) }
+
+    val reduced = rememberReducedMotion()
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+
+    var showAudioSheet by remember(callState.callId) { mutableStateOf(false) }
+    var showParticipantsSheet by remember(callState.callId) { mutableStateOf(false) }
+    var swapLocalPrimary by remember(callState.callId) { mutableStateOf(false) }
+    var chromeVisible by remember(callState.callId) { mutableStateOf(true) }
+    var chromeInteractionTick by remember(callState.callId) { mutableLongStateOf(0L) }
+
+    LaunchedEffect(endedStatusOverride) {
+        if (endedStatusOverride != null) {
+            showAudioSheet = false
+            showParticipantsSheet = false
+        }
+    }
 
     var elapsedMs by remember(callState.callId, callState.connectedSinceMs) {
         mutableLongStateOf(
@@ -106,13 +108,23 @@ fun CallOverlayScreen(
         }
     }
 
-    val statusSubtitle = remember(callState.statusLabel, callState.connectedSinceMs, elapsedMs, callState.isOnHold) {
+    val statusSubtitle = remember(
+        endedStatusOverride,
+        callState.statusLabel,
+        callState.connectedSinceMs,
+        elapsedMs,
+        callState.isOnHold,
+        callState.isReconnecting,
+        callState.remoteParticipantCount,
+    ) {
         when {
+            endedStatusOverride != null -> endedStatusOverride
+            callState.isReconnecting -> "Reconnecting…"
             callState.isOnHold -> "On hold"
             callState.connectedSinceMs != null -> {
                 val timer = CallAudioRoutingLogic.formatDuration(elapsedMs)
                 if (callState.remoteParticipantCount > 1) {
-                    "$timer · ${callState.remoteParticipantCount} in call"
+                    "$timer · ${callState.remoteParticipantCount + 1} in call"
                 } else {
                     timer
                 }
@@ -121,331 +133,461 @@ fun CallOverlayScreen(
         }
     }
 
-    val activeRoute = callState.activeAudioRoute
-    val hasMultipleRoutes = callState.availableAudioRoutes.size > 2
-    val audioIcon = if (hasMultipleRoutes) {
-        when (activeRoute?.type) {
-            CallAudioRouteType.Bluetooth -> PhosphorIcons.Fill.Bluetooth
-            CallAudioRouteType.WiredHeadset -> PhosphorIcons.Fill.Headphones
-            CallAudioRouteType.Earpiece -> PhosphorIcons.Fill.Phone
-            else -> PhosphorIcons.Fill.SpeakerHigh
+    val resolvedAvatar = avatarMxc ?: callState.avatarMxc
+    val isGroupGrid = !callState.isDirect && callState.participants.size >= 2 && room != null
+    val hasPrimaryVideo = room != null && (remoteVideo != null || localVideo != null || isGroupGrid)
+
+    // Reset local/remote swap if either video disappears
+    LaunchedEffect(remoteVideo == null, localVideo == null) {
+        if (remoteVideo == null || localVideo == null) {
+            swapLocalPrimary = false
         }
-    } else {
-        PhosphorIcons.Fill.SpeakerHigh
     }
-    val audioLabel = if (hasMultipleRoutes) {
-        when (activeRoute?.type) {
-            CallAudioRouteType.Bluetooth -> activeRoute.label.take(10)
-            CallAudioRouteType.WiredHeadset -> "Headset"
-            CallAudioRouteType.Speaker -> "Speaker"
-            CallAudioRouteType.Earpiece -> "Phone"
-            else -> "Audio"
+
+    // Auto-hide chrome during immersive 1:1 video calls after 4.5s of inactivity
+    val canAutoHideChrome = !isInPictureInPictureMode &&
+        !isGroupGrid &&
+        remoteVideo != null &&
+        !showAudioSheet &&
+        !showParticipantsSheet &&
+        !callState.isOnHold &&
+        !callState.isReconnecting &&
+        !callState.isMuted &&
+        !reduced
+
+    LaunchedEffect(canAutoHideChrome, chromeVisible, chromeInteractionTick) {
+        if (!canAutoHideChrome) {
+            chromeVisible = true
+            return@LaunchedEffect
         }
-    } else {
-        "Speaker"
+        if (chromeVisible) {
+            delay(4_500L)
+            chromeVisible = false
+        }
     }
-    val audioButtonActive = if (hasMultipleRoutes) {
-        activeRoute?.type != CallAudioRouteType.Earpiece
-    } else {
-        callState.isSpeakerOn
+
+    // Clean, distraction-free OS Picture-in-Picture layout
+    if (isInPictureInPictureMode) {
+        PictureInPictureCallView(
+            callState = callState,
+            room = room,
+            remoteVideo = remoteVideo,
+            localVideo = localVideo,
+            avatarMxc = resolvedAvatar,
+            statusSubtitle = statusSubtitle,
+            modifier = modifier,
+        )
+        return
+    }
+
+    val isSpeakingNow = callState.isRemoteSpeaking || callState.isLocalSpeaking
+    val speakingBoost by animateFloatAsState(
+        targetValue = if (isSpeakingNow) 1f else 0f,
+        animationSpec = chatMotionSpec(ChatMotion.ease(280)),
+        label = "call_speaking_boost",
+    )
+
+    // Smooth vertical swipe-down-to-minimize gesture on voice stage
+    val dismissOffsetY = remember(callState.callId) { Animatable(0f) }
+    val dismissThresholdPx = with(density) { 120.dp.toPx() }
+    LaunchedEffect(hasPrimaryVideo) {
+        if (hasPrimaryVideo && dismissOffsetY.value != 0f) {
+            dismissOffsetY.snapTo(0f)
+        }
     }
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(CallStageTop, CallStageBottom))),
+            .graphicsLayer {
+                val y = dismissOffsetY.value
+                if (y > 0f) {
+                    translationY = y * 0.65f
+                    val progress = (y / (dismissThresholdPx * 3f)).coerceIn(0f, 1f)
+                    val s = 1f - 0.06f * progress
+                    scaleX = s
+                    scaleY = s
+                }
+            }
+            .pointerInput(hasPrimaryVideo, isGroupGrid) {
+                detectTapGestures(
+                    onTap = {
+                        if (hasPrimaryVideo && !isGroupGrid) {
+                            chromeVisible = !chromeVisible
+                            chromeInteractionTick++
+                        }
+                    },
+                )
+            }
+            .pointerInput(hasPrimaryVideo, reduced, onMinimize, endedStatusOverride) {
+                if (!hasPrimaryVideo && endedStatusOverride == null) {
+                    detectVerticalDragGestures(
+                        onDragCancel = {
+                            scope.launch {
+                                if (reduced) {
+                                    dismissOffsetY.snapTo(0f)
+                                } else {
+                                    dismissOffsetY.animateTo(0f, ChatMotion.settle())
+                                }
+                            }
+                        },
+                        onDragEnd = {
+                            if (dismissOffsetY.value >= dismissThresholdPx) {
+                                scope.launch { dismissOffsetY.snapTo(0f) }
+                                onMinimize()
+                            } else {
+                                scope.launch {
+                                    if (reduced) {
+                                        dismissOffsetY.snapTo(0f)
+                                    } else {
+                                        dismissOffsetY.animateTo(0f, ChatMotion.settle())
+                                    }
+                                }
+                            }
+                        },
+                        onVerticalDrag = { _, dragAmount ->
+                            scope.launch {
+                                val next = (dismissOffsetY.value + dragAmount).coerceAtLeast(0f)
+                                dismissOffsetY.snapTo(next)
+                            }
+                        },
+                    )
+                }
+            },
     ) {
+        // 1. Warm espresso cinema backdrop tinted subtly by contact swatch and blurred portrait
+        CallAmbientBackdrop(
+            seedKey = callState.roomId,
+            speakingBoost = speakingBoost,
+            avatarMxc = resolvedAvatar,
+        )
+
         val activeRoom = room
         val activeRemoteVideo = remoteVideo
         val activeLocalVideo = localVideo
 
-        if (activeRemoteVideo != null && activeRoom != null) {
-            LiveKitVideoView(
-                room = activeRoom,
-                videoTrack = activeRemoteVideo,
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-
-        if (activeLocalVideo != null && activeRoom != null) {
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .statusBarsPadding()
-                    .padding(top = 64.dp, end = 16.dp)
-                    .size(width = 112.dp, height = 162.dp),
-                shape = RoundedCornerShape(20.dp),
-                color = Color.Black,
-                border = BorderStroke(1.dp, CallDockBorder),
-            ) {
-                LiveKitVideoView(
+        // 2. Video layer (adaptive group grid OR 1:1 full-bleed stage with swappable focus)
+        when {
+            isGroupGrid && activeRoom != null -> {
+                GroupCallVideoGrid(
                     room = activeRoom,
-                    videoTrack = activeLocalVideo,
-                    modifier = Modifier.fillMaxSize(),
+                    participants = callState.participants,
+                    remoteVideoTracks = remoteVideoTracks,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .padding(top = 68.dp, bottom = 128.dp),
                 )
             }
+
+            activeRoom != null && (activeRemoteVideo != null || activeLocalVideo != null) -> {
+                val primaryTrack = if (swapLocalPrimary && activeLocalVideo != null) {
+                    activeLocalVideo
+                } else {
+                    activeRemoteVideo ?: activeLocalVideo
+                }
+                val primaryIsLocal = primaryTrack === activeLocalVideo
+                if (primaryTrack != null) {
+                    LiveKitVideoView(
+                        room = activeRoom,
+                        videoTrack = primaryTrack,
+                        mirror = primaryIsLocal && callState.isFrontCamera,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
         }
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 18.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Surface(
-                shape = RoundedCornerShape(99.dp),
-                color = CallDockSurface.copy(alpha = 0.86f),
-                border = BorderStroke(1.dp, CallDockBorder),
+        // 3. Soft edge scrims over video so chrome stays crisp over bright frames
+        if (hasPrimaryVideo && !isGroupGrid) {
+            AnimatedVisibility(
+                visible = chromeVisible,
+                enter = fadeIn(if (reduced) snap() else ChatMotion.ease(200)),
+                exit = fadeOut(if (reduced) snap() else ChatMotion.ease(220)),
+                modifier = Modifier.fillMaxSize(),
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        imageVector = PhosphorIcons.Fill.Lock,
-                        contentDescription = "Encrypted",
-                        tint = CallSage,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(
-                        text = if (callState.e2eeSFrameActive) "Private call" else "Voice & video call",
-                        color = CallWarmWhite,
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
-            }
-
-            Spacer(Modifier.weight(1f))
-
-            if (remoteVideo == null) {
-                Box(
-                    modifier = Modifier
-                        .size(134.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.06f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    TactileAvatar(
-                        seedKey = callState.roomId,
-                        displayName = callState.roomTitle,
-                        size = 112.dp,
-                    )
-                }
-                Spacer(Modifier.height(20.dp))
-            }
-
-            Text(
-                text = callState.roomTitle,
-                color = CallWarmWhite,
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = statusSubtitle,
-                color = CallWarmMuted,
-                style = MaterialTheme.typography.bodyMedium.tabular(),
-            )
-
-            Spacer(Modifier.weight(1.1f))
-
-            Surface(
-                shape = RoundedCornerShape(28.dp),
-                color = CallDockSurface.copy(alpha = 0.94f),
-                border = BorderStroke(1.dp, CallDockBorder),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 16.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    CallControlButton(
-                        icon = if (callState.isMuted) PhosphorIcons.Fill.MicrophoneSlash else PhosphorIcons.Fill.Microphone,
-                        label = if (callState.isMuted) "Unmute" else "Mute",
-                        active = callState.isMuted,
-                        onClick = onToggleMute,
-                    )
-                    Box {
-                        CallControlButton(
-                            icon = audioIcon,
-                            label = audioLabel,
-                            active = audioButtonActive,
-                            onClick = {
-                                if (callState.availableAudioRoutes.size > 2) {
-                                    showAudioPicker = true
-                                } else {
-                                    onToggleSpeaker()
-                                }
-                            },
-                        )
-                        DropdownMenu(
-                            expanded = showAudioPicker,
-                            onDismissRequest = { showAudioPicker = false },
-                            containerColor = CallDockSurface,
-                        ) {
-                            callState.availableAudioRoutes.forEach { route ->
-                                val isSelected = route.id == activeRoute?.id
-                                val routeIcon = when (route.type) {
-                                    CallAudioRouteType.Bluetooth -> PhosphorIcons.Fill.Bluetooth
-                                    CallAudioRouteType.WiredHeadset -> PhosphorIcons.Fill.Headphones
-                                    CallAudioRouteType.Speaker -> PhosphorIcons.Fill.SpeakerHigh
-                                    else -> PhosphorIcons.Fill.Phone
-                                }
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = route.label,
-                                            color = CallWarmWhite,
-                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                        )
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = routeIcon,
-                                            contentDescription = null,
-                                            tint = if (isSelected) CallSage else CallWarmMuted,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                    },
-                                    trailingIcon = if (isSelected) {
-                                        {
-                                            Icon(
-                                                imageVector = PhosphorIcons.Fill.Check,
-                                                contentDescription = "Selected",
-                                                tint = CallSage,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                        }
-                                    } else {
-                                        null
-                                    },
-                                    onClick = {
-                                        showAudioPicker = false
-                                        onSelectAudioRoute(route.id)
-                                    },
-                                )
-                            }
-                        }
-                    }
-                    CallControlButton(
-                        icon = if (callState.isVideo) PhosphorIcons.Fill.VideoCamera else PhosphorIcons.Fill.VideoCameraSlash,
-                        label = "Video",
-                        active = callState.isVideo,
-                        onClick = onToggleVideo,
-                    )
-                    if (callState.isVideo) {
-                        CallControlButton(
-                            icon = PhosphorIcons.Regular.CameraRotate,
-                            label = "Flip",
-                            active = false,
-                            onClick = onSwitchCamera,
-                        )
-                    }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Box(
-                            modifier = Modifier
-                                .size(58.dp)
-                                .clip(CircleShape)
-                                .background(CallEndCrimson)
-                                .tactileClickable(
-                                    onClick = onHangUp,
-                                    feedback = TactileFeedback.Confirm,
-                                    pressedScale = 0.91f,
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(170.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color.Black.copy(alpha = 0.68f), Color.Transparent),
                                 ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = PhosphorIcons.Fill.PhoneDisconnect,
-                                contentDescription = "End call",
-                                tint = Color.White,
-                                modifier = Modifier.size(25.dp),
-                            )
+                            ),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(210.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.74f)),
+                                ),
+                            ),
+                    )
+                }
+            }
+        }
+
+        // 4. Voice-call centered centerpiece (avatar + live speaking aura + name + tabular timer)
+        if (!hasPrimaryVideo) {
+            VoiceCallCenterpiece(
+                callState = callState,
+                avatarMxc = resolvedAvatar,
+                statusSubtitle = statusSubtitle,
+                isSpeaking = isSpeakingNow,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(bottom = 52.dp, start = 24.dp, end = 24.dp),
+            )
+        }
+
+        // 5. Draggable corner-snapping self-view PiP when both tracks exist (or in group call with local video)
+        val pipTrack = when {
+            activeRoom == null -> null
+            isGroupGrid && activeLocalVideo != null -> activeLocalVideo
+            activeRemoteVideo != null && activeLocalVideo != null -> {
+                if (swapLocalPrimary) activeRemoteVideo else activeLocalVideo
+            }
+            else -> null
+        }
+        val pipIsLocal = pipTrack === activeLocalVideo
+        val primaryRemotePeer = remember(callState.participants, remoteVideoTracks) {
+            CallLayoutLogic.selectPrimaryRemoteParticipant(
+                remoteParticipants = callState.participants,
+                remoteVideoIds = remoteVideoTracks.keys,
+            )
+        }
+        if (pipTrack != null && activeRoom != null) {
+            DraggableSelfPreviewPip(
+                room = activeRoom,
+                videoTrack = pipTrack,
+                mirror = pipIsLocal && callState.isFrontCamera,
+                pipLabel = if (pipIsLocal) "You" else (primaryRemotePeer?.displayName ?: callState.roomTitle),
+                isSpeaking = if (pipIsLocal) callState.isLocalSpeaking else callState.isRemoteSpeaking,
+                isMuted = if (pipIsLocal) callState.isMuted else (primaryRemotePeer?.isMuted == true),
+                showFlipButton = pipIsLocal && callState.isVideo,
+                topClearance = if (chromeVisible) 112.dp else 44.dp,
+                bottomClearance = if (chromeVisible) 142.dp else 32.dp,
+                onTapSwap = {
+                    if (!isGroupGrid && activeRemoteVideo != null && activeLocalVideo != null) {
+                        swapLocalPrimary = !swapLocalPrimary
+                    }
+                    chromeInteractionTick++
+                },
+                onFlipCamera = {
+                    if (callState.isVideo) onSwitchCamera()
+                    chromeInteractionTick++
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+            )
+        }
+
+        // 6. Top bar (and compact video-call identity header; hidden cleanly during ended beat)
+        val showParticipantsChip = !callState.isDirect || callState.remoteParticipantCount > 1
+        // Show top-right camera flip only when local video is full-screen without a self-PiP button
+        val showTopBarCameraFlip = callState.isVideo && !showParticipantsChip && !(pipTrack != null && pipIsLocal)
+        AnimatedVisibility(
+            visible = endedStatusOverride == null && (chromeVisible || isGroupGrid),
+            enter = fadeIn(if (reduced) snap() else ChatMotion.ease(200)) +
+                slideInVertically(if (reduced) snap() else ChatMotion.ease(220)) { -it / 3 },
+            exit = fadeOut(if (reduced) snap() else ChatMotion.ease(180)) +
+                slideOutVertically(if (reduced) snap() else ChatMotion.ease(180)) { -it / 3 },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                CallTopBar(
+                    callState = callState,
+                    showCameraFlip = showTopBarCameraFlip,
+                    showParticipantsChip = showParticipantsChip,
+                    onMinimize = onMinimize,
+                    onSwitchCamera = {
+                        chromeInteractionTick++
+                        onSwitchCamera()
+                    },
+                    onOpenParticipants = {
+                        chromeInteractionTick++
+                        showParticipantsSheet = true
+                    },
+                )
+
+                // Compact title + timer under top bar when video occupies the stage
+                if (hasPrimaryVideo) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = callState.roomTitle,
+                        color = CallStageTokens.WarmIvory,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (isSpeakingNow) {
+                            VoiceActivityBars(active = true, tint = CallStageTokens.Sage)
                         }
-                        Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "End",
-                            color = CallWarmMuted,
-                            style = MaterialTheme.typography.labelSmall,
+                            text = statusSubtitle,
+                            color = CallStageTokens.WarmSand,
+                            style = MaterialTheme.typography.bodySmall.tabular(),
                         )
                     }
                 }
             }
         }
+
+        // 7. Floating Call Controls Dock (hidden cleanly during brief "Call ended" beat)
+        AnimatedVisibility(
+            visible = endedStatusOverride == null && (chromeVisible || isGroupGrid),
+            enter = fadeIn(if (reduced) snap() else ChatMotion.ease(200)) +
+                slideInVertically(if (reduced) snap() else ChatMotion.ease(240)) { it / 2 },
+            exit = fadeOut(if (reduced) snap() else ChatMotion.ease(180)) +
+                slideOutVertically(if (reduced) snap() else ChatMotion.ease(180)) { it / 2 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 22.dp),
+        ) {
+            CallControlsDock(
+                callState = callState,
+                onToggleMute = {
+                    chromeInteractionTick++
+                    onToggleMute()
+                },
+                onAudioRoutePrimaryClick = {
+                    chromeInteractionTick++
+                    if (callState.availableAudioRoutes.size > 2) {
+                        showAudioSheet = true
+                    } else {
+                        onToggleSpeaker()
+                    }
+                },
+                onOpenAudioRouteSheet = {
+                    chromeInteractionTick++
+                    showAudioSheet = true
+                },
+                onToggleVideo = {
+                    chromeInteractionTick++
+                    onToggleVideo()
+                },
+                onHangUp = onHangUp,
+            )
+        }
+    }
+
+    if (showAudioSheet && callState.availableAudioRoutes.isNotEmpty()) {
+        CallAudioRouteSheet(
+            routes = callState.availableAudioRoutes,
+            activeRouteId = callState.activeAudioRoute?.id,
+            onSelectRoute = onSelectAudioRoute,
+            onDismiss = { showAudioSheet = false },
+        )
+    }
+
+    if (showParticipantsSheet) {
+        CallParticipantsSheet(
+            callState = callState,
+            onDismiss = { showParticipantsSheet = false },
+        )
     }
 }
 
 @Composable
-private fun LiveKitVideoView(
-    room: Room,
-    videoTrack: VideoTrack,
+private fun VoiceCallCenterpiece(
+    callState: ActiveCallUiState,
+    avatarMxc: String?,
+    statusSubtitle: String,
+    isSpeaking: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
-    val renderer = remember(room) {
-        TextureViewRenderer(context).apply {
-            room.initVideoRenderer(this)
-            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-            setEnableHardwareScaler(true)
-        }
+    val isConnectingOrRinging = callState.connectedSinceMs == null && !callState.isOnHold
+    val auraEnergy = when {
+        callState.isOnHold -> 0.04f
+        isSpeaking -> 0.96f
+        isConnectingOrRinging -> 0.48f
+        else -> 0.16f
     }
 
-    DisposableEffect(videoTrack, renderer) {
-        videoTrack.addRenderer(renderer)
-        onDispose {
-            videoTrack.removeRenderer(renderer)
-        }
-    }
-
-    DisposableEffect(renderer) {
-        onDispose {
-            renderer.release()
-        }
-    }
-
-    AndroidView(
-        factory = { renderer },
+    Column(
         modifier = modifier,
-    )
-}
-
-@Composable
-private fun CallControlButton(
-    icon: ImageVector,
-    label: String,
-    active: Boolean,
-    onClick: () -> Unit,
-) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
         Box(
-            modifier = Modifier
-                .size(54.dp)
-                .clip(CircleShape)
-                .background(if (active) CallWarmWhite else Color.White.copy(alpha = 0.12f))
-                .tactileClickable(onClick = onClick, pressedScale = 0.91f),
+            modifier = Modifier.size(268.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = if (active) Color(0xFF1F1A17) else CallWarmWhite,
-                modifier = Modifier.size(22.dp),
+            OrganicVoiceBlobAura(
+                seedKey = callState.roomId,
+                activeEnergy = auraEnergy,
+                isRinging = isConnectingOrRinging,
+                canvasSize = 268.dp,
+                avatarDiameter = 132.dp,
+            )
+
+            TactileAvatar(
+                seedKey = callState.roomId,
+                displayName = callState.roomTitle,
+                avatarModel = matrixAvatarRequest(avatarMxc),
+                size = 130.dp,
+                modifier = Modifier.dropShadow(
+                    CircleShape,
+                    Shadow(
+                        radius = 22.dp,
+                        color = Color.Black.copy(alpha = 0.48f),
+                        offset = DpOffset(0.dp, 8.dp),
+                    ),
+                ),
             )
         }
-        Spacer(Modifier.height(6.dp))
+
+        Spacer(Modifier.height(10.dp))
+
         Text(
-            text = label,
-            color = CallWarmMuted,
-            style = MaterialTheme.typography.labelSmall,
+            text = callState.roomTitle,
+            color = CallStageTokens.WarmIvory,
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+
+        Spacer(Modifier.height(8.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (isSpeaking) {
+                VoiceActivityBars(active = true, tint = CallStageTokens.Sage)
+            }
+            Text(
+                text = if (!callState.isDirect && callState.activeSpeakerName != null) {
+                    "${callState.activeSpeakerName} · $statusSubtitle"
+                } else {
+                    statusSubtitle
+                },
+                color = if (isSpeaking) CallStageTokens.WarmIvory else CallStageTokens.WarmSand,
+                style = MaterialTheme.typography.bodyMedium.tabular(),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
