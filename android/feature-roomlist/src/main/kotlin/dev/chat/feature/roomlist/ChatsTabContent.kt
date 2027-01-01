@@ -2,6 +2,7 @@ package dev.chat.feature.roomlist
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -331,10 +332,14 @@ internal fun ChatsDestinationContent(
                                 } else {
                                     PhosphorIcons.Fill.PushPin
                                 },
-                                rightActionColor = if (room.unreadCount > 0) palette.onlineGreen else palette.accent,
+                                rightActionColor = if (room.unreadCount > 0) {
+                                    Color(0xFF27724E)
+                                } else {
+                                    palette.accent
+                                },
                                 leftActionLabel = if (room.isMuted) "Unmute" else "Mute",
                                 leftActionIcon = if (room.isMuted) PhosphorIcons.Fill.Bell else PhosphorIcons.Fill.BellSlash,
-                                leftActionColor = palette.warning,
+                                leftActionColor = Color(0xFF9E5A10),
                                 onSwipeRight = {
                                     if (room.unreadCount > 0) {
                                         onMarkRead(room)
@@ -619,8 +624,8 @@ private fun SwipeableRoomRow(
     val scope = rememberCoroutineScope()
     val reduced = rememberReducedMotion()
 
-    val maxDragPx = with(density) { 92.dp.toPx() }
-    val thresholdPx = with(density) { 58.dp.toPx() }
+    val maxDragPx = with(density) { 140.dp.toPx() }
+    val thresholdPx = with(density) { 96.dp.toPx() }
     val offsetX = remember(roomId) { Animatable(0f) }
     var hapticFired by remember(roomId) { mutableStateOf(false) }
 
@@ -688,9 +693,9 @@ private fun SwipeableRoomRow(
                                 val damped = if (abs(cur) >= thresholdPx &&
                                     ((cur > 0f && dragAmount > 0f) || (cur < 0f && dragAmount < 0f))
                                 ) {
-                                    dragAmount * 0.24f
+                                    dragAmount * 0.30f
                                 } else {
-                                    dragAmount * 0.64f
+                                    dragAmount * 0.90f
                                 }
                                 val next = (cur + damped).coerceIn(-maxDragPx, maxDragPx)
                                 scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -715,43 +720,67 @@ private fun SwipeableRoomRow(
             val bgColor = if (isRight) rightActionColor else leftActionColor
             val icon = if (isRight) rightActionIcon else leftActionIcon
             val label = if (isRight) rightActionLabel else leftActionLabel
+            val restingAlpha = if (palette.isDark) 0.22f else 0.14f
+            val laneBg by animateColorAsState(
+                targetValue = if (reached) bgColor else bgColor.copy(alpha = restingAlpha),
+                animationSpec = tween(if (reduced) 1 else 140),
+                label = "swipe_lane_bg",
+            )
+            val labelColor by animateColorAsState(
+                targetValue = if (reached) Color.White else MaterialTheme.colorScheme.onSurface,
+                animationSpec = tween(if (reduced) 1 else 140),
+                label = "swipe_label_color",
+            )
             Box(
                 modifier = Modifier
                     .matchParentSize()
-                    .background(bgColor.copy(alpha = if (reached) 0.22f else 0.12f))
-                    .padding(horizontal = 20.dp),
+                    .background(laneBg),
                 contentAlignment = if (isRight) AbsoluteAlignment.CenterLeft else AbsoluteAlignment.CenterRight,
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.graphicsLayer {
-                        val p = (abs(offsetX.value) / thresholdPx).coerceIn(0f, 1.15f)
-                        val s = if (p >= 1f) 1.04f else (0.82f + 0.18f * p)
-                        scaleX = s
-                        scaleY = s
-                        alpha = (p * 1.3f).coerceIn(0f, 1f)
-                    },
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier
+                        .widthIn(min = 84.dp, max = 128.dp)
+                        .padding(horizontal = 12.dp)
+                        .graphicsLayer {
+                            val p = (abs(offsetX.value) / thresholdPx).coerceIn(0f, 1.1f)
+                            val s = if (reduced) {
+                                1f
+                            } else if (p >= 1f) {
+                                1.06f
+                            } else {
+                                0.88f + 0.12f * p
+                            }
+                            scaleX = s
+                            scaleY = s
+                            alpha = (p * 1.4f).coerceIn(0f, 1f)
+                        },
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(34.dp)
+                            .size(32.dp)
                             .clip(CircleShape)
-                            .background(if (reached) bgColor else bgColor.copy(alpha = 0.22f)),
+                            .background(
+                                if (reached) Color.White.copy(alpha = 0.20f) else bgColor,
+                            ),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             imageVector = icon,
                             contentDescription = null,
-                            tint = if (reached) Color.White else bgColor,
+                            tint = Color.White,
                             modifier = Modifier.size(16.dp),
                         )
                     }
                     Text(
                         text = label,
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = bgColor,
+                        color = labelColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        softWrap = false,
                     )
                 }
             }
