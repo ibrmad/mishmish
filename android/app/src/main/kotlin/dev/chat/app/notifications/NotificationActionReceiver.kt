@@ -121,6 +121,12 @@ class NotificationActionReceiver : BroadcastReceiver() {
                                 repository.sendCallHangupFromNotification(ended.roomId, ended.callId)
                             }
                         }
+
+                        MishmishNotificationManager.ACTION_TOGGLE_CALL_MUTE -> {
+                            withContext(Dispatchers.Main.immediate) {
+                                app.telecomCallManager.toggleMute()
+                            }
+                        }
                     }
                 }
             } catch (_: TimeoutCancellationException) {

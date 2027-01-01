@@ -69,6 +69,7 @@ object MishmishNotificationManager {
     const val ACTION_MARK_READ = "sh.mishmi.app.ACTION_MARK_READ"
     const val ACTION_DECLINE_CALL = "sh.mishmi.app.ACTION_DECLINE_CALL"
     const val ACTION_END_ACTIVE_CALL = "sh.mishmi.app.ACTION_END_ACTIVE_CALL"
+    const val ACTION_TOGGLE_CALL_MUTE = "sh.mishmi.app.ACTION_TOGGLE_CALL_MUTE"
     const val KEY_QUICK_REPLY_TEXT = "key_quick_reply_text"
 
     private const val CALL_NOTIFICATION_OFFSET = 100_000

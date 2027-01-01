@@ -11,13 +11,20 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.runtime.CompositionLocalProvider
 import dev.chat.app.BuildConfig
@@ -30,13 +37,17 @@ import dev.chat.core.design.components.rememberReducedMotion
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -56,6 +67,7 @@ import dev.chat.core.design.components.GlassSnackbarHost
 import dev.chat.core.design.theme.LocalChatPalette
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,11 +84,16 @@ import dev.chat.core.rust.model.RoomSummaryUi
 import dev.chat.core.rust.repo.AuthState
 import dev.chat.core.rust.repo.ChatRepository
 import dev.chat.feature.auth.AuthScreen
+import dev.chat.feature.calls.ActiveCallUiState
 import dev.chat.feature.calls.CallOverlayScreen
+import dev.chat.feature.calls.DockedVoiceCallBanner
 import dev.chat.feature.calls.IncomingCallOverlay
+import dev.chat.feature.calls.IncomingCallUiState
+import dev.chat.feature.calls.MinimizedVideoCallPipOverlay
 import dev.chat.feature.calls.TelecomCallManager
 import dev.chat.feature.roomlist.RoomListScreen
 import dev.chat.feature.timeline.TimelineScreen
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -84,6 +101,7 @@ private data class PendingCallRequest(
     val callId: String,
     val roomId: String,
     val roomTitle: String,
+    val avatarMxc: String? = null,
     val isVideo: Boolean,
     val isDirect: Boolean,
     val isOutgoing: Boolean,
@@ -111,6 +129,10 @@ fun ChatAppNavigation(
     repository: ChatRepository,
     callManager: TelecomCallManager,
     modifier: Modifier = Modifier,
+    isInPictureInPictureMode: Boolean = false,
+    expandActiveCallNonce: Int = 0,
+    onSystemBarDarkOverrides: (forceDarkStatusBars: Boolean, forceDarkNavigationBars: Boolean) -> Unit = { _, _ -> },
+    onCallMinimizedChanged: (Boolean) -> Unit = {},
     deepLinkRoom: DeepLinkRoomIntent? = null,
     onConsumeDeepLinkRoom: () -> Unit = {},
     deepLinkCall: DeepLinkCallIntent? = null,
@@ -135,8 +157,55 @@ fun ChatAppNavigation(
     var highlightEventId by rememberSaveable { mutableStateOf<String?>(null) }
     var fallbackActiveRoom by remember { mutableStateOf<RoomSummaryUi?>(null) }
     var pendingCall by remember { mutableStateOf<PendingCallRequest?>(null) }
+    var isCallMinimized by rememberSaveable { mutableStateOf(false) }
+    var lastRenderedActiveCall by remember { mutableStateOf<ActiveCallUiState?>(null) }
+    var lastRenderedIncomingCall by remember { mutableStateOf<IncomingCallUiState?>(null) }
+    var endedBeatState by remember { mutableStateOf<Pair<ActiveCallUiState, String>?>(null) }
     var notifPermissionGranted by remember {
         mutableStateOf(MishmishNotificationManager.hasNotificationPermission(context))
+    }
+
+    val reducedMotion = rememberReducedMotion()
+
+    LaunchedEffect(activeCall?.callId) {
+        if (activeCall != null) {
+            endedBeatState = null
+            isCallMinimized = false
+        } else {
+            val ended = lastRenderedActiveCall
+            val connectedSince = ended?.connectedSinceMs
+            if (ended != null && connectedSince != null && !isCallMinimized && !reducedMotion && !isInPictureInPictureMode) {
+                val elapsed = (System.currentTimeMillis() - connectedSince).coerceAtLeast(0L)
+                val sec = elapsed / 1_000L
+                val label = if (sec >= 3_600L) {
+                    String.format(java.util.Locale.US, "Call ended · %d:%02d:%02d", sec / 3_600L, (sec % 3_600L) / 60L, sec % 60L)
+                } else {
+                    String.format(java.util.Locale.US, "Call ended · %02d:%02d", (sec % 3_600L) / 60L, sec % 60L)
+                }
+                endedBeatState = ended to label
+                delay(650L)
+                endedBeatState = null
+            }
+            isCallMinimized = false
+        }
+    }
+    LaunchedEffect(expandActiveCallNonce) {
+        if (expandActiveCallNonce > 0) {
+            isCallMinimized = false
+        }
+    }
+    LaunchedEffect(isInPictureInPictureMode) {
+        if (isInPictureInPictureMode) {
+            isCallMinimized = false
+        }
+    }
+    SideEffect {
+        if (activeCall != null) {
+            lastRenderedActiveCall = activeCall
+        }
+        if (incomingCall != null) {
+            lastRenderedIncomingCall = incomingCall
+        }
     }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -241,6 +310,10 @@ fun ChatAppNavigation(
                 activeRoomId = null
                 fallbackActiveRoom = null
                 pendingInviteRoom = null
+                endedBeatState = null
+                lastRenderedActiveCall = null
+                lastRenderedIncomingCall = null
+                isCallMinimized = false
                 if (wasLiveSession) {
                     wasLiveSession = false
                     onConsumeSharedContent()
@@ -251,6 +324,8 @@ fun ChatAppNavigation(
     }
 
     fun startVerifiedLiveKitCall(req: PendingCallRequest) {
+        isCallMinimized = false
+        val resolvedAvatar = req.avatarMxc ?: rooms.find { it.roomId == req.roomId }?.avatarMxc
         callManager.startLocalCallSession(
             callId = req.callId,
             roomId = req.roomId,
@@ -259,6 +334,7 @@ fun ChatAppNavigation(
             isDirect = req.isDirect,
             isOutgoing = req.isOutgoing,
             sframeEnabled = true,
+            avatarMxc = resolvedAvatar,
         )
         if (req.isOutgoing) {
             repository.sendCallRing(req.roomId, req.callId, req.isVideo)
@@ -403,6 +479,7 @@ fun ChatAppNavigation(
                 callId = recentIncoming.callId,
                 roomId = room.roomId,
                 roomTitle = room.displayName,
+                avatarMxc = room.avatarMxc,
                 isVideo = isVideo || recentIncoming.isVideo,
                 isDirect = room.isDirect,
                 isOutgoing = false,
@@ -412,6 +489,7 @@ fun ChatAppNavigation(
                 callId = UUID.randomUUID().toString(),
                 roomId = room.roomId,
                 roomTitle = room.displayName,
+                avatarMxc = room.avatarMxc,
                 isVideo = isVideo,
                 isDirect = room.isDirect,
                 isOutgoing = true,
@@ -420,31 +498,370 @@ fun ChatAppNavigation(
         requestPermissionsAndConnect(req)
     }
 
+    val currentCall = activeCall
+    val ringingCall = incomingCall
+    val hasMinimizedVideo = currentCall?.hasActiveVideoSurface == true
+    val showFullScreenCall = (currentCall != null && (!isCallMinimized || isInPictureInPictureMode)) ||
+        (currentCall == null && endedBeatState != null && !isInPictureInPictureMode)
+    val showMinimizedCall = currentCall != null && isCallMinimized && !isInPictureInPictureMode
+    val showDockedVoiceBanner = showMinimizedCall && !hasMinimizedVideo
+    val showMinimizedVideoPip = showMinimizedCall && hasMinimizedVideo
+    val showIncomingCall = currentCall == null && endedBeatState == null && ringingCall != null
+
+    // Single authoritative source of truth for system bar icon polarity and PiP eligibility across all call states
+    val needDarkStatusBars = (showFullScreenCall && !isInPictureInPictureMode) || showIncomingCall || showDockedVoiceBanner
+    val needDarkNavBars = (showFullScreenCall && !isInPictureInPictureMode) || showIncomingCall
+    LaunchedEffect(needDarkStatusBars, needDarkNavBars) {
+        onSystemBarDarkOverrides(needDarkStatusBars, needDarkNavBars)
+    }
+    LaunchedEffect(isCallMinimized) {
+        onCallMinimizedChanged(isCallMinimized)
+    }
+
+    val resolvedActiveAvatar = remember(currentCall?.roomId, currentCall?.avatarMxc, lastRenderedActiveCall?.roomId, rooms) {
+        val target = currentCall ?: lastRenderedActiveCall
+        target?.avatarMxc ?: target?.roomId?.let { id -> rooms.find { it.roomId == id }?.avatarMxc }
+    }
+    val resolvedIncomingAvatar = remember(ringingCall?.roomId, ringingCall?.avatarMxc, lastRenderedIncomingCall?.roomId, rooms) {
+        val target = ringingCall ?: lastRenderedIncomingCall
+        target?.avatarMxc ?: target?.roomId?.let { id -> rooms.find { it.roomId == id }?.avatarMxc }
+    }
+
+    fun hangUpCurrentCall() {
+        val ended = callManager.endCall()
+        if (ended != null) {
+            repository.sendCallHangup(ended.roomId, ended.callId)
+        }
+    }
+
     Box(modifier = modifier.fillMaxSize()) {
-        val currentCall = activeCall
-        val ringingCall = incomingCall
-        when {
-            currentCall != null -> {
-                CallOverlayScreen(
-                    callState = currentCall,
+        // Base app column: docked minimized voice-call strip pushes app headers cleanly down without overlap
+        Column(modifier = Modifier.fillMaxSize()) {
+            AnimatedVisibility(
+                visible = showDockedVoiceBanner,
+                enter = if (reducedMotion) fadeIn(tween(1)) else expandVertically(tween(220, easing = ChatMotion.EaseOutQuint)) + fadeIn(tween(160)),
+                exit = if (reducedMotion) fadeOut(tween(1)) else shrinkVertically(tween(180, easing = ChatMotion.EaseOutQuint)) + fadeOut(tween(140)),
+            ) {
+                val miniCall = currentCall ?: lastRenderedActiveCall
+                if (miniCall != null) {
+                    DockedVoiceCallBanner(
+                        callState = miniCall,
+                        avatarMxc = resolvedActiveAvatar,
+                        onExpand = { isCallMinimized = false },
+                        onToggleMute = callManager::toggleMute,
+                        onHangUp = ::hangUpCurrentCall,
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxSize()
+                    .then(
+                        if (showDockedVoiceBanner) {
+                            Modifier.consumeWindowInsets(WindowInsets.statusBars)
+                        } else {
+                            Modifier
+                        },
+                    ),
+            ) {
+                // Base app layer stays mounted during calls so minimizing preserves scroll & composer state
+                if (authState is AuthState.NeedsLogin || authState is AuthState.Authenticating) {
+            AuthScreen(
+                isLoading = authState is AuthState.Authenticating,
+                errorMessage = authError,
+                defaultHomeserver = if (BuildConfig.DEBUG) "http://127.0.0.1:8008" else "https://mishmi.sh",
+                onDiscoverServer = repository::discoverHomeserver,
+                onLogin = { url, user, pass ->
+                    repository.loginWithPassword(url, user, pass)
+                },
+                onRegister = { url, user, pass, inviteCode ->
+                    repository.registerWithToken(url, user, pass, inviteCode)
+                },
+                onStartOidcLogin = { url ->
+                    val res = repository.startOidcLogin(url)
+                    res.mapCatching { authUrl ->
+                        val parsed = Uri.parse(authUrl)
+                        val scheme = parsed.scheme?.lowercase()
+                        val isAllowed = scheme == "https" ||
+                            (BuildConfig.DEBUG && scheme == "http" && parsed.host in setOf("127.0.0.1", "localhost"))
+                        if (!isAllowed || parsed.host.isNullOrBlank()) {
+                            repository.cancelPendingOidcLogin()
+                            error("Unsupported sign-in address")
+                        }
+                        val browserIntent = Intent(Intent.ACTION_VIEW, parsed).apply {
+                            addCategory(Intent.CATEGORY_BROWSABLE)
+                            // Hint Chrome/Firefox/Brave to open as an in-app Custom Tab
+                            val customTabsExtras = Bundle().apply {
+                                putBinder("android.support.customtabs.extra.SESSION", null as IBinder?)
+                            }
+                            putExtras(customTabsExtras)
+                        }
+                        try {
+                            context.startActivity(browserIntent)
+                        } catch (_: Exception) {
+                            repository.cancelPendingOidcLogin()
+                            error("No browser app found to complete sign-in")
+                        }
+                    }
+                },
+                onContinueOfflineDemo = repository::enterOfflineDemo,
+            )
+        } else {
+            BackHandler(enabled = activeRoomId != null && !showFullScreenCall && !showIncomingCall) {
+                activeRoomId = null
+            }
+
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val isWide = maxWidth >= 600.dp
+                val resolvedRoom = remember(activeRoomId, rooms, fallbackActiveRoom) {
+                    activeRoomId?.let { id ->
+                        rooms.find { it.roomId == id }
+                            ?: fallbackActiveRoom?.takeIf { it.roomId == id }
+                    }
+                }
+
+                if (isWide) {
+                    val palette = LocalChatPalette.current
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .weight(0.42f)
+                                .fillMaxHeight(),
+                        ) {
+                            RoomListScreen(
+                                repository = repository,
+                                onRoomClick = ::handleRoomSelection,
+                                onSearchHitClick = { selected, eventId ->
+                                    fallbackActiveRoom = selected
+                                    highlightEventId = eventId
+                                    activeRoomId = selected.roomId
+                                },
+                                onJoinActiveCall = { launchOutgoingCall(it, isVideo = false) },
+                                onStartVideoCall = { launchOutgoingCall(it, isVideo = true) },
+                                hasNotificationPermission = notifPermissionGranted,
+                                onConfigureNotifications = ::requestNotificationPermissionOrSync,
+                                onSendTestNotification = ::sendTestNotificationWithPermission,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .fillMaxHeight()
+                                .background(palette.divider),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .weight(0.58f)
+                                .fillMaxHeight()
+                                .background(palette.canvasBackground),
+                        ) {
+                            if (resolvedRoom != null) {
+                                TimelineScreen(
+                                    room = resolvedRoom,
+                                    repository = repository,
+                                    onBack = {
+                                        activeRoomId = null
+                                        highlightEventId = null
+                                    },
+                                    onStartVoiceCall = { launchOutgoingCall(resolvedRoom, isVideo = false) },
+                                    onStartVideoCall = { launchOutgoingCall(resolvedRoom, isVideo = true) },
+                                    showBackButton = false,
+                                    initialHighlightEventId = highlightEventId,
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "Select a conversation",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = palette.secondaryText,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    val reduced = rememberReducedMotion()
+                    @OptIn(ExperimentalSharedTransitionApi::class)
+                    SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
+                        CompositionLocalProvider(LocalSharedTransitionScope provides this) {
+                            AnimatedContent(
+                                targetState = activeRoomId,
+                                transitionSpec = {
+                                    if (reduced) {
+                                        fadeIn(tween(1)) togetherWith fadeOut(tween(1))
+                                    } else if (targetState != null) {
+                                        // Crisp directional push with subtle parallax recoil + hero avatar flight
+                                        (slideInHorizontally(
+                                            animationSpec = tween(280, easing = ChatMotion.EaseOutQuint),
+                                        ) { it / 4 } + fadeIn(tween(220, easing = ChatMotion.EaseOutQuint)))
+                                            .togetherWith(
+                                                slideOutHorizontally(
+                                                    animationSpec = tween(260, easing = ChatMotion.EaseOutQuint),
+                                                ) { -it / 10 } + fadeOut(tween(180)),
+                                            )
+                                    } else {
+                                        (slideInHorizontally(
+                                            animationSpec = tween(260, easing = ChatMotion.EaseOutQuint),
+                                        ) { -it / 10 } + fadeIn(tween(200, easing = ChatMotion.EaseOutQuint)))
+                                            .togetherWith(
+                                                slideOutHorizontally(
+                                                    animationSpec = tween(240, easing = ChatMotion.EaseOutQuint),
+                                                ) { it / 4 } + fadeOut(tween(160)),
+                                            )
+                                    }
+                                },
+                                label = "room_timeline_transition",
+                            ) { targetRoomId ->
+                                CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                                    val compactRoom = remember(targetRoomId, rooms, fallbackActiveRoom) {
+                                        targetRoomId?.let { id ->
+                                            rooms.find { it.roomId == id }
+                                                ?: fallbackActiveRoom?.takeIf { it.roomId == id }
+                                        }
+                                    }
+
+                                    if (compactRoom == null) {
+                                        RoomListScreen(
+                                            repository = repository,
+                                            onRoomClick = ::handleRoomSelection,
+                                            onSearchHitClick = { selected, eventId ->
+                                                fallbackActiveRoom = selected
+                                                highlightEventId = eventId
+                                                activeRoomId = selected.roomId
+                                            },
+                                            onJoinActiveCall = { launchOutgoingCall(it, isVideo = false) },
+                                            onStartVideoCall = { launchOutgoingCall(it, isVideo = true) },
+                                            hasNotificationPermission = notifPermissionGranted,
+                                            onConfigureNotifications = ::requestNotificationPermissionOrSync,
+                                            onSendTestNotification = ::sendTestNotificationWithPermission,
+                                        )
+                                    } else {
+                                        TimelineScreen(
+                                            room = compactRoom,
+                                            repository = repository,
+                                            onBack = {
+                                                activeRoomId = null
+                                                highlightEventId = null
+                                            },
+                                            onStartVoiceCall = { launchOutgoingCall(compactRoom, isVideo = false) },
+                                            onStartVideoCall = { launchOutgoingCall(compactRoom, isVideo = true) },
+                                            initialHighlightEventId = highlightEventId,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+            }
+        }
+
+        // Minimized in-app video call floating PiP (draggable, corner-snapping)
+        AnimatedVisibility(
+            visible = showMinimizedVideoPip,
+            enter = if (reducedMotion) {
+                fadeIn(tween(1))
+            } else {
+                fadeIn(tween(200, easing = ChatMotion.EaseOutQuint)) +
+                    scaleIn(tween(220, easing = ChatMotion.EaseOutQuint), initialScale = 0.88f)
+            },
+            exit = if (reducedMotion) {
+                fadeOut(tween(1))
+            } else {
+                fadeOut(tween(150)) + scaleOut(tween(160), targetScale = 0.90f)
+            },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            val miniCall = currentCall ?: lastRenderedActiveCall
+            if (miniCall != null) {
+                MinimizedVideoCallPipOverlay(
+                    callState = miniCall,
                     callManager = callManager,
+                    onExpand = { isCallMinimized = false },
+                )
+            }
+        }
+
+        // Registered AFTER the base app tree so LIFO OnBackPressedDispatcher gives call overlays priority
+        // over underlying Timeline/RoomInfo/MediaViewer BackHandlers.
+        BackHandler(enabled = showFullScreenCall && !isInPictureInPictureMode) {
+            if (currentCall != null) {
+                isCallMinimized = true
+            }
+        }
+        BackHandler(enabled = showIncomingCall) {
+            // Keep incoming call focused until the user explicitly accepts or declines
+        }
+
+        // Full-screen active call stage (or OS Picture-in-Picture mode, plus brief "Call ended" beat)
+        AnimatedVisibility(
+            visible = showFullScreenCall,
+            enter = if (reducedMotion || isInPictureInPictureMode) {
+                fadeIn(tween(1))
+            } else {
+                fadeIn(tween(220, easing = ChatMotion.EaseOutQuint)) +
+                    slideInVertically(tween(280, easing = ChatMotion.EaseOutQuint)) { it / 6 } +
+                    scaleIn(tween(280, easing = ChatMotion.EaseOutQuint), initialScale = 0.96f)
+            },
+            exit = if (reducedMotion || isInPictureInPictureMode) {
+                fadeOut(tween(1))
+            } else {
+                fadeOut(tween(180)) +
+                    slideOutVertically(tween(220, easing = ChatMotion.EaseOutQuint)) { it / 6 } +
+                    scaleOut(tween(220, easing = ChatMotion.EaseOutQuint), targetScale = 0.95f)
+            },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            val active = currentCall ?: endedBeatState?.first ?: lastRenderedActiveCall
+            if (active != null) {
+                CallOverlayScreen(
+                    callState = active,
+                    callManager = callManager,
+                    avatarMxc = resolvedActiveAvatar,
+                    isInPictureInPictureMode = isInPictureInPictureMode,
+                    endedStatusOverride = if (currentCall == null) endedBeatState?.second else null,
+                    onMinimize = {
+                        if (currentCall != null) isCallMinimized = true
+                    },
                     onToggleMute = callManager::toggleMute,
                     onToggleSpeaker = callManager::toggleSpeaker,
                     onSelectAudioRoute = callManager::selectAudioRoute,
                     onToggleVideo = ::toggleVideoWithPermission,
                     onSwitchCamera = callManager::switchCamera,
-                    onHangUp = {
-                        val ended = callManager.endCall()
-                        if (ended != null) {
-                            repository.sendCallHangup(ended.roomId, ended.callId)
-                        }
-                    },
+                    onHangUp = ::hangUpCurrentCall,
                 )
             }
+        }
 
-            ringingCall != null -> {
+        // Full-screen incoming call stage
+        AnimatedVisibility(
+            visible = showIncomingCall,
+            enter = if (reducedMotion) {
+                fadeIn(tween(1))
+            } else {
+                fadeIn(tween(240, easing = ChatMotion.EaseOutQuint)) +
+                    scaleIn(tween(260, easing = ChatMotion.EaseOutQuint), initialScale = 0.96f)
+            },
+            exit = if (reducedMotion) {
+                fadeOut(tween(1))
+            } else {
+                fadeOut(tween(180))
+            },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            val incoming = ringingCall ?: lastRenderedIncomingCall
+            if (incoming != null) {
                 IncomingCallOverlay(
-                    incoming = ringingCall,
+                    incoming = incoming,
+                    avatarMxc = resolvedIncomingAvatar,
                     onAccept = {
                         val accepted = callManager.dismissIncomingCall() ?: return@IncomingCallOverlay
                         MishmishNotificationManager.cancelCallNotification(context, accepted.callId)
@@ -453,7 +870,23 @@ fun ChatAppNavigation(
                                 callId = accepted.callId,
                                 roomId = accepted.roomId,
                                 roomTitle = accepted.roomTitle,
+                                avatarMxc = resolvedIncomingAvatar,
                                 isVideo = accepted.isVideo,
+                                isDirect = accepted.isDirect,
+                                isOutgoing = false,
+                            ),
+                        )
+                    },
+                    onAcceptAudioOnly = {
+                        val accepted = callManager.dismissIncomingCall() ?: return@IncomingCallOverlay
+                        MishmishNotificationManager.cancelCallNotification(context, accepted.callId)
+                        requestPermissionsAndConnect(
+                            PendingCallRequest(
+                                callId = accepted.callId,
+                                roomId = accepted.roomId,
+                                roomTitle = accepted.roomTitle,
+                                avatarMxc = resolvedIncomingAvatar,
+                                isVideo = false,
                                 isDirect = accepted.isDirect,
                                 isOutgoing = false,
                             ),
@@ -467,202 +900,6 @@ fun ChatAppNavigation(
                         }
                     },
                 )
-            }
-
-            authState is AuthState.NeedsLogin || authState is AuthState.Authenticating -> {
-                AuthScreen(
-                    isLoading = authState is AuthState.Authenticating,
-                    errorMessage = authError,
-                    defaultHomeserver = if (BuildConfig.DEBUG) "http://127.0.0.1:8008" else "https://mishmi.sh",
-                    onDiscoverServer = repository::discoverHomeserver,
-                    onLogin = { url, user, pass ->
-                        repository.loginWithPassword(url, user, pass)
-                    },
-                    onRegister = { url, user, pass, inviteCode ->
-                        repository.registerWithToken(url, user, pass, inviteCode)
-                    },
-                    onStartOidcLogin = { url ->
-                        val res = repository.startOidcLogin(url)
-                        res.mapCatching { authUrl ->
-                            val parsed = Uri.parse(authUrl)
-                            val scheme = parsed.scheme?.lowercase()
-                            val isAllowed = scheme == "https" ||
-                                (BuildConfig.DEBUG && scheme == "http" && parsed.host in setOf("127.0.0.1", "localhost"))
-                            if (!isAllowed || parsed.host.isNullOrBlank()) {
-                                repository.cancelPendingOidcLogin()
-                                error("Unsupported sign-in address")
-                            }
-                            val browserIntent = Intent(Intent.ACTION_VIEW, parsed).apply {
-                                addCategory(Intent.CATEGORY_BROWSABLE)
-                                // Hint Chrome/Firefox/Brave to open as an in-app Custom Tab
-                                val customTabsExtras = Bundle().apply {
-                                    putBinder("android.support.customtabs.extra.SESSION", null as IBinder?)
-                                }
-                                putExtras(customTabsExtras)
-                            }
-                            try {
-                                context.startActivity(browserIntent)
-                            } catch (_: Exception) {
-                                repository.cancelPendingOidcLogin()
-                                error("No browser app found to complete sign-in")
-                            }
-                        }
-                    },
-                    onContinueOfflineDemo = repository::enterOfflineDemo,
-                )
-            }
-
-            else -> {
-                BackHandler(enabled = activeRoomId != null) {
-                    activeRoomId = null
-                }
-
-                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                    val isWide = maxWidth >= 600.dp
-                    val resolvedRoom = remember(activeRoomId, rooms, fallbackActiveRoom) {
-                        activeRoomId?.let { id ->
-                            rooms.find { it.roomId == id }
-                                ?: fallbackActiveRoom?.takeIf { it.roomId == id }
-                        }
-                    }
-
-                    if (isWide) {
-                        val palette = LocalChatPalette.current
-                        Row(modifier = Modifier.fillMaxSize()) {
-                            Box(
-                                modifier = Modifier
-                                    .weight(0.42f)
-                                    .fillMaxHeight(),
-                            ) {
-                                RoomListScreen(
-                                    repository = repository,
-                                    onRoomClick = ::handleRoomSelection,
-                                    onSearchHitClick = { selected, eventId ->
-                                        fallbackActiveRoom = selected
-                                        highlightEventId = eventId
-                                        activeRoomId = selected.roomId
-                                    },
-                                    onJoinActiveCall = { launchOutgoingCall(it, isVideo = false) },
-                                    onStartVideoCall = { launchOutgoingCall(it, isVideo = true) },
-                                    hasNotificationPermission = notifPermissionGranted,
-                                    onConfigureNotifications = ::requestNotificationPermissionOrSync,
-                                    onSendTestNotification = ::sendTestNotificationWithPermission,
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .width(1.dp)
-                                    .fillMaxHeight()
-                                    .background(palette.divider),
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .weight(0.58f)
-                                    .fillMaxHeight()
-                                    .background(palette.canvasBackground),
-                            ) {
-                                if (resolvedRoom != null) {
-                                    TimelineScreen(
-                                        room = resolvedRoom,
-                                        repository = repository,
-                                        onBack = {
-                                            activeRoomId = null
-                                            highlightEventId = null
-                                        },
-                                        onStartVoiceCall = { launchOutgoingCall(resolvedRoom, isVideo = false) },
-                                        onStartVideoCall = { launchOutgoingCall(resolvedRoom, isVideo = true) },
-                                        showBackButton = false,
-                                        initialHighlightEventId = highlightEventId,
-                                    )
-                                } else {
-                                    Box(
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = "Select a conversation",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = palette.secondaryText,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        val reduced = rememberReducedMotion()
-                        @OptIn(ExperimentalSharedTransitionApi::class)
-                        SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
-                            CompositionLocalProvider(LocalSharedTransitionScope provides this) {
-                                AnimatedContent(
-                                    targetState = activeRoomId,
-                                    transitionSpec = {
-                                        if (reduced) {
-                                            fadeIn(tween(1)) togetherWith fadeOut(tween(1))
-                                        } else if (targetState != null) {
-                                            // Crisp directional push with subtle parallax recoil + hero avatar flight
-                                            (slideInHorizontally(
-                                                animationSpec = tween(280, easing = ChatMotion.EaseOutQuint),
-                                            ) { it / 4 } + fadeIn(tween(220, easing = ChatMotion.EaseOutQuint)))
-                                                .togetherWith(
-                                                    slideOutHorizontally(
-                                                        animationSpec = tween(260, easing = ChatMotion.EaseOutQuint),
-                                                    ) { -it / 10 } + fadeOut(tween(180)),
-                                                )
-                                        } else {
-                                            (slideInHorizontally(
-                                                animationSpec = tween(260, easing = ChatMotion.EaseOutQuint),
-                                            ) { -it / 10 } + fadeIn(tween(200, easing = ChatMotion.EaseOutQuint)))
-                                                .togetherWith(
-                                                    slideOutHorizontally(
-                                                        animationSpec = tween(240, easing = ChatMotion.EaseOutQuint),
-                                                    ) { it / 4 } + fadeOut(tween(160)),
-                                                )
-                                        }
-                                    },
-                                    label = "room_timeline_transition",
-                                ) { targetRoomId ->
-                                    CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
-                                        val compactRoom = remember(targetRoomId, rooms, fallbackActiveRoom) {
-                                            targetRoomId?.let { id ->
-                                                rooms.find { it.roomId == id }
-                                                    ?: fallbackActiveRoom?.takeIf { it.roomId == id }
-                                            }
-                                        }
-
-                                        if (compactRoom == null) {
-                                            RoomListScreen(
-                                                repository = repository,
-                                                onRoomClick = ::handleRoomSelection,
-                                                onSearchHitClick = { selected, eventId ->
-                                                    fallbackActiveRoom = selected
-                                                    highlightEventId = eventId
-                                                    activeRoomId = selected.roomId
-                                                },
-                                                onJoinActiveCall = { launchOutgoingCall(it, isVideo = false) },
-                                                onStartVideoCall = { launchOutgoingCall(it, isVideo = true) },
-                                                hasNotificationPermission = notifPermissionGranted,
-                                                onConfigureNotifications = ::requestNotificationPermissionOrSync,
-                                                onSendTestNotification = ::sendTestNotificationWithPermission,
-                                            )
-                                        } else {
-                                            TimelineScreen(
-                                                room = compactRoom,
-                                                repository = repository,
-                                                onBack = {
-                                                    activeRoomId = null
-                                                    highlightEventId = null
-                                                },
-                                                onStartVoiceCall = { launchOutgoingCall(compactRoom, isVideo = false) },
-                                                onStartVideoCall = { launchOutgoingCall(compactRoom, isVideo = true) },
-                                                initialHighlightEventId = highlightEventId,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
 

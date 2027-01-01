@@ -1,28 +1,44 @@
 package dev.chat.app
 
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import dev.chat.app.navigation.ChatAppNavigation
 import dev.chat.app.navigation.DeepLinkCallIntent
 import dev.chat.app.navigation.DeepLinkRoomIntent
 import dev.chat.app.navigation.SharedContentIntent
 import dev.chat.app.notifications.MishmishNotificationManager
+import dev.chat.app.notifications.NotificationActionReceiver
 import dev.chat.core.design.theme.ChatTheme
 import dev.chat.core.rust.model.ThemeMode
+import dev.chat.feature.calls.ActiveCallUiState
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -30,6 +46,9 @@ class MainActivity : ComponentActivity() {
     private val pendingIncomingCall = MutableStateFlow<DeepLinkCallIntent?>(null)
     private val pendingSharedContent = MutableStateFlow<SharedContentIntent?>(null)
     private val pendingOidcCallback = MutableStateFlow<String?>(null)
+    private val inPictureInPicture = MutableStateFlow(false)
+    private val expandActiveCallNonce = MutableStateFlow(0)
+    private val isCallMinimizedInUi = MutableStateFlow(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -38,10 +57,46 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
         )
         handleNotificationIntent(intent, allowShare = savedInstanceState == null)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            inPictureInPicture.value = isInPictureInPictureMode
+        }
 
         val app = application as ChatApplication
         val repository = app.repository
         val callManager = app.telecomCallManager
+
+        // Keep Android 12+ auto-PiP and native Mute / End Call RemoteActions synced with active call,
+        // and dismiss OS PiP cleanly if the call ends while in PiP so chats are never exposed.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        ) {
+            lifecycleScope.launch {
+                combine(callManager.activeCall, isCallMinimizedInUi) { call, minimized ->
+                    call to minimized
+                }
+                    .distinctUntilChanged { old, new ->
+                        val oc = old.first
+                        val nc = new.first
+                        old.second == new.second &&
+                            oc?.callId == nc?.callId &&
+                            (oc?.isVideo == true || oc?.hasActiveVideoSurface == true) ==
+                            (nc?.isVideo == true || nc?.hasActiveVideoSurface == true) &&
+                            oc?.isMuted == nc?.isMuted
+                    }
+                    .collect { (call, minimized) ->
+                        if (isFinishing || isDestroyed) return@collect
+                        if (call == null && isInPictureInPictureMode) {
+                            // Dismiss OS PiP immediately when the call ends so underlying chats are not exposed
+                            moveTaskToBack(false)
+                        }
+                        try {
+                            setPictureInPictureParams(buildPipParams(call, isCallMinimized = minimized))
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Unable to update Picture-in-Picture params: ${e.message}")
+                        }
+                    }
+            }
+        }
 
         setContent {
             val themeMode by repository.themeMode.collectAsStateWithLifecycle()
@@ -49,15 +104,32 @@ class MainActivity : ComponentActivity() {
             val deepLinkCall by pendingIncomingCall.collectAsStateWithLifecycle()
             val sharedContent by pendingSharedContent.collectAsStateWithLifecycle()
             val oidcCallback by pendingOidcCallback.collectAsStateWithLifecycle()
+            val isInPip by inPictureInPicture.collectAsStateWithLifecycle()
+            val expandCallNonce by expandActiveCallNonce.collectAsStateWithLifecycle()
+            var forceDarkStatusBars by remember { mutableStateOf(false) }
+            var forceDarkNavigationBars by remember { mutableStateOf(false) }
             val darkTheme = when (themeMode) {
                 ThemeMode.System -> isSystemInDarkTheme()
                 ThemeMode.Light -> false
                 ThemeMode.Dark -> true
             }
-            ChatTheme(darkTheme = darkTheme) {
+            ChatTheme(
+                darkTheme = darkTheme,
+                forceDarkStatusBars = forceDarkStatusBars,
+                forceDarkNavigationBars = forceDarkNavigationBars,
+            ) {
                 ChatAppNavigation(
                     repository = repository,
                     callManager = callManager,
+                    isInPictureInPictureMode = isInPip,
+                    expandActiveCallNonce = expandCallNonce,
+                    onSystemBarDarkOverrides = { darkStatus, darkNav ->
+                        forceDarkStatusBars = darkStatus
+                        forceDarkNavigationBars = darkNav
+                    },
+                    onCallMinimizedChanged = { minimized ->
+                        isCallMinimizedInUi.value = minimized
+                    },
                     deepLinkRoom = openRoom,
                     onConsumeDeepLinkRoom = { pendingOpenRoom.value = null },
                     deepLinkCall = deepLinkCall,
@@ -79,20 +151,106 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            inPictureInPicture.value = isInPictureInPictureMode
+        }
         val app = application as ChatApplication
         app.repository.ensureSyncActive()
         app.ensureOngoingCallServiceIfActive()
     }
 
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPictureInPicture.value = isInPictureInPictureMode
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         val call = (application as ChatApplication).telecomCallManager.activeCall.value
-        if (call?.isVideo == true && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val params = PictureInPictureParams.Builder()
-                .setAspectRatio(Rational(9, 16))
-                .build()
-            enterPictureInPictureMode(params)
+        val hasVideo = call != null && (call.isVideo || call.hasActiveVideoSurface)
+        if (hasVideo &&
+            !isCallMinimizedInUi.value &&
+            !isFinishing &&
+            !isDestroyed &&
+            Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S &&
+            !isInPictureInPictureMode &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        ) {
+            try {
+                enterPictureInPictureMode(buildPipParams(call, isCallMinimized = false))
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to enter Picture-in-Picture mode: ${e.message}")
+            }
         }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun buildPipParams(
+        call: ActiveCallUiState?,
+        isCallMinimized: Boolean,
+    ): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(9, 16))
+
+        if (call != null) {
+            val isMuted = call.isMuted
+            val muteIntent = Intent(this, NotificationActionReceiver::class.java).apply {
+                action = MishmishNotificationManager.ACTION_TOGGLE_CALL_MUTE
+            }
+            val mutePendingIntent = PendingIntent.getBroadcast(
+                this,
+                REQ_PIP_MUTE,
+                muteIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val muteAction = RemoteAction(
+                Icon.createWithResource(
+                    this,
+                    if (isMuted) R.drawable.ic_pip_mic_off else R.drawable.ic_pip_mic,
+                ),
+                if (isMuted) "Unmute" else "Mute",
+                if (isMuted) "Unmute microphone" else "Mute microphone",
+                mutePendingIntent,
+            )
+
+            val endIntent = Intent(this, NotificationActionReceiver::class.java).apply {
+                action = MishmishNotificationManager.ACTION_END_ACTIVE_CALL
+            }
+            val endPendingIntent = PendingIntent.getBroadcast(
+                this,
+                REQ_PIP_END,
+                endIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val endAction = RemoteAction(
+                Icon.createWithResource(this, R.drawable.ic_pip_hangup),
+                "End call",
+                "End active call",
+                endPendingIntent,
+            )
+            builder.setActions(listOf(muteAction, endAction))
+        } else {
+            builder.setActions(emptyList())
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val canAutoEnter = call != null &&
+                !isCallMinimized &&
+                (call.isVideo || call.hasActiveVideoSurface)
+            builder
+                .setAutoEnterEnabled(canAutoEnter)
+                .setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    private companion object {
+        const val TAG = "MainActivity"
+        const val REQ_PIP_MUTE = 9101
+        const val REQ_PIP_END = 9102
     }
 
     private fun handleNotificationIntent(intent: Intent?, allowShare: Boolean) {
@@ -100,6 +258,19 @@ class MainActivity : ComponentActivity() {
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
 
         val activeUserId = (application as? ChatApplication)?.repository?.currentUserId()
+
+        // Tapping the ongoing-call notification expands any minimized active call back to full screen
+        val intentData = intent.data
+        if (intentData != null &&
+            intentData.scheme.equals("mishmish", ignoreCase = true) &&
+            intentData.host.equals("active-call", ignoreCase = true)
+        ) {
+            intent.data = null
+            if ((application as? ChatApplication)?.telecomCallManager?.activeCall?.value != null) {
+                expandActiveCallNonce.value += 1
+            }
+            return
+        }
 
         // Call deep links are verified exclusively via single-use in-process random nonces
         // so exported MainActivity intents cannot forge call answers or inject SFrame keys.
