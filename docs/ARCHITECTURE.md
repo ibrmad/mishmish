@@ -41,7 +41,7 @@ Mishmish splits protocol logic and UI cleanly across a shared Rust core (`rust/`
 
 ## Known Gaps & Roadmap
 
-- **Push Notifications:** FCM (via Sygnal) and UnifiedPush distributors + `MessagingStyle` / `CallStyle` notifications.
+- **Push Notifications:** UnifiedPush (`event_id_only` Matrix pushers + `NotificationClient` decryption + Android `MessagingStyle` quick-reply & `CallStyle` alerts) is implemented; FCM via Sygnal is on the roadmap.
 - **Background Call Lifecycle:** Full `androidx.core:core-telecom` (`CallsManager.addCall`) and `ForegroundService` (`microphone`/`camera`) integration so calls survive screen lock and app switching.
 - **Call Key Rotation & Verification:** Per-participant MatrixRTC SFrame key rotation (currently exchanged via Megolm-encrypted room events) and interactive emoji/QR cross-signing verification.
 - **Animated Vector Stickers:** Wiring a native Lottie/ThorVG renderer to the existing `.tgs` Rust decoder.

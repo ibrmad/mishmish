@@ -81,4 +81,11 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.coil.compose)
     implementation(libs.coil.gif)
+    implementation(libs.unifiedpush.connector) {
+        // UnifiedPush transitively pulls JVM Tink -> protobuf-java, which clashes with LiveKit's Android protobuf-javalite
+        exclude(group = "com.google.protobuf", module = "protobuf-java")
+    }
+
+    testImplementation(libs.junit)
+    testImplementation("org.json:json:20240303")
 }

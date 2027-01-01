@@ -50,10 +50,12 @@ import com.adamglin.phosphoricons.Fill
 import com.adamglin.phosphoricons.Regular
 import com.adamglin.phosphoricons.fill.Lock
 import com.adamglin.phosphoricons.regular.ArrowsClockwise
+import com.adamglin.phosphoricons.regular.Bell
 import com.adamglin.phosphoricons.regular.Copy
 import com.adamglin.phosphoricons.regular.Info
 import com.adamglin.phosphoricons.regular.MagnifyingGlass
 import com.adamglin.phosphoricons.regular.Moon
+import com.adamglin.phosphoricons.regular.PaperPlaneTilt
 import com.adamglin.phosphoricons.regular.SignOut
 import com.adamglin.phosphoricons.regular.Sun
 import com.adamglin.phosphoricons.regular.Trash
@@ -77,6 +79,9 @@ internal fun SettingsDestinationContent(
     syncStatus: SyncStatusUi,
     roomCount: Int,
     mutedCount: Int,
+    hasNotificationPermission: Boolean = true,
+    onConfigureNotifications: () -> Unit = {},
+    onSendTestNotification: () -> Unit = {},
     onRetrySync: () -> Unit,
     onRequestSignOut: () -> Unit,
 ) {
@@ -84,6 +89,7 @@ internal fun SettingsDestinationContent(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val themeMode by repository.themeMode.collectAsStateWithLifecycle()
+    val pushStatus by repository.pushStatus.collectAsStateWithLifecycle()
 
     var cacheBytes by remember { mutableLongStateOf(0L) }
     var recoveryState by remember(authState) { mutableStateOf(repository.getE2eeRecoveryState()) }
@@ -312,6 +318,53 @@ internal fun SettingsDestinationContent(
                         }
                     }
                 }
+            }
+        }
+
+        // Notifications Card (UnifiedPush + Android notification permission + test trigger)
+        item {
+            SettingsSectionLabel("Notifications")
+            Spacer(Modifier.height(6.dp))
+            TactileCard(modifier = Modifier.fillMaxWidth()) {
+                val pushBadge = when {
+                    !hasNotificationPermission -> "Allow"
+                    pushStatus.registered -> "Active"
+                    authState !is AuthState.Live -> "Preview"
+                    else -> "Setup"
+                }
+                val pushBadgeColor = when {
+                    !hasNotificationPermission -> palette.accentContent
+                    pushStatus.registered -> palette.onlineGreen
+                    else -> palette.secondaryText
+                }
+                val pushSubtitle = when {
+                    !hasNotificationPermission -> "Allow Android notifications for new messages and calls"
+                    authState !is AuthState.Live -> "Sign in to receive background alerts"
+                    else -> pushStatus.statusDetail
+                }
+                SettingsRowItem(
+                    icon = PhosphorIcons.Regular.Bell,
+                    iconTint = if (pushStatus.registered && hasNotificationPermission) palette.onlineGreen else palette.accentContent,
+                    iconBg = if (pushStatus.registered && hasNotificationPermission) palette.onlineSoft else palette.accentSoft,
+                    title = "Background push",
+                    subtitle = pushSubtitle,
+                    trailingLabel = pushBadge,
+                    trailingColor = pushBadgeColor,
+                    onClick = onConfigureNotifications,
+                )
+                HorizontalDivider(
+                    color = palette.divider,
+                    thickness = 1.dp,
+                    modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                )
+                SettingsRowItem(
+                    icon = PhosphorIcons.Regular.PaperPlaneTilt,
+                    iconTint = MaterialTheme.colorScheme.onSurface,
+                    iconBg = palette.subtleSurface,
+                    title = "Send test notification",
+                    subtitle = "Preview message alerts and quick reply",
+                    onClick = onSendTestNotification,
+                )
             }
         }
 

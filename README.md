@@ -78,7 +78,7 @@ See [server/README.md](server/README.md) for production deployment (Tuwunel + Li
 
 Mishmish is in **alpha** and has not had an independent security audit. Known gaps in progress:
 
-- **Push notifications:** Not wired yet; messages and calls arrive while the app is open.
+- **Push notifications:** UnifiedPush (`event_id_only` + `MessagingStyle` quick-reply + `CallStyle` incoming calls) is implemented; install a UnifiedPush distributor such as ntfy or Sunup for background wake-ups. FCM via Sygnal is still on the roadmap.
 - **Background call lifecycle:** Foreground voice/video calls work over LiveKit with fail-closed SFrame E2EE, while Android `core-telecom` and foreground-service background protection are still in progress.
 - **Verification & call key rotation:** Chat key backup/restore works in Settings; interactive emoji/QR device verification and per-participant MatrixRTC SFrame key rotation are on the roadmap.
 

@@ -14,6 +14,13 @@
 -keep class uniffi.** { *; }
 
 # ------------------------------------------------------------------------------
+# UnifiedPush Android Connector
+# ------------------------------------------------------------------------------
+-keep class org.unifiedpush.android.** { *; }
+-keep class dev.chat.app.notifications.MishmishPushService { *; }
+-keep class dev.chat.app.notifications.NotificationActionReceiver { *; }
+
+# ------------------------------------------------------------------------------
 # LiveKit & WebRTC
 # ------------------------------------------------------------------------------
 -keep class io.livekit.android.** { *; }

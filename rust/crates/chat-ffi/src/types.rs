@@ -1,5 +1,8 @@
 #[cfg(feature = "matrix-live")]
-use chat_core::matrix::{CallSignalEvent, CallSignalKind, LiveKitJoinInfo, SyncConnectionState};
+use chat_core::matrix::{
+    CallSignalEvent, CallSignalKind, LiveKitJoinInfo, PushNotificationEvent, PushNotificationKind,
+    SyncConnectionState,
+};
 use chat_core::models::{
     AlbumLayoutSlot, DirectoryUser, FolderId, FolderSummary, HomeserverInfo, MediaAlbumItem,
     MediaInfo, MessageContent, ReactionBadge, ReplyPreview, RoomDetails, RoomMemberInfo,
@@ -651,6 +654,62 @@ impl From<CallSignalEvent> for FfiCallSignalEvent {
             is_direct: v.is_direct,
             sframe_key: v.sframe_key,
             kind: v.kind.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Enum)]
+pub enum FfiPushNotificationKind {
+    Message,
+    Invite,
+    VoiceCall,
+    VideoCall,
+    CallHangup,
+}
+
+#[cfg(feature = "matrix-live")]
+impl From<PushNotificationKind> for FfiPushNotificationKind {
+    fn from(v: PushNotificationKind) -> Self {
+        match v {
+            PushNotificationKind::Message => Self::Message,
+            PushNotificationKind::Invite => Self::Invite,
+            PushNotificationKind::VoiceCall => Self::VoiceCall,
+            PushNotificationKind::VideoCall => Self::VideoCall,
+            PushNotificationKind::CallHangup => Self::CallHangup,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPushNotification {
+    pub room_id: String,
+    pub event_id: String,
+    pub room_name: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub body: String,
+    pub is_direct: bool,
+    pub kind: FfiPushNotificationKind,
+    pub call_id: Option<String>,
+    pub sframe_key: Option<String>,
+    pub timestamp_ms: i64,
+}
+
+#[cfg(feature = "matrix-live")]
+impl From<PushNotificationEvent> for FfiPushNotification {
+    fn from(v: PushNotificationEvent) -> Self {
+        Self {
+            room_id: v.room_id,
+            event_id: v.event_id,
+            room_name: v.room_name,
+            sender_id: v.sender_id,
+            sender_name: v.sender_name,
+            body: v.body,
+            is_direct: v.is_direct,
+            kind: v.kind.into(),
+            call_id: v.call_id,
+            sframe_key: v.sframe_key,
+            timestamp_ms: v.timestamp_ms,
         }
     }
 }

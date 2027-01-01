@@ -96,9 +96,9 @@ if [[ "${SKIP_GRADLE}" == "1" ]]; then
 fi
 
 echo "=== [android] Running unit tests and compilation ==="
-TASKS=(:core-rust:testDebugUnitTest :app:compileDebugKotlin)
+TASKS=(:core-rust:testDebugUnitTest :app:testDebugUnitTest :app:compileDebugKotlin)
 if [[ "${CHECK_RELEASE}" == "1" ]]; then
-  TASKS=(:core-rust:testDebugUnitTest :app:assembleRelease)
+  TASKS=(:core-rust:testDebugUnitTest :app:testDebugUnitTest :app:assembleRelease)
 fi
 
 (

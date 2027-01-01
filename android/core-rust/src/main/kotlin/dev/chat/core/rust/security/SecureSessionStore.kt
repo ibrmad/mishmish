@@ -70,8 +70,36 @@ class SecureSessionStore(context: Context) {
 
     fun loadThemeMode(): String? = prefs.getString(KEY_THEME_MODE, null)
 
+    fun savePushEndpoint(endpointUrl: String, gatewayUrl: String) {
+        writeEncrypted(KEY_PUSH_ENDPOINT, endpointUrl)
+        writeEncrypted(KEY_PUSH_GATEWAY, gatewayUrl)
+    }
+
+    fun loadPushEndpoint(): String? = readDecrypted(KEY_PUSH_ENDPOINT)
+
+    fun loadPushGateway(): String? = readDecrypted(KEY_PUSH_GATEWAY)
+
+    fun clearPushEndpoint() {
+        prefs.edit()
+            .remove(KEY_PUSH_ENDPOINT)
+            .remove(KEY_PUSH_GATEWAY)
+            .commit()
+    }
+
+    fun savePushEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_PUSH_ENABLED, enabled).apply()
+    }
+
+    fun loadPushEnabled(): Boolean = prefs.getBoolean(KEY_PUSH_ENABLED, true)
+
     fun clearSession() {
-        prefs.edit().remove(KEY_SESSION_JSON).commit()
+        prefs.edit()
+            .remove(KEY_SESSION_JSON)
+            .remove(KEY_RECOVERY_KEY)
+            .remove(KEY_MUTED_ROOMS)
+            .remove(KEY_PUSH_ENDPOINT)
+            .remove(KEY_PUSH_GATEWAY)
+            .commit()
     }
 
     /** Clears stored session/recovery credentials and wipes local Matrix store and all media caches. */
@@ -80,6 +108,8 @@ class SecureSessionStore(context: Context) {
             .remove(KEY_SESSION_JSON)
             .remove(KEY_RECOVERY_KEY)
             .remove(KEY_MUTED_ROOMS)
+            .remove(KEY_PUSH_ENDPOINT)
+            .remove(KEY_PUSH_GATEWAY)
             .commit()
         File(appContext.filesDir, "matrix_core").deleteRecursively()
         SENSITIVE_CACHE_DIRS.forEach { dirName ->
@@ -144,6 +174,9 @@ class SecureSessionStore(context: Context) {
         const val KEY_RECOVERY_KEY = "matrix_e2ee_recovery_key_v1"
         const val KEY_MUTED_ROOMS = "muted_room_ids_v1"
         const val KEY_THEME_MODE = "ui_theme_mode_v1"
+        const val KEY_PUSH_ENDPOINT = "push_endpoint_v1"
+        const val KEY_PUSH_GATEWAY = "push_gateway_v1"
+        const val KEY_PUSH_ENABLED = "push_enabled_v1"
         val SENSITIVE_CACHE_DIRS = listOf(
             "video_thumbs",
             "coil_image_cache",

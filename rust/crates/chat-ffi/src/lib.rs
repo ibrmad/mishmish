@@ -21,7 +21,7 @@ pub use tools::{
 pub use types::{
     FfiAlbumLayoutSlot, FfiCallSignalEvent, FfiCallSignalKind, FfiChatError, FfiDirectoryUser,
     FfiFolderId, FfiFolderSummary, FfiHomeserverInfo, FfiLiveKitJoinInfo, FfiMediaAlbumItem,
-    FfiMediaInfo, FfiMessageContent, FfiReactionBadge, FfiReplyPreview, FfiRoomDetails,
-    FfiRoomMemberInfo, FfiRoomSummary, FfiSearchHit, FfiSendState, FfiSpanKind, FfiStickerFormat,
-    FfiStickerItem, FfiStickerPack, FfiStyledSpan, FfiSyncState, FfiTimelineRow,
+    FfiMediaInfo, FfiMessageContent, FfiPushNotification, FfiPushNotificationKind, FfiReactionBadge,
+    FfiReplyPreview, FfiRoomDetails, FfiRoomMemberInfo, FfiRoomSummary, FfiSearchHit, FfiSendState, FfiSpanKind,
+    FfiStickerFormat, FfiStickerItem, FfiStickerPack, FfiStyledSpan, FfiSyncState, FfiTimelineRow,
 };

@@ -1,0 +1,49 @@
+package dev.chat.app.notifications
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.RingtoneManager
+
+object NotificationChannels {
+    const val CHANNEL_MESSAGES = "mishmish_messages"
+    const val CHANNEL_CALLS = "mishmish_calls"
+
+    fun ensureCreated(context: Context) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+
+        val messagesChannel = NotificationChannel(
+            CHANNEL_MESSAGES,
+            "Messages",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Incoming chats and direct messages"
+            enableVibration(true)
+            setShowBadge(true)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+        }
+
+        val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+        val ringtoneAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+
+        val callsChannel = NotificationChannel(
+            CHANNEL_CALLS,
+            "Calls",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Incoming voice and video calls"
+            setSound(ringtoneUri, ringtoneAttrs)
+            enableVibration(true)
+            setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+
+        manager.createNotificationChannel(messagesChannel)
+        manager.createNotificationChannel(callsChannel)
+    }
+}

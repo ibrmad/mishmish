@@ -18,6 +18,8 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.runtime.CompositionLocalProvider
 import dev.chat.app.BuildConfig
+import dev.chat.app.notifications.MishmishNotificationManager
+import dev.chat.app.notifications.UnifiedPushController
 import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.LocalAnimatedVisibilityScope
 import dev.chat.core.design.components.LocalSharedTransitionScope
@@ -51,6 +53,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chat.core.rust.model.RoomSummaryUi
 import dev.chat.core.rust.repo.AuthState
@@ -81,11 +84,27 @@ private fun generateSFrameKeyBase64(): String {
     return Base64.encodeToString(bytes, Base64.NO_WRAP)
 }
 
+data class DeepLinkCallIntent(
+    val callId: String,
+    val roomId: String,
+    val roomName: String,
+    val callerId: String,
+    val callerName: String,
+    val isVideo: Boolean,
+    val isDirect: Boolean,
+    val sframeKey: String,
+    val autoAnswer: Boolean,
+)
+
 @Composable
 fun ChatAppNavigation(
     repository: ChatRepository,
     callManager: TelecomCallManager,
     modifier: Modifier = Modifier,
+    deepLinkRoomId: String? = null,
+    onConsumeDeepLinkRoom: () -> Unit = {},
+    deepLinkCall: DeepLinkCallIntent? = null,
+    onConsumeDeepLinkCall: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -101,6 +120,65 @@ fun ChatAppNavigation(
     var highlightEventId by rememberSaveable { mutableStateOf<String?>(null) }
     var fallbackActiveRoom by remember { mutableStateOf<RoomSummaryUi?>(null) }
     var pendingCall by remember { mutableStateOf<PendingCallRequest?>(null) }
+    var notifPermissionGranted by remember {
+        mutableStateOf(MishmishNotificationManager.hasNotificationPermission(context))
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        notifPermissionGranted = granted
+        if (granted) {
+            UnifiedPushController.syncRegistration(context, repository)
+            repository.emitNoticeMessage("Notifications enabled")
+        } else {
+            repository.emitNoticeMessage("Enable notifications in Android Settings")
+        }
+    }
+
+    fun requestNotificationPermissionOrSync() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notifPermissionGranted) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            repository.setPushEnabled(true)
+            UnifiedPushController.syncRegistration(context, repository)
+            repository.emitNoticeMessage("Checked push registration")
+        }
+    }
+
+    fun sendTestNotificationWithPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notifPermissionGranted) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            MishmishNotificationManager.sendTestNotification(context)
+            repository.emitNoticeMessage("Test notification sent")
+        }
+    }
+
+    LifecycleResumeEffect(activeRoomId) {
+        notifPermissionGranted = MishmishNotificationManager.hasNotificationPermission(context)
+        repository.setVisibleRoomId(activeRoomId)
+        val openRoom = activeRoomId
+        if (openRoom != null) {
+            MishmishNotificationManager.cancelRoomNotifications(context, openRoom)
+        }
+        onPauseOrDispose {
+            repository.setVisibleRoomId(null)
+        }
+    }
+
+    LaunchedEffect(deepLinkRoomId, rooms, authState) {
+        val target = deepLinkRoomId ?: return@LaunchedEffect
+        if (authState !is AuthState.Live) return@LaunchedEffect
+        val matched = rooms.find { it.roomId == target }
+        if (matched != null) {
+            fallbackActiveRoom = matched
+        }
+        activeRoomId = target
+        highlightEventId = null
+        MishmishNotificationManager.cancelRoomNotifications(context, target)
+        onConsumeDeepLinkRoom()
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -200,6 +278,40 @@ fun ChatAppNavigation(
         }
     }
 
+    LaunchedEffect(deepLinkCall, authState) {
+        val incoming = deepLinkCall ?: return@LaunchedEffect
+        if (authState !is AuthState.Live) return@LaunchedEffect
+        MishmishNotificationManager.cancelCallNotification(context, incoming.callId)
+        if (incoming.autoAnswer && incoming.sframeKey.isNotBlank()) {
+            requestPermissionsAndConnect(
+                PendingCallRequest(
+                    callId = incoming.callId,
+                    roomId = incoming.roomId,
+                    roomTitle = incoming.roomName,
+                    isVideo = incoming.isVideo,
+                    isDirect = incoming.isDirect,
+                    sframeKey = incoming.sframeKey,
+                    isOutgoing = false,
+                ),
+            )
+        } else if (incoming.sframeKey.isNotBlank()) {
+            callManager.onIncomingCallSignal(
+                dev.chat.core.rust.model.IncomingCallSignalUi(
+                    callId = incoming.callId,
+                    roomId = incoming.roomId,
+                    roomName = incoming.roomName,
+                    callerId = incoming.callerId,
+                    callerName = incoming.callerName,
+                    isVideo = incoming.isVideo,
+                    sframeKey = incoming.sframeKey,
+                    isRing = true,
+                    isDirect = incoming.isDirect,
+                ),
+            )
+        }
+        onConsumeDeepLinkCall()
+    }
+
     fun launchOutgoingCall(room: RoomSummaryUi, isVideo: Boolean) {
         val recentIncoming = callManager.peekRecentIncomingForRoom(room.roomId)
         val req = if (recentIncoming != null) {
@@ -254,6 +366,7 @@ fun ChatAppNavigation(
                     incoming = ringingCall,
                     onAccept = {
                         val accepted = callManager.dismissIncomingCall() ?: return@IncomingCallOverlay
+                        MishmishNotificationManager.cancelCallNotification(context, accepted.callId)
                         requestPermissionsAndConnect(
                             PendingCallRequest(
                                 callId = accepted.callId,
@@ -269,6 +382,7 @@ fun ChatAppNavigation(
                     onDecline = {
                         val declined = callManager.dismissIncomingCall()
                         if (declined != null) {
+                            MishmishNotificationManager.cancelCallNotification(context, declined.callId)
                             repository.sendCallHangup(declined.roomId, declined.callId)
                         }
                     },
@@ -327,6 +441,9 @@ fun ChatAppNavigation(
                                     },
                                     onJoinActiveCall = { launchOutgoingCall(it, isVideo = false) },
                                     onStartVideoCall = { launchOutgoingCall(it, isVideo = true) },
+                                    hasNotificationPermission = notifPermissionGranted,
+                                    onConfigureNotifications = ::requestNotificationPermissionOrSync,
+                                    onSendTestNotification = ::sendTestNotificationWithPermission,
                                 )
                             }
                             Box(
@@ -429,6 +546,9 @@ fun ChatAppNavigation(
                                                 },
                                                 onJoinActiveCall = { launchOutgoingCall(it, isVideo = false) },
                                                 onStartVideoCall = { launchOutgoingCall(it, isVideo = true) },
+                                                hasNotificationPermission = notifPermissionGranted,
+                                                onConfigureNotifications = ::requestNotificationPermissionOrSync,
+                                                onSendTestNotification = ::sendTestNotificationWithPermission,
                                             )
                                         } else {
                                             TimelineScreen(

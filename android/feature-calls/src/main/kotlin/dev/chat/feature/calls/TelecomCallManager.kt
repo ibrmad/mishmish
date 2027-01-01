@@ -276,7 +276,7 @@ class TelecomCallManager(context: Context) {
                     }
                 }
 
-                Log.d("ChatCall", "Connecting LiveKit room=$livekitUrl sframe=${key != null}")
+                Log.d("ChatCall", "Connecting LiveKit room=$livekitUrl sframe=true")
                 room.connect(livekitUrl, jwtToken)
                 room.localParticipant.setMicrophoneEnabled(true)
                 if (enableVideo) {

@@ -2,6 +2,7 @@ package dev.chat.core.rust.repo
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import dev.chat.core.rust.demo.seedRooms
 import dev.chat.core.rust.demo.seedStickerPacks
@@ -18,6 +19,9 @@ import dev.chat.core.rust.model.HomeserverProbeUi
 import dev.chat.core.rust.model.IncomingCallSignalUi
 import dev.chat.core.rust.model.MessageContentUi
 import dev.chat.core.rust.model.MessageSearchHitUi
+import dev.chat.core.rust.model.PushNotificationKindUi
+import dev.chat.core.rust.model.PushNotificationUi
+import dev.chat.core.rust.model.PushStatusUi
 import dev.chat.core.rust.model.ReactionUi
 import dev.chat.core.rust.model.ReplyPreviewUi
 import dev.chat.core.rust.model.RoomDetailsUi
@@ -50,12 +54,15 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.chat_ffi.FfiCallSignalEvent
 import uniffi.chat_ffi.FfiCallSignalKind
 import uniffi.chat_ffi.FfiCallSignalListener
 import uniffi.chat_ffi.FfiLiveKitJoinInfo
 import uniffi.chat_ffi.FfiMatrixSession
+import uniffi.chat_ffi.FfiPushNotificationKind
 import uniffi.chat_ffi.FfiRoomListListener
 import uniffi.chat_ffi.FfiRoomSummary
 import uniffi.chat_ffi.FfiSubscription
@@ -155,6 +162,18 @@ class ChatRepository(context: Context? = null) {
     private val _themeMode = MutableStateFlow(ThemeMode.System)
     val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
 
+    private val _pushStatus = MutableStateFlow(PushStatusUi())
+    val pushStatus: StateFlow<PushStatusUi> = _pushStatus.asStateFlow()
+
+    @Volatile
+    private var activeVisibleRoomId: String? = null
+
+    @Volatile
+    private var pendingPushEndpoint: String? = null
+
+    private val sessionRestoreLock = kotlinx.coroutines.sync.Mutex()
+    private val pushRegistrationLock = kotlinx.coroutines.sync.Mutex()
+
     private val timelines = ConcurrentHashMap<String, MutableStateFlow<ImmutableList<TimelineRowUi>>>()
 
     init {
@@ -164,54 +183,85 @@ class ChatRepository(context: Context? = null) {
     private fun tryRestoreSavedSession() {
         if (appContext == null) return
         scope.launch {
-            val store = secureStore ?: return@launch
+            restoreSavedSessionLocked(clearOnUnrecoverableError = true)
+        }
+    }
+
+    private fun isUnrecoverableSessionError(error: Throwable): Boolean {
+        val msg = error.message.orEmpty().lowercase(Locale.US)
+        return msg.contains("invalid saved session") ||
+            msg.contains("m_unknown_token") ||
+            msg.contains("unknown access token") ||
+            msg.contains("authentication failed")
+    }
+
+    private suspend fun restoreSavedSessionLocked(clearOnUnrecoverableError: Boolean): Boolean =
+        sessionRestoreLock.withLock {
+            val store = secureStore ?: return@withLock false
             store.loadThemeMode()?.let { saved ->
                 ThemeMode.entries.find { it.name == saved }?.let { _themeMode.value = it }
             }
             _mutedRoomIds.value = store.loadMutedRoomIds()
-            val savedJson = store.loadSessionJson() ?: return@launch
-            _authState.value = AuthState.Authenticating
-            try {
-                val session = FfiMatrixSession.restoreSession(
-                    persistedJson = savedJson,
-                    dataDir = store.dataDir.absolutePath,
-                    passphrase = store.getOrCreateDbPassphrase(),
-                )
+            if (liveSession != null) return@withLock true
+            val savedJson = store.loadSessionJson() ?: return@withLock false
+            if (_authState.value is AuthState.NeedsLogin) {
+                _authState.value = AuthState.Authenticating
+            }
+            return@withLock try {
+                val session = withContext(Dispatchers.IO) {
+                    FfiMatrixSession.restoreSession(
+                        persistedJson = savedJson,
+                        dataDir = store.dataDir.absolutePath,
+                        passphrase = store.getOrCreateDbPassphrase(),
+                    )
+                }
                 activateLiveSession(session)
+                true
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                // Wipe stale session + local store so a different user login cannot inherit old state
-                store.clearAllData()
-                _mutedRoomIds.value = emptySet()
-                _authState.value = AuthState.NeedsLogin
+            } catch (e: Exception) {
+                Log.w(TAG, "Session restore failed: ${e.message}")
+                if (clearOnUnrecoverableError && isUnrecoverableSessionError(e)) {
+                    // Wipe invalid/revoked session + local store so a different login cannot inherit old state
+                    store.clearAllData()
+                    _mutedRoomIds.value = emptySet()
+                }
+                if (_authState.value is AuthState.Authenticating) {
+                    _authState.value = AuthState.NeedsLogin
+                }
+                false
             }
         }
-    }
 
     fun loginWithPassword(homeserverUrl: String, username: String, password: String) {
-        val store = secureStore ?: run {
+        if (appContext == null) {
             enterOfflineDemo()
             return
         }
         _authError.value = null
         _authState.value = AuthState.Authenticating
         scope.launch {
-            try {
-                val session = FfiMatrixSession.loginPassword(
-                    homeserverUrl = homeserverUrl,
-                    username = username,
-                    password = password,
-                    dataDir = store.dataDir.absolutePath,
-                    passphrase = store.getOrCreateDbPassphrase(),
-                )
-                store.saveSessionJson(session.exportSessionJson())
-                activateLiveSession(session)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _authError.value = e.message ?: "Login failed"
-                _authState.value = AuthState.NeedsLogin
+            sessionRestoreLock.withLock {
+                val store = secureStore ?: run {
+                    enterOfflineDemo()
+                    return@withLock
+                }
+                try {
+                    val session = FfiMatrixSession.loginPassword(
+                        homeserverUrl = homeserverUrl,
+                        username = username,
+                        password = password,
+                        dataDir = store.dataDir.absolutePath,
+                        passphrase = store.getOrCreateDbPassphrase(),
+                    )
+                    store.saveSessionJson(session.exportSessionJson())
+                    activateLiveSession(session)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _authError.value = e.message ?: "Login failed"
+                    _authState.value = AuthState.NeedsLogin
+                }
             }
         }
     }
@@ -222,33 +272,39 @@ class ChatRepository(context: Context? = null) {
         password: String,
         inviteCode: String,
     ) {
-        val store = secureStore ?: run {
+        if (appContext == null) {
             enterOfflineDemo()
             return
         }
         _authError.value = null
         _authState.value = AuthState.Authenticating
         scope.launch {
-            try {
-                val session = FfiMatrixSession.registerWithToken(
-                    homeserverUrl = homeserverUrl,
-                    username = username,
-                    password = password,
-                    inviteToken = inviteCode,
-                    dataDir = store.dataDir.absolutePath,
-                    passphrase = store.getOrCreateDbPassphrase(),
-                )
-                store.saveSessionJson(session.exportSessionJson())
-                activateLiveSession(session)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val clean = e.message.orEmpty()
-                    .removePrefix("reason=")
-                    .removePrefix("authentication failed: ")
-                    .trim()
-                _authError.value = clean.ifBlank { "Account creation failed" }
-                _authState.value = AuthState.NeedsLogin
+            sessionRestoreLock.withLock {
+                val store = secureStore ?: run {
+                    enterOfflineDemo()
+                    return@withLock
+                }
+                try {
+                    val session = FfiMatrixSession.registerWithToken(
+                        homeserverUrl = homeserverUrl,
+                        username = username,
+                        password = password,
+                        inviteToken = inviteCode,
+                        dataDir = store.dataDir.absolutePath,
+                        passphrase = store.getOrCreateDbPassphrase(),
+                    )
+                    store.saveSessionJson(session.exportSessionJson())
+                    activateLiveSession(session)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val clean = e.message.orEmpty()
+                        .removePrefix("reason=")
+                        .removePrefix("authentication failed: ")
+                        .trim()
+                    _authError.value = clean.ifBlank { "Account creation failed" }
+                    _authState.value = AuthState.NeedsLogin
+                }
             }
         }
     }
@@ -256,6 +312,208 @@ class ChatRepository(context: Context? = null) {
     fun setThemeMode(mode: ThemeMode) {
         _themeMode.value = mode
         scope.launch { secureStore?.saveThemeMode(mode.name) }
+    }
+
+    fun setVisibleRoomId(roomId: String?) {
+        activeVisibleRoomId = roomId
+    }
+
+    fun isPushEnabled(): Boolean = secureStore?.loadPushEnabled() ?: true
+
+    fun setPushEnabled(enabled: Boolean) {
+        _pushStatus.update { it.copy(enabled = enabled) }
+        scope.launch { secureStore?.savePushEnabled(enabled) }
+    }
+
+    fun updatePushStatus(
+        enabled: Boolean = _pushStatus.value.enabled,
+        registered: Boolean = _pushStatus.value.registered,
+        distributorName: String? = _pushStatus.value.distributorName,
+        statusDetail: String = _pushStatus.value.statusDetail,
+    ) {
+        _pushStatus.value = PushStatusUi(
+            enabled = enabled,
+            registered = registered,
+            distributorName = distributorName,
+            statusDetail = statusDetail,
+        )
+    }
+
+    /**
+     * Ensures the saved encrypted Matrix session and muted-room list are restored in memory
+     * before a background UnifiedPush wake-up or notification quick-reply executes.
+     */
+    suspend fun ensureSessionRestoredForBackground(): Boolean =
+        restoreSavedSessionLocked(clearOnUnrecoverableError = false)
+
+    suspend fun registerUnifiedPushEndpoint(endpointUrl: String): Result<String> = withContext(Dispatchers.IO) {
+        val cleanEndpoint = endpointUrl.trim()
+        if (cleanEndpoint.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Empty push endpoint"))
+        }
+        pendingPushEndpoint = cleanEndpoint
+        pushRegistrationLock.withLock {
+            if (!isPushEnabled()) {
+                return@withLock Result.failure(IllegalStateException("Push disabled"))
+            }
+            val session = liveSession ?: run {
+                if (!ensureSessionRestoredForBackground()) {
+                    return@withLock Result.failure(IllegalStateException("Not signed in"))
+                }
+                liveSession ?: return@withLock Result.failure(IllegalStateException("Not signed in"))
+            }
+            // Skip stale callback if a newer endpoint already arrived while awaiting the lock
+            if (pendingPushEndpoint != cleanEndpoint) {
+                return@withLock Result.failure(IllegalStateException("Superseded push endpoint"))
+            }
+            val previousEndpoint = secureStore?.loadPushEndpoint()
+            try {
+                val deviceLabel = Build.MODEL?.takeIf { it.isNotBlank() }?.let { "Mishmish ($it)" }
+                    ?: "Mishmish Android"
+                val gatewayUrl = session.registerHttpPusher(
+                    pushKey = cleanEndpoint,
+                    appId = PUSH_APP_ID,
+                    endpointUrl = cleanEndpoint,
+                    deviceDisplayName = deviceLabel,
+                )
+                // Guard against sign-out or endpoint rotation completing while network call was in flight
+                if (liveSession !== session || pendingPushEndpoint != cleanEndpoint || !isPushEnabled()) {
+                    return@withLock Result.failure(IllegalStateException("Session or push state changed"))
+                }
+                secureStore?.savePushEndpoint(cleanEndpoint, gatewayUrl)
+                if (!previousEndpoint.isNullOrBlank() && previousEndpoint != cleanEndpoint) {
+                    try {
+                        withTimeoutOrNull(3_000L) {
+                            session.unregisterHttpPusher(previousEndpoint, PUSH_APP_ID)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to remove previous pusher on endpoint rotation: ${e.message}")
+                    }
+                }
+                _pushStatus.update {
+                    it.copy(
+                        enabled = true,
+                        registered = true,
+                        statusDetail = it.distributorName?.let { name -> "Active via $name" } ?: "Active",
+                    )
+                }
+                Result.success(gatewayUrl)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "registerHttpPusher failed: ${e.message}")
+                if (liveSession === session) {
+                    _pushStatus.update {
+                        it.copy(registered = false, statusDetail = "Couldn't register push")
+                    }
+                }
+                Result.failure(e)
+            }
+        }
+    }
+
+    suspend fun unregisterUnifiedPush() = withContext(Dispatchers.IO) {
+        pushRegistrationLock.withLock {
+            val endpoint = secureStore?.loadPushEndpoint() ?: pendingPushEndpoint
+            pendingPushEndpoint = null
+            val session = liveSession
+            if (!endpoint.isNullOrBlank() && session != null) {
+                try {
+                    withTimeoutOrNull(3_000L) {
+                        session.unregisterHttpPusher(endpoint, PUSH_APP_ID)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "unregisterHttpPusher failed: ${e.message}")
+                }
+            }
+            secureStore?.clearPushEndpoint()
+            _pushStatus.update {
+                it.copy(registered = false, statusDetail = if (it.enabled) "Not registered" else "Off")
+            }
+        }
+    }
+
+    suspend fun resolvePushNotification(roomId: String, eventId: String): PushNotificationUi? =
+        withContext(Dispatchers.IO) {
+            if (activeVisibleRoomId == roomId) return@withContext null
+            if (!ensureSessionRestoredForBackground()) return@withContext null
+            // Check muted rooms after session restore so cold wake-ups have loaded _mutedRoomIds
+            if (roomId in _mutedRoomIds.value) return@withContext null
+            val session = liveSession ?: return@withContext null
+            try {
+                val resolved = session.resolvePushNotification(roomId, eventId) ?: return@withContext null
+                PushNotificationUi(
+                    roomId = resolved.roomId,
+                    eventId = resolved.eventId,
+                    roomName = resolved.roomName,
+                    senderId = resolved.senderId,
+                    senderName = resolved.senderName,
+                    body = resolved.body,
+                    isDirect = resolved.isDirect,
+                    kind = when (resolved.kind) {
+                        FfiPushNotificationKind.MESSAGE -> PushNotificationKindUi.Message
+                        FfiPushNotificationKind.INVITE -> PushNotificationKindUi.Invite
+                        FfiPushNotificationKind.VOICE_CALL -> PushNotificationKindUi.VoiceCall
+                        FfiPushNotificationKind.VIDEO_CALL -> PushNotificationKindUi.VideoCall
+                        FfiPushNotificationKind.CALL_HANGUP -> PushNotificationKindUi.CallHangup
+                    },
+                    callId = resolved.callId,
+                    sframeKey = resolved.sframeKey,
+                    timestampMs = resolved.timestampMs,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "resolvePushNotification failed: ${e.message}")
+                null
+            }
+        }
+
+    suspend fun sendCallHangupFromNotification(roomId: String, callId: String) =
+        withContext(Dispatchers.IO) {
+            if (!ensureSessionRestoredForBackground()) return@withContext
+            val session = liveSession ?: return@withContext
+            try {
+                session.sendCallHangup(roomId, callId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "sendCallHangupFromNotification failed: ${e.message}")
+            }
+        }
+
+    suspend fun sendQuickReply(roomId: String, body: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return@withContext Result.failure(IllegalArgumentException("Empty reply"))
+        if (!ensureSessionRestoredForBackground()) {
+            return@withContext Result.failure(IllegalStateException("Not signed in"))
+        }
+        val session = liveSession ?: return@withContext Result.failure(IllegalStateException("Not signed in"))
+        try {
+            session.sendText(roomId, trimmed, null)
+            session.markRoomRead(roomId)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun markRoomReadFromNotification(roomId: String) = withContext(Dispatchers.IO) {
+        if (!ensureSessionRestoredForBackground()) return@withContext
+        val session = liveSession ?: return@withContext
+        try {
+            session.markRoomRead(roomId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "markRoomReadFromNotification failed: ${e.message}")
+        }
     }
 
     suspend fun discoverHomeserver(rawServer: String): Result<HomeserverProbeUi> =
@@ -379,32 +637,53 @@ class ChatRepository(context: Context? = null) {
         reachedStartRooms.clear()
 
         val sessionToStop = liveSession
+        val inMemoryPushEndpoint = pendingPushEndpoint
+        pendingPushEndpoint = null
         liveSession = null
         _rooms.value = persistentListOf()
         _typingByRoom.value = emptyMap()
         _mutedRoomIds.value = emptySet()
+        _pushStatus.update { it.copy(registered = false, statusDetail = "Signed out") }
         recomputeFolders(emptyList())
         timelines.clear()
         _syncStatus.value = SyncStatusUi.Idle
         _authError.value = null
-        secureStore?.clearSession()
         _authState.value = AuthState.NeedsLogin
 
         scope.launch {
-            try {
-                sessionToStop?.stopBackgroundSync()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "stopBackgroundSync during signOut failed: ${e.message}")
-            } finally {
+            sessionRestoreLock.withLock {
+                val store = secureStore
+                val pushEndpointToRemove = store?.loadPushEndpoint() ?: inMemoryPushEndpoint
+                // Wipe stored session/recovery/push prefs immediately on IO before network teardown
+                store?.clearSession()
                 try {
-                    sessionToStop?.close()
-                } catch (_: Exception) {
-                    // Best-effort FFI resource release
+                    if (!pushEndpointToRemove.isNullOrBlank()) {
+                        withTimeoutOrNull(3_000L) {
+                            sessionToStop?.unregisterHttpPusher(pushEndpointToRemove, PUSH_APP_ID)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "unregisterHttpPusher during signOut failed: ${e.message}")
                 }
-                if (liveSession == null && _authState.value is AuthState.NeedsLogin) {
-                    secureStore?.clearAllData()
+                try {
+                    withTimeoutOrNull(3_000L) {
+                        sessionToStop?.stopBackgroundSync()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "stopBackgroundSync during signOut failed: ${e.message}")
+                } finally {
+                    try {
+                        sessionToStop?.close()
+                    } catch (_: Exception) {
+                        // Best-effort FFI resource release
+                    }
+                    if (liveSession == null && _authState.value is AuthState.NeedsLogin) {
+                        store?.clearAllData()
+                    }
                 }
             }
         }
@@ -413,6 +692,10 @@ class ChatRepository(context: Context? = null) {
     private fun activateLiveSession(session: FfiMatrixSession) {
         liveSession = session
         session.startBackgroundSync()
+        val pendingEndpoint = pendingPushEndpoint
+        if (!pendingEndpoint.isNullOrBlank()) {
+            scope.launch { registerUnifiedPushEndpoint(pendingEndpoint) }
+        }
 
         syncStateSubscription?.cancel()
         syncStateSubscription = session.subscribeSyncState(
@@ -1262,5 +1545,6 @@ class ChatRepository(context: Context? = null) {
 
     private companion object {
         const val TAG = "ChatSync"
+        const val PUSH_APP_ID = "sh.mishmi.app"
     }
 }

@@ -248,3 +248,34 @@ data class HomeserverProbeUi(
     val hasRtcSupport: Boolean,
     val oidcIssuer: String? = null,
 )
+
+enum class PushNotificationKindUi {
+    Message,
+    Invite,
+    VoiceCall,
+    VideoCall,
+    CallHangup,
+}
+
+@Immutable
+data class PushNotificationUi(
+    val roomId: String,
+    val eventId: String,
+    val roomName: String,
+    val senderId: String,
+    val senderName: String,
+    val body: String,
+    val isDirect: Boolean,
+    val kind: PushNotificationKindUi,
+    val callId: String? = null,
+    val sframeKey: String? = null,
+    val timestampMs: Long = 0L,
+)
+
+@Immutable
+data class PushStatusUi(
+    val enabled: Boolean = true,
+    val registered: Boolean = false,
+    val distributorName: String? = null,
+    val statusDetail: String = "Checking distributor",
+)

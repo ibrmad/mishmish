@@ -91,6 +91,9 @@ fun RoomListScreen(
     onSearchHitClick: (room: RoomSummaryUi, eventId: String) -> Unit = { room, _ -> onRoomClick(room) },
     onJoinActiveCall: (RoomSummaryUi) -> Unit,
     onStartVideoCall: (RoomSummaryUi) -> Unit = onJoinActiveCall,
+    hasNotificationPermission: Boolean = true,
+    onConfigureNotifications: () -> Unit = {},
+    onSendTestNotification: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val folders by repository.folders.collectAsStateWithLifecycle()
@@ -267,6 +270,9 @@ fun RoomListScreen(
                             syncStatus = syncStatus,
                             roomCount = allRooms.size,
                             mutedCount = allRooms.count { it.isMuted },
+                            hasNotificationPermission = hasNotificationPermission,
+                            onConfigureNotifications = onConfigureNotifications,
+                            onSendTestNotification = onSendTestNotification,
                             onRetrySync = repository::ensureSyncActive,
                             onRequestSignOut = { showSignOutDialog = true },
                         )

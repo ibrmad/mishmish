@@ -8,8 +8,8 @@ use crate::listeners::{
     FfiTimelineListener, FfiTypingListener,
 };
 use crate::types::{
-    FfiChatError, FfiDirectoryUser, FfiHomeserverInfo, FfiLiveKitJoinInfo, FfiRoomDetails,
-    FfiRoomSummary, FfiSearchHit, FfiTimelineRow,
+    FfiChatError, FfiDirectoryUser, FfiHomeserverInfo, FfiLiveKitJoinInfo, FfiPushNotification,
+    FfiRoomDetails, FfiRoomSummary, FfiSearchHit, FfiTimelineRow,
 };
 
 /// Live authenticated Matrix 2.0 session exported across `UniFFI` to Kotlin & Swift.
@@ -498,6 +498,42 @@ impl FfiMatrixSession {
             .inner
             .search_local(&query, room_id.as_deref(), limit)?;
         Ok(hits.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn register_http_pusher(
+        &self,
+        push_key: String,
+        app_id: String,
+        endpoint_url: String,
+        device_display_name: String,
+    ) -> Result<String, FfiChatError> {
+        self.inner
+            .register_http_pusher(&push_key, &app_id, &endpoint_url, &device_display_name)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn unregister_http_pusher(
+        &self,
+        push_key: String,
+        app_id: String,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .unregister_http_pusher(&push_key, &app_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn resolve_push_notification(
+        &self,
+        room_id: String,
+        event_id: String,
+    ) -> Result<Option<FfiPushNotification>, FfiChatError> {
+        let resolved = self
+            .inner
+            .resolve_push_notification(&room_id, &event_id)
+            .await?;
+        Ok(resolved.map(Into::into))
     }
 }
 

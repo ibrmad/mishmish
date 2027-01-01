@@ -1,6 +1,7 @@
 mod auth;
 mod crypto;
 mod media;
+mod push;
 mod rooms;
 mod rtc;
 mod sync;
@@ -19,11 +20,12 @@ use matrix_sdk::config::StoreConfig;
 use matrix_sdk::cross_process_lock::CrossProcessLockConfig;
 use matrix_sdk::ruma::events::room::message::OriginalSyncRoomMessageEvent;
 use matrix_sdk::ruma::events::sticker::OriginalSyncStickerEvent;
+use matrix_sdk_ui::notification_client::NotificationClient;
 use matrix_sdk_ui::sync_service::SyncService;
 use matrix_sdk_ui::timeline::Timeline;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OnceCell, mpsc, watch};
 use tokio::task::JoinHandle;
 use url::Url;
 
@@ -31,6 +33,7 @@ use crate::error::{ChatError, ChatResult};
 use crate::models::{HomeserverInfo, SearchHit};
 use crate::search::{IndexUpsert, LocalSearchIndex};
 
+pub use push::{PushNotificationEvent, PushNotificationKind};
 pub use rtc::{CallSignalEvent, CallSignalKind, LiveKitJoinInfo};
 pub use sync::SyncConnectionState;
 
@@ -48,6 +51,7 @@ pub struct PersistedSession {
 pub struct LiveMatrixSession {
     client: Client,
     sync_service: Arc<SyncService>,
+    notification_client: OnceCell<NotificationClient>,
     http_client: matrix_sdk::reqwest::Client,
     media_cache_dir: PathBuf,
     search_index: Arc<Mutex<LocalSearchIndex>>,
@@ -263,6 +267,7 @@ impl LiveMatrixSession {
         Ok(Self {
             client,
             sync_service,
+            notification_client: OnceCell::new(),
             http_client,
             media_cache_dir,
             search_index,
@@ -395,7 +400,7 @@ pub(super) async fn build_client(
 /// Builds a `reqwest::Client` backed by `rustls-webpki` and Mozilla's compiled-in root CA
 /// bundle (`webpki-root-certs`). Avoids Android's `PKIXRevocationChecker` false-positive
 /// revocation errors when cleartext HTTP CRL/OCSP fetches are blocked by `network_security_config`.
-fn build_http_client(
+pub(super) fn build_http_client(
     connect_timeout: Duration,
     request_timeout: Option<Duration>,
 ) -> ChatResult<matrix_sdk::reqwest::Client> {
