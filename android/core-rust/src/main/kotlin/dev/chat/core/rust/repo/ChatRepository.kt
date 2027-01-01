@@ -22,9 +22,11 @@ import dev.chat.core.rust.model.CallHistoryEntryUi
 import dev.chat.core.rust.model.DirectoryUserUi
 import dev.chat.core.rust.model.FolderId
 import dev.chat.core.rust.model.FolderTabUi
+import dev.chat.core.rust.model.GifSearchConfigUi
 import dev.chat.core.rust.model.HomeserverProbeUi
 import dev.chat.core.rust.model.IncomingCallKeyUi
 import dev.chat.core.rust.model.IncomingCallSignalUi
+import dev.chat.core.rust.model.MediaAlbumItemUi
 import dev.chat.core.rust.model.MessageContentUi
 import dev.chat.core.rust.model.MessageSearchHitUi
 import dev.chat.core.rust.model.OwnProfileUi
@@ -32,11 +34,14 @@ import dev.chat.core.rust.model.PushNotificationKindUi
 import dev.chat.core.rust.model.PushNotificationUi
 import dev.chat.core.rust.model.PushStatusUi
 import dev.chat.core.rust.model.ReactionUi
+import dev.chat.core.rust.model.RemoteGifUi
 import dev.chat.core.rust.model.ReplyPreviewUi
 import dev.chat.core.rust.model.RoomDetailsUi
 import dev.chat.core.rust.model.RoomMemberUi
 import dev.chat.core.rust.model.RoomSummaryUi
+import dev.chat.core.rust.model.SavedGifUi
 import dev.chat.core.rust.model.SendStateUi
+import dev.chat.core.rust.model.SpaceSummaryUi
 import dev.chat.core.rust.model.SpanKindUi
 import dev.chat.core.rust.model.StickerPackUi
 import dev.chat.core.rust.model.StickerShape
@@ -57,7 +62,9 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,6 +74,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -78,10 +86,13 @@ import uniffi.chat_ffi.FfiCallSignalListener
 import uniffi.chat_ffi.FfiLiveKitJoinInfo
 import uniffi.chat_ffi.FfiMatrixSession
 import uniffi.chat_ffi.FfiNotificationListener
+import uniffi.chat_ffi.FfiPendingOidcLogin
 import uniffi.chat_ffi.FfiPushNotification
 import uniffi.chat_ffi.FfiPushNotificationKind
 import uniffi.chat_ffi.FfiRoomListListener
 import uniffi.chat_ffi.FfiRoomSummary
+import uniffi.chat_ffi.FfiSessionChangeListener
+import uniffi.chat_ffi.FfiSpaceSummary
 import uniffi.chat_ffi.FfiSubscription
 import uniffi.chat_ffi.FfiSyncState
 import uniffi.chat_ffi.FfiSyncStateListener
@@ -93,6 +104,9 @@ import uniffi.chat_ffi.FfiVerificationStage
 import uniffi.chat_ffi.FfiVerificationUpdate
 import uniffi.chat_ffi.ffiDecodeTgsSticker
 import uniffi.chat_ffi.ffiDiscoverHomeserver
+import uniffi.chat_ffi.ffiDownloadGifFile
+import uniffi.chat_ffi.ffiSearchGifs
+import uniffi.chat_ffi.ffiStartOidcLogin
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
@@ -148,11 +162,19 @@ class ChatRepository(context: Context? = null) {
     @Volatile
     private var verificationSubscription: FfiSubscription? = null
 
+    @Volatile
+    private var sessionChangeSubscription: FfiSubscription? = null
+
+    private val pendingOidcLogin = AtomicReference<FfiPendingOidcLogin?>(null)
+
     private val timelineSubscriptions = ConcurrentHashMap<String, FfiSubscription>()
     private val roomObserveJobs = ConcurrentHashMap<String, Job>()
     private val paginatingRooms = ConcurrentHashMap.newKeySet<String>()
     private val reachedStartRooms = ConcurrentHashMap.newKeySet<String>()
     private val dismissedVerificationFlowIds = ConcurrentHashMap.newKeySet<String>()
+    private val muteOverrideSeq = AtomicLong(0L)
+    private val pendingMuteOverrides = ConcurrentHashMap<String, Pair<Long, Boolean>>()
+    private val muteMutexByRoom = ConcurrentHashMap<String, Mutex>()
 
     private val _authState = MutableStateFlow<AuthState>(AuthState.NeedsLogin)
     val authState: StateFlow<AuthState> = _authState.asStateFlow()
@@ -188,8 +210,29 @@ class ChatRepository(context: Context? = null) {
     private val _rooms = MutableStateFlow<ImmutableList<RoomSummaryUi>>(persistentListOf())
     val rooms: StateFlow<ImmutableList<RoomSummaryUi>> = _rooms.asStateFlow()
 
+    private val _spaces = MutableStateFlow<ImmutableList<SpaceSummaryUi>>(persistentListOf())
+    val spaces: StateFlow<ImmutableList<SpaceSummaryUi>> = _spaces.asStateFlow()
+
     private val _stickerPacks = MutableStateFlow<ImmutableList<StickerPackUi>>(seedStickerPacks())
     val stickerPacks: StateFlow<ImmutableList<StickerPackUi>> = _stickerPacks.asStateFlow()
+
+    private val _recentStickers = MutableStateFlow<ImmutableList<StickerUi>>(persistentListOf())
+    val recentStickers: StateFlow<ImmutableList<StickerUi>> = _recentStickers.asStateFlow()
+
+    private val _favoriteStickers = MutableStateFlow<ImmutableList<StickerUi>>(persistentListOf())
+    val favoriteStickers: StateFlow<ImmutableList<StickerUi>> = _favoriteStickers.asStateFlow()
+
+    private val _savedGifs = MutableStateFlow<ImmutableList<SavedGifUi>>(persistentListOf())
+    val savedGifs: StateFlow<ImmutableList<SavedGifUi>> = _savedGifs.asStateFlow()
+
+    @Volatile
+    private var gifSearchPrefs = GifSearchPrefs()
+
+    private val _gifSearchConfig = MutableStateFlow(GifSearchConfigUi())
+    val gifSearchConfig: StateFlow<GifSearchConfigUi> = _gifSearchConfig.asStateFlow()
+
+    private val expressionLibraryLock = Mutex()
+    private val lastStickerPackRoomsSignature = AtomicReference<String?>(null)
 
     private val _typingByRoom = MutableStateFlow<Map<String, ImmutableList<String>>>(emptyMap())
     val typingByRoom: StateFlow<Map<String, ImmutableList<String>>> = _typingByRoom.asStateFlow()
@@ -288,6 +331,7 @@ class ChatRepository(context: Context? = null) {
                     }
                     return@withLock false
                 }
+                abortPendingOidcLoginLocked()
                 activateLiveSession(session)
                 true
             } catch (e: CancellationException) {
@@ -320,6 +364,7 @@ class ChatRepository(context: Context? = null) {
         scope.launch {
             pendingSignOutJob?.join()
             sessionRestoreLock.withLock {
+                abortPendingOidcLoginLocked()
                 val store = secureStore ?: run {
                     enterOfflineDemo()
                     return@withLock
@@ -344,6 +389,127 @@ class ChatRepository(context: Context? = null) {
         }
     }
 
+    /**
+     * Initiates a Matrix 2.0 OAuth 2.0 / OIDC (`MSC3861`) Authorization Code + PKCE browser login
+     * and returns the authorization URL to open in a browser Custom Tab.
+     */
+    suspend fun startOidcLogin(homeserverUrl: String): Result<String> = withContext(Dispatchers.IO) {
+        if (appContext == null) {
+            return@withContext Result.failure(IllegalStateException("Unavailable offline"))
+        }
+        _authError.value = null
+        pendingSignOutJob?.join()
+        sessionRestoreLock.withLock {
+            if (liveSession != null) {
+                return@withLock Result.failure(IllegalStateException("Already signed in"))
+            }
+            val store = secureStore
+                ?: return@withLock Result.failure(IllegalStateException("Storage unavailable"))
+            abortPendingOidcLoginLocked()
+            try {
+                val pending = ffiStartOidcLogin(
+                    homeserverUrl = homeserverUrl.trim(),
+                    redirectUri = OIDC_REDIRECT_URI,
+                    dataDir = store.dataDir.absolutePath,
+                    passphrase = store.getOrCreateDbPassphrase(),
+                )
+                pendingOidcLogin.set(pending)
+                Result.success(pending.authUrl())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val clean = e.message.orEmpty()
+                    .removePrefix("reason=")
+                    .removePrefix("authentication failed: ")
+                    .trim()
+                Result.failure(IllegalStateException(clean.ifBlank { "Browser sign-in isn't supported on this server" }))
+            }
+        }
+    }
+
+    /**
+     * Completes an active OIDC login after the browser redirects back to `sh.mishmi.app://auth/callback`.
+     * Verifies CSRF `state` match before consuming the active flow so spoofed local deep links
+     * cannot DoS an in-progress browser sign-in.
+     */
+    fun finishOidcLogin(callbackUrl: String) {
+        if (pendingOidcLogin.get() == null) return
+        scope.launch {
+            pendingSignOutJob?.join()
+            sessionRestoreLock.withLock {
+                if (liveSession != null) return@withLock
+                val pending = pendingOidcLogin.get() ?: return@withLock
+                // Validate callback state BEFORE claiming/consuming so bogus intents never abort login
+                val matches = try {
+                    pending.matchesCallback(callbackUrl)
+                } catch (_: Exception) {
+                    false
+                }
+                if (!matches) return@withLock
+                if (!pendingOidcLogin.compareAndSet(pending, null)) return@withLock
+
+                val startGen = signOutGeneration.get()
+                _authError.value = null
+                _authState.value = AuthState.Authenticating
+                val store = secureStore ?: run {
+                    try {
+                        pending.close()
+                    } catch (_: Exception) {
+                    }
+                    _authState.value = AuthState.NeedsLogin
+                    return@withLock
+                }
+                try {
+                    val session = pending.finish(callbackUrl)
+                    if (signOutGeneration.get() != startGen) {
+                        ignoreNonCancellation { session.stopBackgroundSync() }
+                        try {
+                            session.close()
+                        } catch (_: Exception) {
+                        }
+                        return@withLock
+                    }
+                    store.saveSessionJson(session.exportSessionJson())
+                    activateLiveSession(session)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val clean = e.message.orEmpty()
+                        .removePrefix("reason=")
+                        .removePrefix("authentication failed: ")
+                        .trim()
+                    _authError.value = clean.ifBlank { "Browser sign-in failed" }
+                    _authState.value = AuthState.NeedsLogin
+                } finally {
+                    try {
+                        pending.close()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelPendingOidcLogin() {
+        scope.launch {
+            sessionRestoreLock.withLock {
+                abortPendingOidcLoginLocked()
+            }
+        }
+    }
+
+    private suspend fun abortPendingOidcLoginLocked() {
+        val pending = pendingOidcLogin.getAndSet(null) ?: return
+        try {
+            ignoreNonCancellation { pending.abort() }
+        } finally {
+            try {
+                pending.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun registerWithToken(
         homeserverUrl: String,
         username: String,
@@ -359,6 +525,7 @@ class ChatRepository(context: Context? = null) {
         scope.launch {
             pendingSignOutJob?.join()
             sessionRestoreLock.withLock {
+                abortPendingOidcLoginLocked()
                 val store = secureStore ?: run {
                     enterOfflineDemo()
                     return@withLock
@@ -793,6 +960,7 @@ class ChatRepository(context: Context? = null) {
             File(ctx.cacheDir, "opened_files"),
             File(ctx.cacheDir, "camera_captures"),
             File(ctx.cacheDir, "custom_stickers"),
+            File(ctx.cacheDir, "downloaded_gifs"),
             File(ctx.cacheDir, "voice_notes"),
             File(ctx.cacheDir, "voice_recordings"),
         )
@@ -813,6 +981,7 @@ class ChatRepository(context: Context? = null) {
             File(ctx.cacheDir, "opened_files"),
             File(ctx.cacheDir, "camera_captures"),
             File(ctx.cacheDir, "custom_stickers"),
+            File(ctx.cacheDir, "downloaded_gifs"),
             File(ctx.cacheDir, "voice_notes"),
             File(ctx.cacheDir, "voice_recordings"),
         )
@@ -830,6 +999,7 @@ class ChatRepository(context: Context? = null) {
     }
 
     fun enterOfflineDemo() {
+        cancelPendingOidcLogin()
         _authError.value = null
         _rooms.value = seedRooms()
         recomputeFolders(_rooms.value)
@@ -854,11 +1024,16 @@ class ChatRepository(context: Context? = null) {
         notificationSubscription = null
         verificationSubscription?.cancel()
         verificationSubscription = null
+        sessionChangeSubscription?.cancel()
+        sessionChangeSubscription = null
         dismissedVerificationFlowIds.clear()
+        pendingMuteOverrides.clear()
+        muteMutexByRoom.clear()
         _activeVerification.value = null
         _deviceVerificationState.value = "Unknown"
         _ownProfile.value = null
         _callHistory.value = persistentListOf()
+        _spaces.value = persistentListOf()
         roomObserveJobs.values.forEach { it.cancel() }
         roomObserveJobs.clear()
         timelineSubscriptions.values.forEach { it.cancel() }
@@ -870,6 +1045,7 @@ class ChatRepository(context: Context? = null) {
         val inMemoryPushEndpoint = pendingPushEndpoint
         val signOutJob = scope.launch(start = CoroutineStart.LAZY) {
             sessionRestoreLock.withLock {
+                abortPendingOidcLoginLocked()
                 val store = secureStore
                 val pushEndpointToRemove = store?.loadPushEndpoint() ?: inMemoryPushEndpoint
                 // Wipe stored session immediately on IO before network teardown
@@ -899,8 +1075,9 @@ class ChatRepository(context: Context? = null) {
                     } catch (_: Exception) {
                         // Best-effort FFI resource release
                     }
-                    // Wait for any in-flight call history disk write before wiping persisted storage
+                    // Wait for any in-flight call history / expression library writes before wiping storage
                     callHistoryLock.withLock { }
+                    expressionLibraryLock.withLock { }
                     // Always wipe all persisted account data before any subsequent login/register can run
                     // (loginWithPassword/registerWithToken/restore join pendingSignOutJob first).
                     store?.clearAllData()
@@ -915,6 +1092,12 @@ class ChatRepository(context: Context? = null) {
         _typingByRoom.value = emptyMap()
         _mutedRoomIds.value = emptySet()
         _stickerPacks.value = seedStickerPacks()
+        _recentStickers.value = persistentListOf()
+        _favoriteStickers.value = persistentListOf()
+        _savedGifs.value = persistentListOf()
+        gifSearchPrefs = GifSearchPrefs()
+        _gifSearchConfig.value = GifSearchConfigUi()
+        lastStickerPackRoomsSignature.set(null)
         _pushStatus.update { it.copy(registered = false, statusDetail = "Signed out") }
         recomputeFolders(emptyList())
         timelines.clear()
@@ -988,6 +1171,40 @@ class ChatRepository(context: Context? = null) {
             },
         )
 
+        // Persist automatically rotated OAuth 2.0 / refreshable tokens immediately into Keystore.
+        // Subscribe BEFORE starting background sync so an immediate refresh/UnknownToken on the
+        // first sync is never missed, and dispatch invalidation off the Rust Tokio worker thread.
+        val sessionGen = signOutGeneration.get()
+        val invalidatedOnce = AtomicBoolean(false)
+        sessionChangeSubscription?.cancel()
+        sessionChangeSubscription = session.subscribeSessionChanges(
+            object : FfiSessionChangeListener {
+                override fun onTokensRefreshed(sessionJson: String) {
+                    if (liveSession !== session) return
+                    scope.launch {
+                        sessionRestoreLock.withLock {
+                            if (liveSession === session && signOutGeneration.get() == sessionGen) {
+                                // Re-export under lock so out-of-order refresh callbacks never overwrite newer tokens
+                                val latestJson = runCatching { session.exportSessionJson() }.getOrNull() ?: sessionJson
+                                secureStore?.saveSessionJson(latestJson)
+                            }
+                        }
+                    }
+                }
+
+                override fun onSessionInvalidated() {
+                    if (liveSession !== session) return
+                    if (!invalidatedOnce.compareAndSet(false, true)) return
+                    scope.launch {
+                        if (liveSession === session && signOutGeneration.get() == sessionGen) {
+                            _notices.tryEmit("Session expired. Please sign in again.")
+                            signOut()
+                        }
+                    }
+                }
+            },
+        )
+
         session.startBackgroundSync()
         val pendingEndpoint = pendingPushEndpoint
         if (!pendingEndpoint.isNullOrBlank()) {
@@ -1012,14 +1229,39 @@ class ChatRepository(context: Context? = null) {
         roomListSubscription?.cancel()
         roomListSubscription = session.subscribeRoomList(
             object : FfiRoomListListener {
-                override fun onRoomsUpdated(rooms: List<FfiRoomSummary>) {
-                    val muted = _mutedRoomIds.value
-                    val mapped = rooms.map {
-                        val ui = it.toUi()
-                        if (ui.roomId in muted) ui.copy(isMuted = true) else ui
+                override fun onRoomsUpdated(rooms: List<FfiRoomSummary>, spaces: List<FfiSpaceSummary>) {
+                    if (liveSession !== session) return
+                    val mappedSpaces = spaces.map { it.toUi() }.toImmutableList()
+                    val serverMuted = HashSet<String>()
+                    val mapped = rooms.map { summary ->
+                        val ui = summary.toUi()
+                        val effectiveMuted = pendingMuteOverrides[ui.roomId]?.second ?: ui.isMuted
+                        if (effectiveMuted) serverMuted.add(ui.roomId)
+                        if (effectiveMuted != ui.isMuted) ui.copy(isMuted = effectiveMuted) else ui
                     }.toImmutableList()
+                    _spaces.value = mappedSpaces
                     _rooms.value = mapped
-                    recomputeFolders(mapped)
+                    val joinedIdsSig = mapped.asSequence()
+                        .filterNot { it.isInvited }
+                        .map { it.roomId }
+                        .sorted()
+                        .joinToString(",")
+                    if (lastStickerPackRoomsSignature.getAndSet(joinedIdsSig) != joinedIdsSig) {
+                        val gen = signOutGeneration.get()
+                        scope.launch { loadMatrixRoomStickerPacks(session, gen) }
+                    }
+                    if (_mutedRoomIds.value != serverMuted) {
+                        _mutedRoomIds.value = serverMuted
+                        val mutedCopy = serverMuted.toSet()
+                        scope.launch {
+                            sessionRestoreLock.withLock {
+                                if (liveSession === session && signOutGeneration.get() == sessionGen) {
+                                    secureStore?.saveMutedRoomIds(mutedCopy)
+                                }
+                            }
+                        }
+                    }
+                    recomputeFolders(mapped, mappedSpaces)
                 }
             },
         )
@@ -1072,8 +1314,11 @@ class ChatRepository(context: Context? = null) {
             },
         )
 
+        val initGen = signOutGeneration.get()
         scope.launch {
-            loadCustomStickerPacks(session)
+            loadCustomStickerPacks(session, initGen)
+            loadMatrixRoomStickerPacks(session, initGen)
+            loadExpressionLibrary(session, initGen)
             loadOwnProfileInternal(session)
             val savedCalls = secureStore?.loadCallHistoryJson()
             if (liveSession === session) {
@@ -1252,16 +1497,29 @@ class ChatRepository(context: Context? = null) {
         }
     }
 
-    private fun recomputeFolders(rooms: List<RoomSummaryUi>) {
+    private fun recomputeFolders(
+        rooms: List<RoomSummaryUi>,
+        spaces: List<SpaceSummaryUi> = _spaces.value,
+    ) {
         fun countUnread(predicate: (RoomSummaryUi) -> Boolean): Int =
             rooms.count { !it.isMuted && (it.unreadCount > 0 || it.highlightCount > 0) && predicate(it) }
 
-        _folders.value = persistentListOf(
-            FolderTabUi(FolderId.All, "All", countUnread { true }),
-            FolderTabUi(FolderId.Direct, "Direct", countUnread { it.isDirect }),
-            FolderTabUi(FolderId.Groups, "Groups", countUnread { !it.isDirect }),
-            FolderTabUi(FolderId.Unread, "Unread", countUnread { true }),
-        )
+        val tabs = buildList {
+            add(FolderTabUi(FolderId.All, "All", countUnread { true }))
+            add(FolderTabUi(FolderId.Direct, "Direct", countUnread { it.isDirect }))
+            add(FolderTabUi(FolderId.Groups, "Groups", countUnread { !it.isDirect }))
+            add(FolderTabUi(FolderId.Unread, "Unread", countUnread { true }))
+            spaces.take(MAX_SPACE_TABS).forEach { space ->
+                add(
+                    FolderTabUi(
+                        id = FolderId.Space(space.spaceId),
+                        title = space.displayName,
+                        unreadCount = countUnread { space.spaceId in it.parentSpaceIds },
+                    ),
+                )
+            }
+        }
+        _folders.value = tabs.toImmutableList()
     }
 
     fun roomsForFolder(folder: FolderId, query: String): ImmutableList<RoomSummaryUi> {
@@ -1274,7 +1532,8 @@ class ChatRepository(context: Context? = null) {
                     FolderId.Direct -> room.isDirect
                     FolderId.Groups -> !room.isDirect
                     FolderId.Unread -> room.unreadCount > 0 || room.highlightCount > 0
-                    is FolderId.Space, is FolderId.Custom -> true
+                    is FolderId.Space -> folder.spaceId in room.parentSpaceIds
+                    is FolderId.Custom -> true
                 }
             }
             .filter { room ->
@@ -1649,10 +1908,33 @@ class ChatRepository(context: Context? = null) {
     }
 
     fun sendStickerOptimistic(roomId: String, sticker: StickerUi, packName: String) {
+        recordRecentStickerInternal(sticker)
         if (liveSession != null) {
-            val isCustomPack = _stickerPacks.value.any { it.isCustom && it.stickers.any { s -> s.shortcode == sticker.shortcode } }
+            val isRemoteMxc = sticker.mxcUri.startsWith("mxc://") &&
+                !sticker.mxcUri.startsWith("mxc://local/")
             launchWithSession(noticeOnError = "Couldn't send sticker", logOp = "sendSticker") { session ->
-                if (isCustomPack && sticker.mxcUri.startsWith("mxc://")) {
+                if (isRemoteMxc && !sticker.encryptedFileJson.isNullOrBlank()) {
+                    // Decrypt saved E2EE sticker locally and re-encrypt fresh for the target room
+                    val localFile = resolveMediaFile(
+                        MatrixMediaRequest(
+                            mxcUri = sticker.mxcUri,
+                            encryptedFileJson = sticker.encryptedFileJson,
+                            isThumbnail = false,
+                        ),
+                    )
+                    if (localFile != null) {
+                        session.sendStickerFile(
+                            roomId = roomId,
+                            body = sticker.label.ifBlank { sticker.emoji },
+                            filePath = localFile.absolutePath,
+                            mimeType = sticker.mimeType.ifBlank { "image/png" },
+                            width = 512u,
+                            height = 512u,
+                        )
+                    } else {
+                        _notices.tryEmit("Couldn't load saved sticker")
+                    }
+                } else if (isRemoteMxc) {
                     session.sendStickerMxc(
                         roomId = roomId,
                         body = sticker.label.ifBlank { sticker.emoji },
@@ -1686,7 +1968,10 @@ class ChatRepository(context: Context? = null) {
                 shortcode = sticker.shortcode,
                 emoji = sticker.emoji,
                 mxcUri = sticker.mxcUri,
+                encryptedFileJson = sticker.encryptedFileJson,
                 isAnimated = sticker.isAnimated,
+                isLottieTgs = sticker.isLottieTgs,
+                mimeType = sticker.mimeType,
                 packName = packName,
             ),
         )
@@ -1771,15 +2056,68 @@ class ChatRepository(context: Context? = null) {
     }
 
     fun toggleRoomMuted(roomId: String) {
-        _mutedRoomIds.update { set ->
-            if (roomId in set) set - roomId else set + roomId
+        val nextMuted = roomId !in _mutedRoomIds.value
+        val session = liveSession
+        val startGen = signOutGeneration.get()
+        val token = muteOverrideSeq.incrementAndGet()
+        if (session != null) {
+            pendingMuteOverrides[roomId] = token to nextMuted
         }
-        val muted = _mutedRoomIds.value
-        scope.launch { secureStore?.saveMutedRoomIds(muted) }
+        _mutedRoomIds.update { set -> if (nextMuted) set + roomId else set - roomId }
+        val mutedSnapshot = _mutedRoomIds.value
         _rooms.update { list ->
-            list.map { it.copy(isMuted = it.roomId in muted) }.toImmutableList()
+            list.map { if (it.roomId == roomId) it.copy(isMuted = nextMuted) else it }.toImmutableList()
         }
         recomputeFolders(_rooms.value)
+
+        if (session == null) {
+            scope.launch { secureStore?.saveMutedRoomIds(mutedSnapshot) }
+            return
+        }
+        scope.launch {
+            val roomMutex = muteMutexByRoom.computeIfAbsent(roomId) { Mutex() }
+            roomMutex.withLock {
+                // Skip superseded intermediate taps; only apply the user's latest desired state
+                if (liveSession !== session ||
+                    signOutGeneration.get() != startGen ||
+                    pendingMuteOverrides[roomId]?.first != token
+                ) {
+                    return@withLock
+                }
+                sessionRestoreLock.withLock {
+                    if (liveSession === session && signOutGeneration.get() == startGen) {
+                        secureStore?.saveMutedRoomIds(_mutedRoomIds.value)
+                    }
+                }
+                try {
+                    session.setRoomMuted(roomId, nextMuted)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "setRoomMuted($roomId, $nextMuted) failed: ${e.message}")
+                    if (liveSession === session &&
+                        signOutGeneration.get() == startGen &&
+                        pendingMuteOverrides[roomId]?.first == token
+                    ) {
+                        val reverted = !nextMuted
+                        _mutedRoomIds.update { set -> if (reverted) set + roomId else set - roomId }
+                        val revertedSnapshot = _mutedRoomIds.value
+                        _rooms.update { list ->
+                            list.map { if (it.roomId == roomId) it.copy(isMuted = reverted) else it }.toImmutableList()
+                        }
+                        recomputeFolders(_rooms.value)
+                        sessionRestoreLock.withLock {
+                            if (liveSession === session && signOutGeneration.get() == startGen) {
+                                secureStore?.saveMutedRoomIds(revertedSnapshot)
+                            }
+                        }
+                        _notices.tryEmit("Couldn't update mute setting")
+                    }
+                } finally {
+                    pendingMuteOverrides.remove(roomId, token to nextMuted)
+                }
+            }
+        }
     }
 
     fun inviteUserToRoom(roomId: String, userId: String, onDone: () -> Unit = {}) {
@@ -1854,6 +2192,8 @@ class ChatRepository(context: Context? = null) {
         uri: Uri,
         shape: StickerShape = StickerShape.RoundedDieCut,
     ) {
+        val session = liveSession
+        val startGen = signOutGeneration.get()
         scope.launch {
             try {
                 val prepared = mediaTransferManager.prepareCustomStickerPng(context, uri, shape)
@@ -1863,14 +2203,17 @@ class ChatRepository(context: Context? = null) {
                 }
                 val (pngFile, _, _) = prepared
                 val mxcUri = try {
-                    val session = liveSession
                     if (session != null) {
+                        if (liveSession !== session || signOutGeneration.get() != startGen) return@launch
                         session.uploadMediaFile(pngFile.absolutePath, "image/png")
                     } else {
                         pngFile.toURI().toString()
                     }
                 } finally {
-                    if (liveSession != null) pngFile.delete()
+                    if (session != null) pngFile.delete()
+                }
+                if (session != null && (liveSession !== session || signOutGeneration.get() != startGen)) {
+                    return@launch
                 }
                 val cleanEmoji = emoji.trim().ifEmpty { "⭐" }
                 val cleanLabel = label.trim().ifEmpty { "Sticker" }
@@ -1889,7 +2232,9 @@ class ChatRepository(context: Context? = null) {
                     updatedCustomPacks = nextList.filter { it.isCustom }
                     nextList
                 }
-                persistCustomStickerPacks(updatedCustomPacks)
+                if (session != null && liveSession === session && signOutGeneration.get() == startGen) {
+                    persistCustomStickerPacks(updatedCustomPacks)
+                }
                 _notices.tryEmit("Added \"$cleanLabel\" to $packName")
             } catch (e: CancellationException) {
                 throw e
@@ -1899,9 +2244,9 @@ class ChatRepository(context: Context? = null) {
         }
     }
 
-    fun createCustomStickerPack(displayName: String, iconEmoji: String) {
+    fun createCustomStickerPack(displayName: String, iconEmoji: String): String {
         val cleanName = displayName.trim()
-        if (cleanName.isEmpty()) return
+        if (cleanName.isEmpty()) return "my_stickers"
         val packId = "custom_pack_${System.currentTimeMillis()}"
         var updatedCustomPacks: List<StickerPackUi> = emptyList()
         _stickerPacks.update { current ->
@@ -1910,6 +2255,7 @@ class ChatRepository(context: Context? = null) {
             next
         }
         scope.launch { persistCustomStickerPacks(updatedCustomPacks) }
+        return packId
     }
 
     fun removeCustomSticker(packId: String, shortcode: String) {
@@ -1922,14 +2268,482 @@ class ChatRepository(context: Context? = null) {
         scope.launch { persistCustomStickerPacks(updatedCustomPacks) }
     }
 
-    private suspend fun loadCustomStickerPacks(session: FfiMatrixSession) {
+    fun deleteCustomStickerPack(packId: String) {
+        var updatedCustomPacks: List<StickerPackUi> = emptyList()
+        _stickerPacks.update { current ->
+            val next = StickerPackStore.deletePack(current, packId)
+            updatedCustomPacks = next.filter { it.isCustom }
+            next
+        }
+        scope.launch { persistCustomStickerPacks(updatedCustomPacks) }
+    }
+
+    fun toggleFavoriteSticker(sticker: StickerUi) {
+        val gen = signOutGeneration.get()
+        val (nextFavs, added) = ExpressionLibraryStore.toggleFavoriteSticker(_favoriteStickers.value, sticker)
+        _favoriteStickers.value = nextFavs
+        persistExpressionLibraryAsync(gen)
+        _notices.tryEmit(if (added) "Saved to favorite stickers" else "Removed from favorites")
+    }
+
+    fun saveReceivedStickerToFavorites(sticker: MessageContentUi.Sticker) {
+        val gen = signOutGeneration.get()
+        // Never re-upload encrypted E2EE stickers in plaintext; preserve original mxcUri + encryptedFileJson.
+        val ui = StickerUi(
+            shortcode = sticker.shortcode.ifBlank { "saved_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}" },
+            emoji = sticker.emoji.ifBlank { "✨" },
+            label = sticker.shortcode.ifBlank { "Saved sticker" },
+            mxcUri = sticker.mxcUri,
+            isAnimated = sticker.isAnimated,
+            mimeType = sticker.mimeType.ifBlank { "image/png" },
+            encryptedFileJson = sticker.encryptedFileJson,
+        )
+        val existing = _favoriteStickers.value.any { it.stableKey == ui.stableKey }
+        if (!existing) {
+            val (next, _) = ExpressionLibraryStore.toggleFavoriteSticker(_favoriteStickers.value, ui)
+            _favoriteStickers.value = next
+            persistExpressionLibraryAsync(gen)
+        }
+        _notices.tryEmit("Saved to favorite stickers")
+    }
+
+    fun saveReceivedGifToLibrary(item: MediaAlbumItemUi) {
+        val session = liveSession
+        val startGen = signOutGeneration.get()
+        if (session == null) {
+            val saved = SavedGifUi(
+                id = "gif_${System.currentTimeMillis()}",
+                mxcUri = item.mxcUri,
+                title = item.caption?.take(48).orEmpty().ifBlank { "Saved GIF" },
+                aspectRatio = 1.33f,
+                isFavorite = true,
+                encryptedFileJson = item.encryptedFileJson,
+            )
+            _savedGifs.update { ExpressionLibraryStore.upsertSavedGif(it, saved) }
+            persistExpressionLibraryAsync(startGen)
+            _notices.tryEmit("Saved to GIFs")
+            return
+        }
+        launchWithSession(noticeOnError = "Couldn't save GIF", logOp = "saveReceivedGif") { activeSession ->
+            val file = resolveMediaFile(
+                MatrixMediaRequest(
+                    mxcUri = item.mxcUri,
+                    encryptedFileJson = item.encryptedFileJson,
+                    isThumbnail = false,
+                ),
+            ) ?: run {
+                _notices.tryEmit("Couldn't download GIF to save")
+                return@launchWithSession
+            }
+            if (liveSession !== activeSession || signOutGeneration.get() != startGen) return@launchWithSession
+            val (mime, _) = mediaTransferManager.sniffMediaMimeAndExt(file, isVideoHint = false)
+            if (mime != "image/gif") {
+                _notices.tryEmit("This item isn't an animated GIF")
+                return@launchWithSession
+            }
+            val aspect = readImageAspectRatio(file, fallback = 1.33f)
+            // Keep encrypted descriptor intact — never re-upload decrypted E2EE media in plaintext
+            val saved = SavedGifUi(
+                id = "gif_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}",
+                mxcUri = item.mxcUri,
+                title = item.caption?.take(48).orEmpty().ifBlank { "Saved GIF" },
+                aspectRatio = aspect,
+                isFavorite = true,
+                encryptedFileJson = item.encryptedFileJson,
+            )
+            var persisted = false
+            expressionLibraryLock.withLock {
+                if (liveSession === session && signOutGeneration.get() == startGen) {
+                    _savedGifs.update { ExpressionLibraryStore.upsertSavedGif(it, saved) }
+                    writeExpressionLibraryLocked()
+                    persisted = true
+                }
+            }
+            if (persisted) {
+                _notices.tryEmit("Saved to GIFs")
+            }
+        }
+    }
+
+    fun sendSavedGif(roomId: String, gif: SavedGifUi) {
+        val startGen = signOutGeneration.get()
+        _savedGifs.update { ExpressionLibraryStore.upsertSavedGif(it, gif) }
+        persistExpressionLibraryAsync(startGen)
+        launchWithSession(noticeOnError = "Couldn't send GIF", logOp = "sendSavedGif") { session ->
+            val file = if (gif.mxcUri.startsWith("file://")) {
+                runCatching { File(java.net.URI(gif.mxcUri)) }.getOrNull()?.takeIf { it.exists() && it.length() > 0L }
+            } else {
+                resolveMediaFile(
+                    MatrixMediaRequest(
+                        mxcUri = gif.mxcUri,
+                        encryptedFileJson = gif.encryptedFileJson,
+                        isThumbnail = false,
+                    ),
+                )
+            } ?: run {
+                _notices.tryEmit("Couldn't load saved GIF")
+                return@launchWithSession
+            }
+            if (liveSession !== session || signOutGeneration.get() != startGen) return@launchWithSession
+            session.sendAttachmentFile(
+                roomId = roomId,
+                filePath = file.absolutePath,
+                mimeType = "image/gif",
+                caption = null,
+                displayFilename = "${gif.title.ifBlank { "animation" }.take(40)}.gif",
+            )
+        }
+    }
+
+    fun sendDeviceGifUri(context: Context, roomId: String, uri: Uri) {
+        val startGen = signOutGeneration.get()
+        launchWithSession(noticeOnError = "Couldn't send GIF", logOp = "sendDeviceGif") { session ->
+            val staged = mediaTransferManager.copyUriToTempFile(context, uri)
+            if (staged == null) {
+                _notices.tryEmit("Couldn't read selected GIF (50 MB max)")
+                return@launchWithSession
+            }
+            try {
+                val (sniffedMime, _) = mediaTransferManager.sniffMediaMimeAndExt(staged.file, isVideoHint = false)
+                if (sniffedMime != "image/gif") {
+                    _notices.tryEmit("Please select a GIF file")
+                    return@launchWithSession
+                }
+                val aspect = readImageAspectRatio(staged.file, fallback = 1.33f)
+                if (liveSession !== session || signOutGeneration.get() != startGen) return@launchWithSession
+                session.sendAttachmentFile(
+                    roomId = roomId,
+                    filePath = staged.file.absolutePath,
+                    mimeType = "image/gif",
+                    caption = null,
+                    displayFilename = staged.displayName ?: "animation.gif",
+                )
+                // Save copy only to app-private local storage (wiped on sign-out) — never upload plaintext to server
+                expressionLibraryLock.withLock {
+                    if (liveSession === session && signOutGeneration.get() == startGen) {
+                        val localCopyUri = copyGifToPrivateLibrary(staged.file)
+                        if (localCopyUri != null &&
+                            liveSession === session &&
+                            signOutGeneration.get() == startGen
+                        ) {
+                            val saved = SavedGifUi(
+                                id = "gif_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}",
+                                mxcUri = localCopyUri,
+                                title = staged.displayName?.substringBeforeLast('.')?.take(48).orEmpty().ifBlank { "GIF" },
+                                aspectRatio = aspect,
+                                isFavorite = false,
+                            )
+                            _savedGifs.update { ExpressionLibraryStore.upsertSavedGif(it, saved) }
+                            writeExpressionLibraryLocked()
+                        }
+                    }
+                }
+            } finally {
+                staged.file.delete()
+            }
+        }
+    }
+
+    fun toggleFavoriteGif(gifId: String) {
+        val gen = signOutGeneration.get()
+        val (next, added) = ExpressionLibraryStore.toggleFavoriteGif(_savedGifs.value, gifId)
+        _savedGifs.value = next
+        persistExpressionLibraryAsync(gen)
+        _notices.tryEmit(if (added) "Saved to favorite GIFs" else "Removed from favorites")
+    }
+
+    fun removeSavedGif(gifId: String) {
+        val gen = signOutGeneration.get()
+        val removed = _savedGifs.value.find { it.id == gifId }
+        _savedGifs.update { ExpressionLibraryStore.removeSavedGif(it, gifId) }
+        scope.launch {
+            expressionLibraryLock.withLock {
+                if (signOutGeneration.get() == gen) {
+                    writeExpressionLibraryLocked()
+                    if (removed != null && removed.mxcUri.startsWith("file://")) {
+                        runCatching { File(java.net.URI(removed.mxcUri)).delete() }
+                    }
+                }
+            }
+        }
+        _notices.tryEmit("Removed GIF from library")
+    }
+
+    fun configureGifSearch(
+        enabled: Boolean,
+        endpointUrl: String,
+        apiKey: String,
+        clearApiKey: Boolean = false,
+    ) {
+        val cleanEndpoint = endpointUrl.trim().ifEmpty { GifSearchConfigUi.DEFAULT_GIF_SEARCH_ENDPOINT }
+        val sameEndpoint = cleanEndpoint.equals(gifSearchPrefs.endpointUrl, ignoreCase = true)
+        val nextKey = when {
+            apiKey.isNotBlank() -> apiKey.trim()
+            clearApiKey -> ""
+            sameEndpoint -> gifSearchPrefs.apiKey
+            else -> ""
+        }
+        val nextPrefs = GifSearchPrefs(
+            enabled = enabled,
+            endpointUrl = cleanEndpoint,
+            apiKey = nextKey,
+        )
+        gifSearchPrefs = nextPrefs
+        _gifSearchConfig.value = nextPrefs.toUi()
+        val gen = signOutGeneration.get()
+        scope.launch {
+            expressionLibraryLock.withLock {
+                if (signOutGeneration.get() == gen) {
+                    secureStore?.saveGifSearchPrefsJson(
+                        ExpressionLibraryStore.encodeGifSearchPrefs(gifSearchPrefs),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun sha256Hex(input: String): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(input.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    suspend fun resolveRemoteGifPreviewFile(url: String): File? {
+        if (!gifSearchPrefs.enabled) return null
+        val ctx = appContext ?: return null
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("https://") && !cleanUrl.startsWith("http://")) return null
+        val gen = signOutGeneration.get()
+        return withContext(Dispatchers.IO) {
+            try {
+                val previewDir = File(ctx.cacheDir, "downloaded_gifs/previews").apply { mkdirs() }
+                val keyHash = sha256Hex(cleanUrl).take(24)
+                val cached = File(previewDir, "prev_$keyHash.gif")
+                if (cached.exists() && cached.length() > 0L) {
+                    cached.setLastModified(System.currentTimeMillis())
+                    return@withContext cached
+                }
+
+                val downloadedPath = ffiDownloadGifFile(cleanUrl, previewDir.absolutePath)
+                val downloaded = File(downloadedPath)
+                if (signOutGeneration.get() != gen || !gifSearchPrefs.enabled) {
+                    downloaded.delete()
+                    return@withContext null
+                }
+                if (!downloaded.renameTo(cached)) {
+                    downloaded.copyTo(cached, overwrite = true)
+                    downloaded.delete()
+                }
+                // Keep preview cache bounded to 40 most recent thumbnails
+                previewDir.listFiles()
+                    ?.filter { it.isFile }
+                    ?.sortedBy { it.lastModified() }
+                    ?.dropLast(40)
+                    ?.forEach { it.delete() }
+                cached
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    suspend fun searchRemoteGifs(query: String): Result<List<RemoteGifUi>> {
+        val prefs = gifSearchPrefs
+        if (!prefs.enabled) {
+            return Result.failure(IllegalStateException("GIF search is off"))
+        }
+        return withContext(Dispatchers.IO) {
+            try {
+                val items = ffiSearchGifs(
+                    endpointUrl = prefs.endpointUrl,
+                    apiKey = prefs.apiKey,
+                    query = query.trim(),
+                    limit = 28u,
+                )
+                Result.success(items.map { it.toUi() })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val clean = e.message.orEmpty()
+                    .removePrefix("reason=")
+                    .removePrefix("network error: ")
+                    .removePrefix("invalid input: ")
+                    .trim()
+                Result.failure(IllegalStateException(clean.ifBlank { "Can't reach GIF search right now" }))
+            }
+        }
+    }
+
+    suspend fun sendRemoteGif(roomId: String, gif: RemoteGifUi): Result<Unit> {
+        if (!gifSearchPrefs.enabled) {
+            return Result.failure(IllegalStateException("GIF search is off"))
+        }
+        val session = liveSession ?: return Result.failure(IllegalStateException("Not connected"))
+        val startGen = signOutGeneration.get()
+        val ctx = appContext ?: return Result.failure(IllegalStateException("Storage unavailable"))
+        return withContext(Dispatchers.IO) {
+            val destDir = File(ctx.cacheDir, "downloaded_gifs").apply { mkdirs() }
+            var downloadedFile: File? = null
+            try {
+                val path = ffiDownloadGifFile(gif.fullUrl, destDir.absolutePath)
+                val file = File(path)
+                downloadedFile = file
+                if (liveSession !== session || signOutGeneration.get() != startGen) {
+                    return@withContext Result.failure(IllegalStateException("Session changed"))
+                }
+                session.sendAttachmentFile(
+                    roomId = roomId,
+                    filePath = file.absolutePath,
+                    mimeType = "image/gif",
+                    caption = null,
+                    displayFilename = "${gif.title.ifBlank { "animation" }.take(40)}.gif",
+                )
+                // Store copy locally in app-private storage (wiped on sign-out) — never upload plaintext to server
+                expressionLibraryLock.withLock {
+                    if (liveSession === session && signOutGeneration.get() == startGen) {
+                        val localCopyUri = copyGifToPrivateLibrary(file)
+                        if (localCopyUri != null &&
+                            liveSession === session &&
+                            signOutGeneration.get() == startGen
+                        ) {
+                            val saved = SavedGifUi(
+                                id = "gif_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}",
+                                mxcUri = localCopyUri,
+                                title = gif.title.ifBlank { "GIF" },
+                                aspectRatio = gif.aspectRatio,
+                                isFavorite = false,
+                            )
+                            _savedGifs.update { ExpressionLibraryStore.upsertSavedGif(it, saved) }
+                            writeExpressionLibraryLocked()
+                        }
+                    }
+                }
+                Result.success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _notices.tryEmit("Couldn't send GIF")
+                Result.failure(e)
+            } finally {
+                downloadedFile?.delete()
+            }
+        }
+    }
+
+    private fun copyGifToPrivateLibrary(source: File): String? {
+        val storeDir = secureStore?.dataDir ?: return null
+        return try {
+            val dir = File(storeDir, "saved_gifs").apply { mkdirs() }
+            val digest = MessageDigest.getInstance("SHA-256")
+            source.inputStream().use { input ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                }
+            }
+            val hex = digest.digest().take(12).joinToString("") { "%02x".format(it) }
+            val dest = File(dir, "gif_$hex.gif")
+            if (!dest.exists()) {
+                source.copyTo(dest, overwrite = true)
+            }
+            // Keep app-private saved GIF storage bounded to 40 files
+            dir.listFiles()
+                ?.filter { it.isFile }
+                ?.sortedBy { it.lastModified() }
+                ?.dropLast(40)
+                ?.forEach { it.delete() }
+            dest.toURI().toString()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun recordRecentStickerInternal(sticker: StickerUi) {
+        val gen = signOutGeneration.get()
+        _recentStickers.update { ExpressionLibraryStore.recordRecentSticker(it, sticker) }
+        persistExpressionLibraryAsync(gen)
+    }
+
+    private fun writeExpressionLibraryLocked() {
+        val snapshot = ExpressionLibraryState(
+            recentStickers = _recentStickers.value,
+            favoriteStickers = _favoriteStickers.value,
+            savedGifs = _savedGifs.value,
+        )
+        secureStore?.saveExpressionLibraryJson(ExpressionLibraryStore.encodeLibrary(snapshot))
+    }
+
+    private fun persistExpressionLibraryAsync(expectedGen: Long) {
+        scope.launch {
+            expressionLibraryLock.withLock {
+                if (signOutGeneration.get() == expectedGen) {
+                    writeExpressionLibraryLocked()
+                }
+            }
+        }
+    }
+
+    private suspend fun loadExpressionLibrary(session: FfiMatrixSession, expectedGen: Long) {
+        try {
+            val rawLib = secureStore?.loadExpressionLibraryJson()
+            val rawGifPrefs = secureStore?.loadGifSearchPrefsJson()
+            if (liveSession !== session || signOutGeneration.get() != expectedGen) return
+            val decoded = ExpressionLibraryStore.decodeLibrary(rawLib)
+            _recentStickers.value = decoded.recentStickers
+            _favoriteStickers.value = decoded.favoriteStickers
+            _savedGifs.value = decoded.savedGifs
+            val prefs = ExpressionLibraryStore.decodeGifSearchPrefs(rawGifPrefs)
+            gifSearchPrefs = prefs
+            _gifSearchConfig.value = prefs.toUi()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "loadExpressionLibrary failed: ${e.message}")
+        }
+    }
+
+    private suspend fun loadMatrixRoomStickerPacks(session: FfiMatrixSession, expectedGen: Long) {
+        try {
+            val roomPacks = session.listMatrixStickerPacks().map { it.toUi() }
+            if (liveSession !== session || signOutGeneration.get() != expectedGen) return
+            _stickerPacks.update { current ->
+                val custom = current.filter { it.isCustom }
+                val builtins = current.filterNot { it.isCustom || it.isMatrixRoomPack }
+                (custom + roomPacks + builtins).toImmutableList()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "loadMatrixRoomStickerPacks failed: ${e.message}")
+        }
+    }
+
+    private fun readImageAspectRatio(file: File, fallback: Float): Float {
+        return try {
+            val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(file.absolutePath, opts)
+            if (opts.outWidth > 0 && opts.outHeight > 0) {
+                (opts.outWidth.toFloat() / opts.outHeight.toFloat()).coerceIn(0.65f, 1.85f)
+            } else {
+                fallback
+            }
+        } catch (_: Exception) {
+            fallback
+        }
+    }
+
+    private suspend fun loadCustomStickerPacks(session: FfiMatrixSession, expectedGen: Long) {
         try {
             val rawJson = session.loadCustomStickersJson() ?: return
+            if (liveSession !== session || signOutGeneration.get() != expectedGen) return
             val parsed = StickerPackStore.parseCustomPacksJson(rawJson)
             if (parsed.isNotEmpty()) {
                 _stickerPacks.update { current ->
-                    val builtins = current.filterNot { it.isCustom }
-                    (parsed + builtins).toImmutableList()
+                    val nonCustom = current.filterNot { it.isCustom }
+                    (parsed + nonCustom).toImmutableList()
                 }
             }
         } catch (e: CancellationException) {
@@ -2477,9 +3291,13 @@ class ChatRepository(context: Context? = null) {
     fun suggestStickersForInput(input: String): ImmutableList<StickerUi> {
         val trimmed = input.trim()
         if (trimmed.isEmpty() || trimmed.length > 4) return persistentListOf()
+        val seenKeys = HashSet<String>()
         return _stickerPacks.value
-            .flatMap { it.stickers }
-            .filter { it.emoji == trimmed }
+            .asSequence()
+            .flatMap { it.stickers.asSequence() }
+            .filter { it.emoji == trimmed && seenKeys.add(it.stableKey) }
+            .take(12)
+            .toList()
             .toImmutableList()
     }
 
@@ -2569,15 +3387,40 @@ class ChatRepository(context: Context? = null) {
     }
 
     private suspend fun refreshRoomsSnapshot(session: FfiMatrixSession): ImmutableList<RoomSummaryUi> {
-        val muted = _mutedRoomIds.value
+        val gen = signOutGeneration.get()
+        val spaces = ignoreNonCancellationReturning { session.snapshotSpaces().map { it.toUi() }.toImmutableList() }
+            ?: _spaces.value
+        val serverMuted = HashSet<String>()
         val latest = session.snapshotRooms().map {
             val ui = it.toUi()
-            if (ui.roomId in muted) ui.copy(isMuted = true) else ui
+            val effectiveMuted = pendingMuteOverrides[ui.roomId]?.second ?: ui.isMuted
+            if (effectiveMuted) serverMuted.add(ui.roomId)
+            if (effectiveMuted != ui.isMuted) ui.copy(isMuted = effectiveMuted) else ui
         }.toImmutableList()
+        if (liveSession !== session) return latest
+        _spaces.value = spaces
         _rooms.value = latest
-        recomputeFolders(latest)
+        if (_mutedRoomIds.value != serverMuted) {
+            _mutedRoomIds.value = serverMuted
+            val mutedCopy = serverMuted.toSet()
+            sessionRestoreLock.withLock {
+                if (liveSession === session && signOutGeneration.get() == gen) {
+                    secureStore?.saveMutedRoomIds(mutedCopy)
+                }
+            }
+        }
+        recomputeFolders(latest, spaces)
         return latest
     }
+
+    private suspend inline fun <T> ignoreNonCancellationReturning(block: suspend () -> T): T? =
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
 
     private inline fun launchWithSession(
         noticeOnError: String? = null,
@@ -2612,13 +3455,15 @@ class ChatRepository(context: Context? = null) {
         _notices.tryEmit(if (detail != null) "$prefix: $detail" else prefix)
     }
 
-    private companion object {
-        const val TAG = "ChatSync"
-        const val PUSH_APP_ID = "sh.mishmi.app"
-        const val MAX_LOTTIE_STICKER_BYTES = 512L * 1024L
-        const val MAX_LOTTIE_CACHE_ENTRIES = 32
-        const val MAX_LOTTIE_CACHE_CHARS = 3_000_000L // ~6 MiB UTF-16 RAM cap
-        const val HEX_CHARS = "0123456789abcdef"
+    companion object {
+        const val OIDC_REDIRECT_URI = "sh.mishmi.app://auth/callback"
+        private const val TAG = "ChatSync"
+        private const val PUSH_APP_ID = "sh.mishmi.app"
+        private const val MAX_SPACE_TABS = 12
+        private const val MAX_LOTTIE_STICKER_BYTES = 512L * 1024L
+        private const val MAX_LOTTIE_CACHE_ENTRIES = 32
+        private const val MAX_LOTTIE_CACHE_CHARS = 3_000_000L // ~6 MiB UTF-16 RAM cap
+        private const val HEX_CHARS = "0123456789abcdef"
         val BLOCKED_OPEN_EXTENSIONS = setOf(
             "apk", "apks", "xapk", "aab", "dex", "jar", "html", "htm", "xhtml", "svg",
         )

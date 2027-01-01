@@ -45,7 +45,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -179,11 +184,13 @@ fun RoomInfoScreen(
                 .statusBarsPadding()
                 .navigationBarsPadding(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(0.dp),
         ) {
             item(key = "header_nav") {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
@@ -214,7 +221,7 @@ fun RoomInfoScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 4.dp),
+                        .padding(top = 4.dp, bottom = 18.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     val roomAvatarMxc = details?.avatarMxc ?: room.avatarMxc
@@ -337,7 +344,12 @@ fun RoomInfoScreen(
             val inviteLink = details?.inviteLink
             if (!room.isDirect && !inviteLink.isNullOrBlank()) {
                 item(key = "group_invite_link") {
-                    TactileCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp)) {
+                    TactileCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 14.dp),
+                        shape = RoundedCornerShape(22.dp),
+                    ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -406,7 +418,12 @@ fun RoomInfoScreen(
 
             if (sharedMedia.isNotEmpty()) {
                 item(key = "shared_media") {
-                    TactileCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp)) {
+                    TactileCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 14.dp),
+                        shape = RoundedCornerShape(22.dp),
+                    ) {
                         Column(modifier = Modifier.padding(14.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -473,51 +490,108 @@ fun RoomInfoScreen(
 
             val members = details?.members.orEmpty()
             if (members.isNotEmpty() || !room.isDirect) {
+                val hasMembers = members.isNotEmpty()
+                val headerShape = if (hasMembers) {
+                    RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
+                } else {
+                    RoundedCornerShape(22.dp)
+                }
+                val borderColor = palette.cardBorder
                 item(key = "members_header") {
-                    TactileCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp)) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = if (hasMembers) 0.dp else 14.dp),
+                        shape = headerShape,
+                        color = palette.cardSurface,
+                        border = if (hasMembers) null else BorderStroke(1.dp, borderColor),
+                    ) {
+                        Column(
+                            modifier = if (hasMembers) {
+                                Modifier.drawWithContent {
+                                    drawContent()
+                                    val stroke = 1.dp.toPx()
+                                    val half = stroke / 2f
+                                    val r = (22.dp.toPx() - half).coerceAtLeast(0f)
+                                    val path = Path().apply {
+                                        moveTo(half, size.height)
+                                        lineTo(half, half + r)
+                                        arcTo(
+                                            rect = Rect(half, half, half + 2 * r, half + 2 * r),
+                                            startAngleDegrees = 180f,
+                                            sweepAngleDegrees = 90f,
+                                            forceMoveTo = false,
+                                        )
+                                        lineTo(size.width - half - r, half)
+                                        arcTo(
+                                            rect = Rect(size.width - half - 2 * r, half, size.width - half, half + 2 * r),
+                                            startAngleDegrees = 270f,
+                                            sweepAngleDegrees = 90f,
+                                            forceMoveTo = false,
+                                        )
+                                        lineTo(size.width - half, size.height)
+                                    }
+                                    drawPath(path, color = borderColor, style = Stroke(width = stroke))
+                                }
+                            } else {
+                                Modifier
+                            },
                         ) {
-                            Text(
-                                text = "Members (${members.size})",
-                                style = MaterialTheme.typography.titleSmall.tabular(),
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            if (!room.isDirect) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = palette.accentSoft,
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .tactileClickable(
-                                            onClick = { showInviteDialog = true },
-                                            feedback = TactileFeedback.Confirm,
-                                            pressedScale = 0.92f,
-                                        ),
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "Members (${members.size})",
+                                    style = MaterialTheme.typography.titleSmall.tabular(),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(vertical = 6.dp),
+                                )
+                                if (!room.isDirect) {
+                                    Box(
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .tactileClickable(
+                                                onClick = { showInviteDialog = true },
+                                                feedback = TactileFeedback.Confirm,
+                                                pressedScale = 0.92f,
+                                            ),
+                                        contentAlignment = Alignment.Center,
                                     ) {
-                                        Icon(
-                                            imageVector = PhosphorIcons.Bold.Plus,
-                                            contentDescription = "Invite member",
-                                            tint = palette.accentContent,
-                                            modifier = Modifier.size(13.dp),
-                                        )
-                                        Text(
-                                            text = "Invite",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = palette.accentContent,
-                                        )
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = palette.accentSoft,
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = PhosphorIcons.Bold.Plus,
+                                                    contentDescription = "Invite member",
+                                                    tint = palette.accentContent,
+                                                    modifier = Modifier.size(13.dp),
+                                                )
+                                                Text(
+                                                    text = "Invite",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = palette.accentContent,
+                                                )
+                                            }
+                                        }
                                     }
                                 }
+                            }
+                            if (hasMembers) {
+                                HorizontalDivider(
+                                    color = palette.divider,
+                                    thickness = 1.dp,
+                                )
                             }
                         }
                     }
@@ -526,23 +600,72 @@ fun RoomInfoScreen(
                 itemsIndexed(
                     items = members,
                     key = { _, member -> "member_${member.userId}" },
+                    contentType = { _, _ -> "room_member" },
                 ) { idx, member ->
-                    val rowShape = when {
-                        members.size == 1 -> RoundedCornerShape(20.dp)
-                        idx == 0 -> RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 4.dp, bottomEnd = 4.dp)
-                        idx == members.lastIndex -> RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp, bottomStart = 20.dp, bottomEnd = 20.dp)
-                        else -> RoundedCornerShape(4.dp)
+                    val isLast = idx == members.lastIndex
+                    val rowShape = if (isLast) {
+                        RoundedCornerShape(bottomStart = 22.dp, bottomEnd = 22.dp)
+                    } else {
+                        RoundedCornerShape(0.dp)
                     }
                     val canManageMember = !room.isDirect &&
                         !member.isSelf &&
                         selfPowerLevel >= 50L &&
                         selfPowerLevel > member.powerLevel
                     Surface(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = if (isLast) 14.dp else 0.dp),
                         shape = rowShape,
                         color = palette.cardSurface,
                     ) {
-                        Column {
+                        Column(
+                            modifier = Modifier.drawWithContent {
+                                drawContent()
+                                val stroke = 1.dp.toPx()
+                                val half = stroke / 2f
+                                if (isLast) {
+                                    val r = (22.dp.toPx() - half).coerceAtLeast(0f)
+                                    val path = Path().apply {
+                                        moveTo(half, 0f)
+                                        lineTo(half, size.height - half - r)
+                                        arcTo(
+                                            rect = Rect(half, size.height - half - 2 * r, half + 2 * r, size.height - half),
+                                            startAngleDegrees = 180f,
+                                            sweepAngleDegrees = -90f,
+                                            forceMoveTo = false,
+                                        )
+                                        lineTo(size.width - half - r, size.height - half)
+                                        arcTo(
+                                            rect = Rect(
+                                                size.width - half - 2 * r,
+                                                size.height - half - 2 * r,
+                                                size.width - half,
+                                                size.height - half,
+                                            ),
+                                            startAngleDegrees = 90f,
+                                            sweepAngleDegrees = -90f,
+                                            forceMoveTo = false,
+                                        )
+                                        lineTo(size.width - half, 0f)
+                                    }
+                                    drawPath(path, color = borderColor, style = Stroke(width = stroke))
+                                } else {
+                                    drawLine(
+                                        color = borderColor,
+                                        start = Offset(half, 0f),
+                                        end = Offset(half, size.height),
+                                        strokeWidth = stroke,
+                                    )
+                                    drawLine(
+                                        color = borderColor,
+                                        start = Offset(size.width - half, 0f),
+                                        end = Offset(size.width - half, size.height),
+                                        strokeWidth = stroke,
+                                    )
+                                }
+                            },
+                        ) {
                             MemberRowItem(
                                 member = member,
                                 onClick = if (canManageMember) {
@@ -556,7 +679,7 @@ fun RoomInfoScreen(
                                     null
                                 },
                             )
-                            if (idx < members.lastIndex) {
+                            if (!isLast) {
                                 HorizontalDivider(
                                     color = palette.divider,
                                     thickness = 1.dp,

@@ -106,3 +106,50 @@ class MatrixMediaFetcher(
         ): Fetcher = MatrixMediaFetcher(data, resolver)
     }
 }
+
+/**
+ * Immutable Coil 3 request key for an opt-in remote GIF preview thumbnail fetched exclusively
+ * through Rust's hardened HTTPS/rustls client (never via raw JVM HTTP, fail-closed when opt-in
+ * GIF search is disabled).
+ */
+@Immutable
+data class RemoteGifPreviewRequest(
+    val url: String,
+)
+
+class RemoteGifPreviewKeyer : Keyer<RemoteGifPreviewRequest> {
+    override fun key(data: RemoteGifPreviewRequest, options: Options): String = "remote_gif:${data.url}"
+}
+
+fun interface RemoteGifPreviewResolver {
+    suspend fun resolveToLocalFile(url: String): File?
+}
+
+class RemoteGifPreviewFetcher(
+    private val data: RemoteGifPreviewRequest,
+    private val resolver: RemoteGifPreviewResolver,
+) : Fetcher {
+
+    override suspend fun fetch(): FetchResult? {
+        val file = resolver.resolveToLocalFile(data.url) ?: return null
+        if (!file.exists()) return null
+        return SourceFetchResult(
+            source = ImageSource(
+                file = file.toOkioPath(),
+                fileSystem = FileSystem.SYSTEM,
+            ),
+            mimeType = "image/gif",
+            dataSource = DataSource.DISK,
+        )
+    }
+
+    class Factory(
+        private val resolver: RemoteGifPreviewResolver,
+    ) : Fetcher.Factory<RemoteGifPreviewRequest> {
+        override fun create(
+            data: RemoteGifPreviewRequest,
+            options: Options,
+            imageLoader: ImageLoader,
+        ): Fetcher = RemoteGifPreviewFetcher(data, resolver)
+    }
+}

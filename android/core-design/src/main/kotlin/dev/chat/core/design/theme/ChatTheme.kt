@@ -15,10 +15,12 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -106,19 +108,19 @@ private val WarmLightPalette = ChatPalette(
 )
 
 private val WarmDarkPalette = ChatPalette(
-    canvasBackground = Color(0xFF171412),
-    chromeSurface = Color(0xFF1D1916),
-    cardSurface = Color(0xFF221E1A),
-    cardBorder = Color(0xFF332D27),
-    subtleSurface = Color(0xFF2C2722),
-    incomingBubble = Color(0xFF221E1A),
-    incomingBubbleBorder = Color(0xFF332D27),
-    outgoingBubble = Color(0xFF372F29),
-    outgoingBubbleBorder = Color(0xFF4A3F37),
+    canvasBackground = Color(0xFF141210),
+    chromeSurface = Color(0xFF1B1815),
+    cardSurface = Color(0xFF201C19),
+    cardBorder = Color(0xFF302A25),
+    subtleSurface = Color(0xFF26221E),
+    incomingBubble = Color(0xFF231F1B),
+    incomingBubbleBorder = Color(0xFF302A25),
+    outgoingBubble = Color(0xFF3B2E26),
+    outgoingBubbleBorder = Color(0xFF4B3B31),
     outgoingText = Color(0xFFF8F4EE),
     outgoingSecondaryText = Color(0xFFB9AEA3),
     incomingText = Color(0xFFF5F0E9),
-    secondaryText = Color(0xFFADA49B),
+    secondaryText = Color(0xFF9F968D),
     accent = Color(0xFFC4411B),
     accentContent = Color(0xFFF2734B),
     accentSoft = Color(0xFF3A2119),
@@ -132,7 +134,7 @@ private val WarmDarkPalette = ChatPalette(
     warning = Color(0xFFE29A3B),
     warningSoft = Color(0xFF382914),
     spoilerParticles = Color(0xFF9A9086),
-    divider = Color(0xFF2F2924),
+    divider = Color(0xFF28231F),
     avatarSwatches = listOf(
         Color(0xFFD16647), // Warm terracotta
         Color(0xFFA67016), // Warm ochre marigold (4.0:1 with #FAF7F2)
@@ -208,6 +210,12 @@ private val WarmDarkColorScheme = darkColorScheme(
     onErrorContainer = Color(0xFFFAD2CC),
 )
 
+private val CleanPlatformTextStyle = PlatformTextStyle(includeFontPadding = false)
+private val CleanLineHeightStyle = LineHeightStyle(
+    alignment = LineHeightStyle.Alignment.Center,
+    trim = LineHeightStyle.Trim.Both,
+)
+
 private val ChatTypography = Typography(
     displaySmall = TextStyle(
         fontFamily = FigtreeFontFamily,
@@ -215,6 +223,8 @@ private val ChatTypography = Typography(
         fontSize = 32.sp,
         lineHeight = 38.sp,
         letterSpacing = (-0.7).sp,
+        platformStyle = CleanPlatformTextStyle,
+        lineHeightStyle = CleanLineHeightStyle,
     ),
     headlineLarge = TextStyle(
         fontFamily = FigtreeFontFamily,
@@ -222,6 +232,8 @@ private val ChatTypography = Typography(
         fontSize = 28.sp,
         lineHeight = 34.sp,
         letterSpacing = (-0.6).sp,
+        platformStyle = CleanPlatformTextStyle,
+        lineHeightStyle = CleanLineHeightStyle,
     ),
     headlineMedium = TextStyle(
         fontFamily = FigtreeFontFamily,
@@ -229,6 +241,8 @@ private val ChatTypography = Typography(
         fontSize = 24.sp,
         lineHeight = 30.sp,
         letterSpacing = (-0.4).sp,
+        platformStyle = CleanPlatformTextStyle,
+        lineHeightStyle = CleanLineHeightStyle,
     ),
     headlineSmall = TextStyle(
         fontFamily = FigtreeFontFamily,
@@ -236,6 +250,8 @@ private val ChatTypography = Typography(
         fontSize = 20.sp,
         lineHeight = 26.sp,
         letterSpacing = (-0.25).sp,
+        platformStyle = CleanPlatformTextStyle,
+        lineHeightStyle = CleanLineHeightStyle,
     ),
     titleLarge = TextStyle(
         fontFamily = FigtreeFontFamily,
@@ -243,6 +259,8 @@ private val ChatTypography = Typography(
         fontSize = 18.sp,
         lineHeight = 24.sp,
         letterSpacing = (-0.2).sp,
+        platformStyle = CleanPlatformTextStyle,
+        lineHeightStyle = CleanLineHeightStyle,
     ),
     titleMedium = TextStyle(
         fontFamily = FigtreeFontFamily,
@@ -250,48 +268,64 @@ private val ChatTypography = Typography(
         fontSize = 16.sp,
         lineHeight = 22.sp,
         letterSpacing = (-0.15).sp,
+        platformStyle = CleanPlatformTextStyle,
+        lineHeightStyle = CleanLineHeightStyle,
     ),
     titleSmall = TextStyle(
         fontFamily = FigtreeFontFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 14.sp,
         lineHeight = 20.sp,
+        platformStyle = CleanPlatformTextStyle,
+        lineHeightStyle = CleanLineHeightStyle,
     ),
     bodyLarge = TextStyle(
         fontFamily = FigtreeFontFamily,
         fontWeight = FontWeight.Normal,
         fontSize = 15.5.sp,
         lineHeight = 22.sp,
+        platformStyle = CleanPlatformTextStyle,
+        lineHeightStyle = CleanLineHeightStyle,
     ),
     bodyMedium = TextStyle(
         fontFamily = FigtreeFontFamily,
         fontWeight = FontWeight.Normal,
-        fontSize = 14.sp,
+        fontSize = 14.5.sp,
         lineHeight = 20.sp,
+        platformStyle = CleanPlatformTextStyle,
+        lineHeightStyle = CleanLineHeightStyle,
     ),
     bodySmall = TextStyle(
         fontFamily = FigtreeFontFamily,
         fontWeight = FontWeight.Normal,
         fontSize = 12.5.sp,
         lineHeight = 17.sp,
+        platformStyle = CleanPlatformTextStyle,
+        lineHeightStyle = CleanLineHeightStyle,
     ),
     labelLarge = TextStyle(
         fontFamily = FigtreeFontFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 14.sp,
         lineHeight = 18.sp,
+        platformStyle = CleanPlatformTextStyle,
+        lineHeightStyle = CleanLineHeightStyle,
     ),
     labelMedium = TextStyle(
         fontFamily = FigtreeFontFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 12.sp,
         lineHeight = 16.sp,
+        platformStyle = CleanPlatformTextStyle,
+        lineHeightStyle = CleanLineHeightStyle,
     ),
     labelSmall = TextStyle(
         fontFamily = FigtreeFontFamily,
         fontWeight = FontWeight.Medium,
         fontSize = 11.5.sp,
         lineHeight = 15.sp,
+        platformStyle = CleanPlatformTextStyle,
+        lineHeightStyle = CleanLineHeightStyle,
     ),
 )
 

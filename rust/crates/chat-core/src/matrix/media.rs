@@ -7,6 +7,7 @@ const MAX_MEDIA_CACHE_BYTES: u64 = 250 * 1024 * 1024; // 250 MB LRU cap
 const MAX_SINGLE_MEDIA_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024; // 64 MiB per-item safety ceiling
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+use matrix_sdk::EncryptionState;
 use matrix_sdk::attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo};
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
 use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
@@ -110,6 +111,7 @@ impl LiveMatrixSession {
     }
 
     /// Uploads and sends a real E2EE-compatible Matrix `m.sticker` event over the room timeline.
+    /// Fails closed if the room's encryption state is `Unknown` so encrypted rooms never leak plaintext.
     pub async fn send_sticker_file(
         &self,
         room_id_str: &str,
@@ -120,10 +122,22 @@ impl LiveMatrixSession {
         height: u32,
     ) -> ChatResult<()> {
         let room = self.get_joined_room(room_id_str)?;
-        let timeline = self.get_or_create_timeline(room_id_str).await?;
-        let bytes = tokio::fs::read(file_path)
+        let enc_state = room
+            .latest_encryption_state()
             .await
-            .map_err(|e| ChatError::Media(format!("failed to read sticker file: {e}")))?;
+            .map_err(|e| ChatError::Protocol(format!("failed to verify room encryption: {e}")))?;
+        let is_encrypted = match enc_state {
+            EncryptionState::Encrypted => true,
+            EncryptionState::NotEncrypted => false,
+            EncryptionState::Unknown => {
+                return Err(ChatError::Protocol(
+                    "refusing to send sticker while room encryption state is unknown".to_string(),
+                ));
+            }
+        };
+
+        let timeline = self.get_or_create_timeline(room_id_str).await?;
+        let bytes = read_local_file_bounded(file_path, MAX_SINGLE_MEDIA_DOWNLOAD_BYTES).await?;
         let size = UInt::try_from(bytes.len()).ok();
 
         let mut info = ImageInfo::new();
@@ -132,7 +146,7 @@ impl LiveMatrixSession {
         info.height = Some(UInt::from(height));
         info.size = size;
 
-        let source = if room.encryption_state().is_encrypted() {
+        let source = if is_encrypted {
             let mut cursor = Cursor::new(bytes);
             let encrypted_file = self
                 .client
@@ -163,9 +177,7 @@ impl LiveMatrixSession {
 
     /// Uploads a local image file to the Matrix media repository and returns its `mxc://` URI.
     pub async fn upload_media_file(&self, file_path: &Path, mime_type: &str) -> ChatResult<String> {
-        let bytes = tokio::fs::read(file_path)
-            .await
-            .map_err(|e| ChatError::Media(format!("failed to read media file: {e}")))?;
+        let bytes = read_local_file_bounded(file_path, MAX_SINGLE_MEDIA_DOWNLOAD_BYTES).await?;
         let mime = mime_type
             .parse()
             .map_err(|e| ChatError::Media(format!("invalid mime_type {mime_type}: {e}")))?;
@@ -188,19 +200,35 @@ impl LiveMatrixSession {
         width: u32,
         height: u32,
     ) -> ChatResult<()> {
+        let clean_mxc = mxc_uri.trim();
+        if !clean_mxc.starts_with("mxc://") {
+            return Err(ChatError::Media("sticker URI must use mxc://".to_string()));
+        }
         let room = self.get_joined_room(room_id_str)?;
-        if room.encryption_state().is_encrypted() {
-            let local_path = self.fetch_media_to_cache(mxc_uri, None, None, None).await?;
-            return self
-                .send_sticker_file(room_id_str, body, &local_path, mime_type, width, height)
-                .await;
+        let enc_state = room
+            .latest_encryption_state()
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to verify room encryption: {e}")))?;
+        match enc_state {
+            EncryptionState::Encrypted => {
+                let local_path = self.fetch_media_to_cache(clean_mxc, None, None, None).await?;
+                return self
+                    .send_sticker_file(room_id_str, body, &local_path, mime_type, width, height)
+                    .await;
+            }
+            EncryptionState::Unknown => {
+                return Err(ChatError::Protocol(
+                    "refusing to send sticker while room encryption state is unknown".to_string(),
+                ));
+            }
+            EncryptionState::NotEncrypted => {}
         }
         let timeline = self.get_or_create_timeline(room_id_str).await?;
         let mut info = ImageInfo::new();
         info.mimetype = Some(mime_type.to_string());
         info.width = Some(UInt::from(width));
         info.height = Some(UInt::from(height));
-        let source = StickerMediaSource::Plain(OwnedMxcUri::from(mxc_uri));
+        let source = StickerMediaSource::Plain(OwnedMxcUri::from(clean_mxc));
         let content = StickerEventContent::with_source(body.to_string(), info, source);
         timeline
             .send(AnyMessageLikeEventContent::Sticker(content))
@@ -337,6 +365,24 @@ impl LiveMatrixSession {
         self.media_cache_dir
             .join(compute_media_cache_key(mxc_uri, variant, descriptor_tag))
     }
+}
+
+async fn read_local_file_bounded(file_path: &Path, max_bytes: usize) -> ChatResult<Vec<u8>> {
+    let file = tokio::fs::File::open(file_path)
+        .await
+        .map_err(|e| ChatError::Media(format!("failed to open media file: {e}")))?;
+    let mut bytes = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| ChatError::Media(format!("failed to read media file: {e}")))?;
+    if bytes.len() > max_bytes {
+        return Err(ChatError::Media(format!(
+            "media file exceeds {} MiB limit",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    Ok(bytes)
 }
 
 fn compute_media_cache_key(mxc_uri: &str, variant: &str, descriptor_tag: &str) -> String {

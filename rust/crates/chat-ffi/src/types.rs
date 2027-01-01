@@ -1,14 +1,14 @@
 #[cfg(feature = "matrix-live")]
 use chat_core::matrix::{
-    CallKeyEvent, CallSignalEvent, CallSignalKind, LiveKitJoinInfo, PushNotificationEvent,
-    PushNotificationKind, SyncConnectionState, VerificationEmoji, VerificationStage,
-    VerificationUpdate,
+    CallKeyEvent, CallSignalEvent, CallSignalKind, GifSearchItem, LiveKitJoinInfo,
+    PushNotificationEvent, PushNotificationKind, SyncConnectionState, VerificationEmoji,
+    VerificationStage, VerificationUpdate,
 };
 use chat_core::models::{
     AlbumLayoutSlot, DirectoryUser, FolderId, FolderSummary, HomeserverInfo, MediaAlbumItem,
     MediaInfo, MessageContent, OwnProfile, ReactionBadge, ReplyPreview, RoomDetails,
-    RoomMemberInfo, RoomSummary, SearchHit, SendState, SpanKind, StickerFormat, StickerPack,
-    StyledSpan, TimelineRow,
+    RoomMemberInfo, RoomSummary, SearchHit, SendState, SpaceSummary, SpanKind, StickerFormat,
+    StickerPack, StyledSpan, TimelineRow,
 };
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -416,6 +416,7 @@ pub struct FfiRoomSummary {
     pub is_invited: bool,
     pub is_pinned: bool,
     pub is_muted: bool,
+    pub parent_space_ids: Vec<String>,
     pub unread_count: u32,
     pub highlight_count: u32,
     pub last_message_preview: Option<String>,
@@ -434,11 +435,31 @@ impl From<RoomSummary> for FfiRoomSummary {
             is_invited: v.is_invited,
             is_pinned: v.is_pinned,
             is_muted: v.is_muted,
+            parent_space_ids: v.parent_space_ids,
             unread_count: v.unread_count,
             highlight_count: v.highlight_count,
             last_message_preview: v.last_message_preview,
             last_activity_ts_ms: v.last_activity_ts_ms,
             active_call_participants: v.active_call_participants,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSpaceSummary {
+    pub space_id: String,
+    pub display_name: String,
+    pub avatar_mxc: Option<String>,
+    pub child_room_ids: Vec<String>,
+}
+
+impl From<SpaceSummary> for FfiSpaceSummary {
+    fn from(v: SpaceSummary) -> Self {
+        Self {
+            space_id: v.space_id,
+            display_name: v.display_name,
+            avatar_mxc: v.avatar_mxc,
+            child_room_ids: v.child_room_ids,
         }
     }
 }
@@ -846,6 +867,30 @@ impl From<VerificationUpdate> for FfiVerificationUpdate {
             emojis: v.emojis.into_iter().map(Into::into).collect(),
             decimals: v.decimals,
             cancel_reason: v.cancel_reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiGifSearchItem {
+    pub id: String,
+    pub title: String,
+    pub preview_url: String,
+    pub full_url: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(feature = "matrix-live")]
+impl From<GifSearchItem> for FfiGifSearchItem {
+    fn from(v: GifSearchItem) -> Self {
+        Self {
+            id: v.id,
+            title: v.title,
+            preview_url: v.preview_url,
+            full_url: v.full_url,
+            width: v.width,
+            height: v.height,
         }
     }
 }

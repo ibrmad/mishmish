@@ -1,5 +1,6 @@
 mod auth;
 mod crypto;
+mod gif;
 mod media;
 mod push;
 mod rooms;
@@ -16,9 +17,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use matrix_sdk::Client;
 use matrix_sdk::Room;
+use matrix_sdk::SessionChange;
+use matrix_sdk::authentication::AuthSession;
 use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::authentication::oauth::OAuthSession;
 use matrix_sdk::config::StoreConfig;
 use matrix_sdk::cross_process_lock::CrossProcessLockConfig;
+use matrix_sdk::notification_settings::NotificationSettings;
 use matrix_sdk::ruma::events::room::message::OriginalSyncRoomMessageEvent;
 use matrix_sdk::ruma::events::sticker::OriginalSyncStickerEvent;
 use matrix_sdk_ui::notification_client::NotificationClient;
@@ -34,6 +39,8 @@ use crate::error::{ChatError, ChatResult};
 use crate::models::{HomeserverInfo, SearchHit};
 use crate::search::{LocalSearchIndex, SearchCommand};
 
+pub use auth::PendingOidcLogin;
+pub use gif::{GifSearchItem, download_gif_to_file, search_gifs};
 pub use push::{PushNotificationEvent, PushNotificationKind};
 pub use rtc::{CallKeyEvent, CallSignalEvent, CallSignalKind, LiveKitJoinInfo};
 pub use sync::SyncConnectionState;
@@ -43,10 +50,15 @@ pub(super) const MAX_JSON_RESPONSE_BYTES: usize = 256 * 1024; // 256 KiB cap for
 const SEARCH_WRITER_QUEUE_CAPACITY: usize = 256;
 
 /// Serializable session payload persisted securely by the native OS (Android Keystore / iOS Keychain).
+/// Supports both legacy Matrix password/token sessions and OAuth 2.0 / OIDC (`MSC3861`) sessions
+/// while staying backwards-compatible with existing saved session JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedSession {
     pub homeserver_url: String,
-    pub matrix_session: MatrixSession,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix_session: Option<MatrixSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_session: Option<OAuthSession>,
 }
 
 /// Live Matrix 2.0 session powered by `matrix-sdk 0.21` + `matrix-sdk-ui::SyncService`
@@ -54,6 +66,7 @@ pub struct PersistedSession {
 pub struct LiveMatrixSession {
     client: Client,
     sync_service: Arc<SyncService>,
+    notification_settings: Arc<NotificationSettings>,
     notification_client: OnceCell<NotificationClient>,
     http_client: matrix_sdk::reqwest::Client,
     media_cache_dir: PathBuf,
@@ -130,6 +143,8 @@ impl LiveMatrixSession {
                 .get("org.matrix.msc2965.authentication")
                 .and_then(|v| v.get("issuer"))
                 .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| validate_http_url_str(s).is_ok())
                 .map(ToString::to_string);
             rtc_livekit_service_url = wk
                 .get("org.matrix.msc4143.rtc_foci")
@@ -173,6 +188,29 @@ impl LiveMatrixSession {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
 
+        // Probe standard Matrix 1.15 / MSC2965 auth metadata endpoint when .well-known omitted OIDC issuer
+        if oidc_issuer.is_none() {
+            for path in [
+                "/_matrix/client/v1/auth_metadata",
+                "/_matrix/client/unstable/org.matrix.msc2965/auth_metadata",
+            ] {
+                let meta_url = format!("{base_url}{path}");
+                if let Ok(resp) = http.get(&meta_url).send().await
+                    && resp.status().is_success()
+                    && let Ok(bytes) = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES).await
+                    && let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    && let Some(issuer) = meta
+                        .get("issuer")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| validate_http_url_str(s).is_ok())
+                {
+                    oidc_issuer = Some(issuer.to_string());
+                    break;
+                }
+            }
+        }
+
         Ok(HomeserverInfo {
             homeserver_url: base_url,
             oidc_issuer,
@@ -202,7 +240,8 @@ impl LiveMatrixSession {
         Self::from_authenticated_client(client, data_dir, media_cache_dir).await
     }
 
-    /// Restores a previously persisted session JSON from secure native storage without re-entering credentials.
+    /// Restores a previously persisted session JSON (Matrix or OAuth 2.0) from secure native storage
+    /// without re-entering credentials.
     pub async fn restore_session(
         persisted_json: &str,
         data_dir: &Path,
@@ -213,8 +252,18 @@ impl LiveMatrixSession {
         let url = normalize_homeserver_url(&persisted.homeserver_url)?;
         let (client, media_cache_dir) = build_client(&url, data_dir, passphrase).await?;
 
+        let auth_session: AuthSession = if let Some(oauth) = persisted.oauth_session {
+            AuthSession::OAuth(Box::new(oauth))
+        } else if let Some(matrix) = persisted.matrix_session {
+            AuthSession::Matrix(matrix)
+        } else {
+            return Err(ChatError::AuthFailed(
+                "invalid saved session: missing session payload".to_string(),
+            ));
+        };
+
         client
-            .restore_session(persisted.matrix_session)
+            .restore_session(auth_session)
             .await
             .map_err(|e| ChatError::AuthFailed(e.to_string()))?;
 
@@ -236,6 +285,7 @@ impl LiveMatrixSession {
                 .await
                 .map_err(|e| ChatError::Protocol(e.to_string()))?,
         );
+        let notification_settings = Arc::new(client.notification_settings().await);
 
         // Security hardening: remove any legacy plaintext FTS5 database files from disk and keep
         // the decrypted message search index strictly in volatile RAM.
@@ -292,6 +342,7 @@ impl LiveMatrixSession {
         Ok(Self {
             client,
             sync_service,
+            notification_settings,
             notification_client: OnceCell::new(),
             http_client,
             media_cache_dir,
@@ -317,18 +368,72 @@ impl LiveMatrixSession {
         self.client.user_id().map(ToString::to_string)
     }
 
-    /// Exports the authenticated session payload as JSON so Android Keystore / iOS Keychain can persist it.
+    /// Exports the authenticated session payload (Matrix or OAuth 2.0) as JSON so Android Keystore
+    /// / iOS Keychain can persist it.
     pub fn export_session_json(&self) -> ChatResult<String> {
-        let matrix_session = self
-            .client
-            .matrix_auth()
-            .session()
-            .ok_or(ChatError::NotAuthenticated)?;
-        let payload = PersistedSession {
-            homeserver_url: self.client.homeserver().to_string(),
-            matrix_session,
+        let homeserver_url = self.client.homeserver().to_string();
+        let payload = if let Some(oauth_session) = self.client.oauth().full_session() {
+            PersistedSession {
+                homeserver_url,
+                matrix_session: None,
+                oauth_session: Some(oauth_session),
+            }
+        } else if let Some(matrix_session) = self.client.matrix_auth().session() {
+            PersistedSession {
+                homeserver_url,
+                matrix_session: Some(matrix_session),
+                oauth_session: None,
+            }
+        } else {
+            return Err(ChatError::NotAuthenticated);
         };
         serde_json::to_string(&payload).map_err(|e| ChatError::Storage(e.to_string()))
+    }
+
+    /// Subscribes to token refresh / invalidation events so native storage always persists fresh
+    /// OAuth 2.0 / refreshable access tokens immediately after automatic rotation.
+    pub fn subscribe_session_changes<F>(&self, on_change: F) -> JoinHandle<()>
+    where
+        F: Fn(Option<String>, bool) + Send + Sync + 'static,
+    {
+        let client = self.client.clone();
+        let mut rx = client.subscribe_to_session_changes();
+        self.rt_handle.spawn(async move {
+            let export_latest = |client: &Client| -> Option<String> {
+                let homeserver_url = client.homeserver().to_string();
+                if let Some(oauth_session) = client.oauth().full_session() {
+                    serde_json::to_string(&PersistedSession {
+                        homeserver_url,
+                        matrix_session: None,
+                        oauth_session: Some(oauth_session),
+                    })
+                    .ok()
+                } else if let Some(matrix_session) = client.matrix_auth().session() {
+                    serde_json::to_string(&PersistedSession {
+                        homeserver_url,
+                        matrix_session: Some(matrix_session),
+                        oauth_session: None,
+                    })
+                    .ok()
+                } else {
+                    None
+                }
+            };
+            loop {
+                match rx.recv().await {
+                    Ok(SessionChange::TokensRefreshed)
+                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(updated) = export_latest(&client) {
+                            on_change(Some(updated), false);
+                        }
+                    }
+                    Ok(SessionChange::UnknownToken(_)) => {
+                        on_change(None, true);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
     }
 
     pub fn search_local(
@@ -345,6 +450,48 @@ impl LiveMatrixSession {
     }
 }
 
+/// Strictly validates an already-parsed URL without prepending a default scheme.
+/// Only `https://` (or debug-only loopback `http://`) URLs with a host and no userinfo are allowed.
+pub(super) fn validate_remote_http_url(url: &Url) -> ChatResult<()> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ChatError::InvalidAddress(
+            "URL credentials are not allowed".to_string(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .filter(|h| !h.trim().is_empty())
+        .ok_or_else(|| ChatError::InvalidAddress("URL is missing a host".to_string()))?;
+
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1");
+            if cfg!(debug_assertions) && is_loopback {
+                Ok(())
+            } else {
+                Err(ChatError::InvalidAddress(
+                    "plaintext http:// is disabled; use https://".to_string(),
+                ))
+            }
+        }
+        other => Err(ChatError::InvalidAddress(format!(
+            "unsupported URL scheme: {other}"
+        ))),
+    }
+}
+
+pub(super) fn validate_http_url_str(raw: &str) -> ChatResult<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ChatError::InvalidAddress("URL is empty".to_string()));
+    }
+    let url = Url::parse(trimmed)
+        .map_err(|e| ChatError::InvalidAddress(format!("{raw}: {e}")))?;
+    validate_remote_http_url(&url)?;
+    Ok(url)
+}
+
 fn normalize_homeserver_url(raw_server: &str) -> ChatResult<Url> {
     let trimmed = raw_server.trim();
     if trimmed.is_empty() {
@@ -357,16 +504,7 @@ fn normalize_homeserver_url(raw_server: &str) -> ChatResult<Url> {
     };
     let url = Url::parse(&normalized)
         .map_err(|e| ChatError::InvalidAddress(format!("{raw_server}: {e}")))?;
-
-    if url.scheme() == "http" {
-        let is_loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost"));
-        if !cfg!(debug_assertions) || !is_loopback {
-            return Err(ChatError::InvalidAddress(
-                "plaintext http:// is disabled; use https://".to_string(),
-            ));
-        }
-    }
-
+    validate_remote_http_url(&url)?;
     Ok(url)
 }
 
@@ -466,6 +604,9 @@ fn build_http_client_inner(
             if attempt.previous().len() >= 3 {
                 return attempt.error("too many HTTP redirects");
             }
+            if validate_remote_http_url(attempt.url()).is_err() {
+                return attempt.error("refusing redirect to unsafe URL");
+            }
             let target_scheme = attempt.url().scheme();
             let came_from_https = attempt.previous().iter().any(|u| u.scheme() == "https");
             if (!cfg!(debug_assertions) || came_from_https) && target_scheme != "https" {
@@ -508,7 +649,7 @@ pub(super) async fn read_bounded_bytes(
     let initial_cap = resp
         .content_length()
         .and_then(|l| usize::try_from(l).ok())
-        .map_or(0, |l| l.min(max_bytes));
+        .map_or(0, |l| l.min(max_bytes).min(64 * 1024));
     let mut buf = Vec::with_capacity(initial_cap);
     while let Some(chunk) = resp
         .chunk()
@@ -610,5 +751,48 @@ fn record_live_unread(
             *map.entry(room_id.to_string()).or_insert(0) += 1;
         }
         unread_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_session_preserves_legacy_matrix_json_compatibility() {
+        let legacy_json = r#"{
+            "homeserver_url": "https://mishmi.sh/",
+            "matrix_session": {
+                "user_id": "@alice:mishmi.sh",
+                "device_id": "DEV1",
+                "access_token": "tok_abc",
+                "refresh_token": null
+            }
+        }"#;
+        let parsed: PersistedSession = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.homeserver_url, "https://mishmi.sh/");
+        assert!(parsed.matrix_session.is_some());
+        assert!(parsed.oauth_session.is_none());
+
+        let empty_json = r#"{"homeserver_url": "https://mishmi.sh/"}"#;
+        let parsed_empty: PersistedSession = serde_json::from_str(empty_json).unwrap();
+        assert!(parsed_empty.matrix_session.is_none());
+        assert!(parsed_empty.oauth_session.is_none());
+    }
+
+    #[test]
+    fn validate_remote_http_url_rejects_non_http_schemes_and_userinfo() {
+        assert!(validate_http_url_str("https://auth.mishmi.sh/authorize").is_ok());
+        assert!(validate_http_url_str("http://evil.example/authorize").is_err());
+        assert!(validate_http_url_str("tel:1234").is_err());
+        assert!(validate_http_url_str("mailto:a@b.com").is_err());
+        assert!(validate_http_url_str("javascript:alert(1)").is_err());
+        assert!(validate_http_url_str("intent://example.com#Intent;end").is_err());
+        assert!(validate_http_url_str("https://user:pass@mishmi.sh").is_err());
+        assert!(validate_http_url_str("").is_err());
+        if cfg!(debug_assertions) {
+            assert!(validate_http_url_str("http://127.0.0.1:8080/auth").is_ok());
+            assert!(validate_http_url_str("http://localhost:8080/auth").is_ok());
+        }
     }
 }

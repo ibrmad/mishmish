@@ -32,9 +32,10 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -70,19 +71,24 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
 import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.FocusLiftWell
 import dev.chat.core.design.components.TactileFeedback
@@ -106,6 +112,8 @@ fun MessageComposer(
     onSelectSuggestedSticker: (StickerUi) -> Unit,
     stickerDrawerOpen: Boolean,
     onToggleStickerDrawer: () -> Unit,
+    onComposerFocused: () -> Unit = {},
+    focusRequester: FocusRequester = remember { FocusRequester() },
     isRecording: Boolean,
     recordingSeconds: Int,
     onStartRecording: () -> Unit,
@@ -120,6 +128,9 @@ fun MessageComposer(
 ) {
     val palette = LocalChatPalette.current
     var showAttachMenu by remember { mutableStateOf(false) }
+    val latestDraft by rememberUpdatedState(draft)
+    val latestOnDraftChange by rememberUpdatedState(onDraftChange)
+    val latestOnComposerFocused by rememberUpdatedState(onComposerFocused)
     val draftState = rememberTextFieldState(initialText = draft)
     LaunchedEffect(draft) {
         if (draftState.text.toString() != draft) {
@@ -128,11 +139,14 @@ fun MessageComposer(
     }
     LaunchedEffect(draftState) {
         snapshotFlow { draftState.text.toString() }.collect { current ->
-            if (current != draft) onDraftChange(current)
+            if (current != latestDraft) latestOnDraftChange(current)
         }
     }
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
+    LaunchedEffect(isFocused) {
+        if (isFocused) latestOnComposerFocused()
+    }
     val hasDraft = draft.isNotBlank()
     val reduced = rememberReducedMotion()
     val stripEnter = remember(reduced) {
@@ -170,7 +184,14 @@ fun MessageComposer(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                items(suggestedStickers, key = { it.shortcode }) { sticker ->
+                itemsIndexed(
+                    items = suggestedStickers,
+                    key = { idx, st -> "${idx}_${st.stableKey}" },
+                ) { _, sticker ->
+                    val artModel = rememberAnimatedImageRequest(
+                        data = stickerImageData(sticker),
+                        reducedMotion = reduced,
+                    )
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = palette.cardSurface,
@@ -178,14 +199,25 @@ fun MessageComposer(
                     ) {
                         Box(
                             modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .tactileClickable(
                                     onClick = { onSelectSuggestedSticker(sticker) },
                                     feedback = TactileFeedback.Confirm,
                                     pressedScale = 0.88f,
                                 )
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text(text = sticker.emoji, fontSize = 26.sp)
+                            if (artModel != null && !sticker.isLottieTgs) {
+                                AsyncImage(
+                                    model = artModel,
+                                    contentDescription = sticker.label,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.size(34.dp),
+                                )
+                            } else {
+                                Text(text = sticker.emoji, fontSize = 26.sp)
+                            }
                         }
                     }
                 }
@@ -222,7 +254,7 @@ fun MessageComposer(
             }
         }
 
-        // Focus-Lifting Floating Composer Card
+        // Clean Tonal Pill Composer (pixel-centered text, icons, and morphing send action)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -235,19 +267,19 @@ fun MessageComposer(
                             .imePadding()
                     },
                 )
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 10.dp, vertical = 5.dp),
         ) {
             FocusLiftWell(
                 focused = isFocused || isRecording,
-                shape = RoundedCornerShape(28.dp),
-                restingColor = palette.cardSurface,
+                shape = RoundedCornerShape(24.dp),
+                restingColor = palette.subtleSurface,
                 focusedColor = palette.cardSurface,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                        .padding(horizontal = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (isRecording) {
@@ -330,42 +362,47 @@ fun MessageComposer(
                                     } else {
                                         PhosphorIcons.Regular.Smiley
                                     },
-                                    contentDescription = "Stickers",
+                                    contentDescription = if (drawerOpen) "Show keyboard" else "Stickers and GIFs",
                                     tint = if (drawerOpen) palette.accentContent else palette.secondaryText,
                                     modifier = Modifier.size(22.dp),
                                 )
                             }
                         }
 
-                        Box(
+                        BasicTextField(
+                            state = draftState,
+                            lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 5),
+                            interactionSource = interactionSource,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                color = MaterialTheme.colorScheme.onSurface,
+                            ),
+                            cursorBrush = SolidColor(palette.accent),
                             modifier = Modifier
                                 .weight(1f)
-                                .padding(vertical = 11.dp),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            if (draft.isEmpty()) {
-                                Text(
-                                    text = "Message",
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = palette.secondaryText,
-                                )
-                            }
-                            BasicTextField(
-                                state = draftState,
-                                lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 5),
-                                interactionSource = interactionSource,
-                                textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                ),
-                                cursorBrush = SolidColor(palette.accent),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
+                                .focusRequester(focusRequester),
+                            decorator = { innerTextField ->
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 10.dp),
+                                    contentAlignment = Alignment.CenterStart,
+                                ) {
+                                    if (draft.isEmpty()) {
+                                        Text(
+                                            text = "Message",
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = palette.secondaryText,
+                                        )
+                                    }
+                                    innerTextField()
+                                }
+                            },
+                        )
 
                         AnimatedVisibility(
                             visible = !hasDraft,
-                            enter = fadeIn() + scaleIn(initialScale = 0.75f),
-                            exit = fadeOut() + scaleOut(targetScale = 0.75f),
+                            enter = if (reduced) fadeIn(tween(1)) else fadeIn() + scaleIn(initialScale = 0.75f),
+                            exit = if (reduced) fadeOut(tween(1)) else fadeOut() + scaleOut(targetScale = 0.75f),
                         ) {
                             Box {
                                 IconButton(
@@ -452,10 +489,14 @@ fun MessageComposer(
                         AnimatedContent(
                             targetState = hasDraft,
                             transitionSpec = {
-                                (scaleIn(
-                                    initialScale = 0.65f,
-                                    animationSpec = spring(dampingRatio = 0.7f, stiffness = 580f),
-                                ) + fadeIn()) togetherWith (scaleOut(targetScale = 0.65f) + fadeOut())
+                                if (reduced) {
+                                    fadeIn(tween(1)) togetherWith fadeOut(tween(1))
+                                } else {
+                                    (scaleIn(
+                                        initialScale = 0.65f,
+                                        animationSpec = spring(dampingRatio = 0.7f, stiffness = 580f),
+                                    ) + fadeIn()) togetherWith (scaleOut(targetScale = 0.65f) + fadeOut())
+                                }
                             },
                             label = "composer_action_morph",
                         ) { readyToSend ->
@@ -519,10 +560,9 @@ private fun ContextPreviewPill(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 4.dp),
+            .padding(horizontal = 12.dp, vertical = 4.dp),
         shape = RoundedCornerShape(16.dp),
-        color = palette.cardSurface,
-        border = BorderStroke(1.dp, palette.cardBorder),
+        color = palette.subtleSurface,
     ) {
         Row(
             modifier = Modifier

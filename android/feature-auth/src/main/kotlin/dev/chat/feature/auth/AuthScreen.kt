@@ -33,6 +33,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedSecureTextField
@@ -97,6 +98,9 @@ fun AuthScreen(
     onLogin: (homeserverUrl: String, username: String, password: String) -> Unit,
     onContinueOfflineDemo: () -> Unit,
     onRegister: (homeserverUrl: String, username: String, password: String, inviteCode: String) -> Unit = { _, _, _, _ -> },
+    onStartOidcLogin: suspend (homeserverUrl: String) -> Result<Unit> = {
+        Result.failure(IllegalStateException("Browser sign-in unavailable"))
+    },
     onDiscoverServer: suspend (String) -> Result<HomeserverProbeUi> = {
         Result.failure(IllegalStateException("Server check unavailable"))
     },
@@ -165,6 +169,7 @@ fun AuthScreen(
                     onDiscoverServer = onDiscoverServer,
                     onLogin = onLogin,
                     onRegister = onRegister,
+                    onStartOidcLogin = onStartOidcLogin,
                 )
             }
         }
@@ -230,12 +235,22 @@ private fun AuthWelcomeStep(
                     title = "Private chats",
                     subtitle = "Messages, photos, and calls stay encrypted.",
                 )
+                HorizontalDivider(
+                    color = palette.divider,
+                    thickness = 1.dp,
+                    modifier = Modifier.padding(start = 54.dp),
+                )
                 WelcomeFeatureRow(
                     icon = PhosphorIcons.Fill.Phone,
                     tint = palette.onlineGreen,
                     bg = palette.onlineSoft,
                     title = "Voice and video calls",
                     subtitle = "Direct and group calls built right in.",
+                )
+                HorizontalDivider(
+                    color = palette.divider,
+                    thickness = 1.dp,
+                    modifier = Modifier.padding(start = 54.dp),
                 )
                 WelcomeFeatureRow(
                     icon = PhosphorIcons.Regular.Globe,
@@ -374,6 +389,7 @@ private fun AuthSignInStep(
     onDiscoverServer: suspend (String) -> Result<HomeserverProbeUi>,
     onLogin: (homeserverUrl: String, username: String, password: String) -> Unit,
     onRegister: (homeserverUrl: String, username: String, password: String, inviteCode: String) -> Unit,
+    onStartOidcLogin: suspend (homeserverUrl: String) -> Result<Unit>,
 ) {
     val palette = LocalChatPalette.current
     val scope = rememberCoroutineScope()
@@ -383,6 +399,8 @@ private fun AuthSignInStep(
     val passwordState = rememberTextFieldState()
     val confirmPasswordState = rememberTextFieldState()
     var probeState by remember { mutableStateOf<ServerProbeState>(ServerProbeState.Idle) }
+    var oidcStarting by remember { mutableStateOf(false) }
+    var oidcError by remember { mutableStateOf<String?>(null) }
 
     val serverPresets = remember(defaultHomeserver) {
         buildList {
@@ -520,38 +538,44 @@ private fun AuthSignInStep(
                         val presetHost = cleanPreset.removePrefix("https://").removePrefix("http://")
                         val selected = cleanHs == cleanPreset ||
                             (!presetHost.startsWith("127.") && cleanHs.endsWith(".$presetHost"))
-                        Surface(
-                            shape = CircleShape,
-                            color = if (selected) {
-                                if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
-                            } else {
-                                palette.subtleSurface
-                            },
+                        Box(
                             modifier = Modifier
-                                .heightIn(min = 36.dp)
-                                .clip(CircleShape)
+                                .heightIn(min = 48.dp)
                                 .tactileClickable(
                                     onClick = {
                                         homeserver = url
+                                        oidcError = null
                                         probeServer(url)
                                     },
                                     pressedScale = 0.94f,
                                 ),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Box(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                contentAlignment = Alignment.Center,
+                            Surface(
+                                shape = CircleShape,
+                                color = if (selected) {
+                                    if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
+                                } else {
+                                    palette.subtleSurface
+                                },
+                                border = if (selected) null else BorderStroke(1.dp, palette.cardBorder.copy(alpha = 0.65f)),
+                                modifier = Modifier.height(36.dp),
                             ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    color = if (selected) {
-                                        if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
-                                    } else {
-                                        palette.secondaryText
-                                    },
-                                )
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 13.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (selected) {
+                                            if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
+                                        } else {
+                                            palette.secondaryText
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -566,6 +590,7 @@ private fun AuthSignInStep(
                         value = homeserver,
                         onValueChange = {
                             homeserver = it
+                            oidcError = null
                             if (probeState !is ServerProbeState.Idle) probeState = ServerProbeState.Idle
                         },
                         label = { Text("Server address") },
@@ -690,45 +715,119 @@ private fun AuthSignInStep(
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                Row(
+                Surface(
+                    shape = CircleShape,
+                    color = palette.subtleSurface,
+                    border = BorderStroke(1.dp, palette.cardBorder.copy(alpha = 0.65f)),
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    listOf(
-                        AuthMode.SignIn to "Sign in",
-                        AuthMode.CreateAccount to "Create account",
-                    ).forEach { (mode, label) ->
-                        val selected = authMode == mode
-                        Surface(
-                            shape = CircleShape,
-                            color = if (selected) {
-                                if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
-                            } else {
-                                palette.subtleSurface
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(40.dp)
-                                .clip(CircleShape)
-                                .tactileClickable(
-                                    onClick = { onAuthModeChange(mode) },
-                                    enabled = !isLoading,
-                                    pressedScale = 0.96f,
-                                ),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        listOf(
+                            AuthMode.SignIn to "Sign in",
+                            AuthMode.CreateAccount to "Create account",
+                        ).forEach { (mode, label) ->
+                            val selected = authMode == mode
+                            val activeBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
+                            val activeInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .clip(CircleShape)
+                                    .background(if (selected) activeBg else Color.Transparent)
+                                    .tactileClickable(
+                                        onClick = {
+                                            oidcError = null
+                                            onAuthModeChange(mode)
+                                        },
+                                        enabled = !isLoading,
+                                        pressedScale = 0.96f,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
                                 Text(
                                     text = label,
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    color = if (selected) {
-                                        if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
-                                    } else {
-                                        palette.secondaryText
-                                    },
+                                    color = if (selected) activeInk else palette.secondaryText,
                                 )
                             }
                         }
+                    }
+                }
+
+                val serverSupportsOidc = (probeState as? ServerProbeState.Verified)?.info?.oidcIssuer != null
+                if (serverSupportsOidc && !isSignUp) {
+                    val oidcShape = CircleShape
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .coralGlow(oidcShape, strength = 0.72f, radius = 14.dp)
+                            .clip(oidcShape)
+                            .background(palette.accent)
+                            .tactileClickable(
+                                onClick = {
+                                    if (oidcStarting || isLoading) return@tactileClickable
+                                    oidcError = null
+                                    oidcStarting = true
+                                    scope.launch {
+                                        val res = onStartOidcLogin(homeserver.trim())
+                                        oidcStarting = false
+                                        res.onFailure { err ->
+                                            oidcError = err.message ?: "Couldn't start browser sign-in"
+                                        }
+                                    }
+                                },
+                                enabled = !oidcStarting && !isLoading && homeserver.isNotBlank(),
+                                feedback = TactileFeedback.Confirm,
+                                pressedScale = 0.97f,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (oidcStarting) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = PhosphorIcons.Regular.Globe,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = "Continue in browser",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = Color.White,
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        HorizontalDivider(color = palette.divider, modifier = Modifier.weight(1f))
+                        Text(
+                            text = "or with password",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.secondaryText,
+                        )
+                        HorizontalDivider(color = palette.divider, modifier = Modifier.weight(1f))
                     }
                 }
 
@@ -785,7 +884,7 @@ private fun AuthSignInStep(
                     }
                 }
 
-                val displayError = signUpValidationError ?: errorMessage
+                val displayError = signUpValidationError ?: oidcError ?: errorMessage
                 if (displayError != null) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -825,6 +924,7 @@ private fun AuthSignInStep(
                         )
                         .tactileClickable(
                             onClick = {
+                                oidcError = null
                                 if (isSignUp) {
                                     onRegister(
                                         homeserver.trim(),
@@ -854,6 +954,46 @@ private fun AuthSignInStep(
                             style = MaterialTheme.typography.labelLarge,
                             color = if (canSubmit) Color.White else palette.secondaryText,
                         )
+                    }
+                }
+
+                if (!serverSupportsOidc && !isSignUp) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(CircleShape)
+                            .tactileClickable(
+                                onClick = {
+                                    if (oidcStarting || isLoading || homeserver.isBlank()) return@tactileClickable
+                                    oidcError = null
+                                    oidcStarting = true
+                                    scope.launch {
+                                        val res = onStartOidcLogin(homeserver.trim())
+                                        oidcStarting = false
+                                        res.onFailure { err ->
+                                            oidcError = err.message ?: "Browser sign-in isn't supported on this server"
+                                        }
+                                    }
+                                },
+                                enabled = !oidcStarting && !isLoading && homeserver.isNotBlank(),
+                                pressedScale = 0.97f,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (oidcStarting) {
+                            CircularProgressIndicator(
+                                color = palette.accent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        } else {
+                            Text(
+                                text = "Sign in with browser",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.secondaryText,
+                            )
+                        }
                     }
                 }
             }

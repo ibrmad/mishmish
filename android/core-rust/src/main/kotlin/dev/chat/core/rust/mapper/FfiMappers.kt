@@ -4,19 +4,26 @@ import dev.chat.core.rust.model.AlbumSlotUi
 import dev.chat.core.rust.model.MediaAlbumItemUi
 import dev.chat.core.rust.model.MessageContentUi
 import dev.chat.core.rust.model.ReactionUi
+import dev.chat.core.rust.model.RemoteGifUi
 import dev.chat.core.rust.model.ReplyPreviewUi
 import dev.chat.core.rust.model.RoomSummaryUi
 import dev.chat.core.rust.model.SendStateUi
+import dev.chat.core.rust.model.SpaceSummaryUi
 import dev.chat.core.rust.model.SpanKindUi
+import dev.chat.core.rust.model.StickerPackUi
+import dev.chat.core.rust.model.StickerUi
 import dev.chat.core.rust.model.StyledSpanUi
 import dev.chat.core.rust.model.TimelineRowUi
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import uniffi.chat_ffi.FfiGifSearchItem
 import uniffi.chat_ffi.FfiMessageContent
 import uniffi.chat_ffi.FfiRoomSummary
 import uniffi.chat_ffi.FfiSendState
+import uniffi.chat_ffi.FfiSpaceSummary
 import uniffi.chat_ffi.FfiSpanKind
 import uniffi.chat_ffi.FfiStickerFormat
+import uniffi.chat_ffi.FfiStickerPack
 import uniffi.chat_ffi.FfiTimelineRow
 import java.text.SimpleDateFormat
 import java.time.Instant
@@ -45,11 +52,18 @@ internal fun FfiRoomSummary.toUi(): RoomSummaryUi = RoomSummaryUi(
     isInvited = isInvited,
     isPinned = isPinned,
     isMuted = isMuted,
+    parentSpaceIds = parentSpaceIds.toImmutableList(),
     unreadCount = unreadCount.toInt(),
     highlightCount = highlightCount.toInt(),
     lastMessagePreview = lastMessagePreview ?: "No messages yet",
     lastMessageTimeLabel = formatTime(lastActivityTsMs),
     activeCallParticipants = activeCallParticipants.toInt(),
+)
+
+internal fun FfiSpaceSummary.toUi(): SpaceSummaryUi = SpaceSummaryUi(
+    spaceId = spaceId,
+    displayName = displayName,
+    avatarMxc = avatarMxc,
 )
 
 internal fun FfiTimelineRow.toUi(): TimelineRowUi {
@@ -68,6 +82,7 @@ internal fun FfiTimelineRow.toUi(): TimelineRowUi {
                     blurHash = it.media.blurhash,
                     isVideo = it.isVideo,
                     slot = AlbumSlotUi(it.slot.x, it.slot.y, it.slot.width, it.slot.height),
+                    isGif = !it.isVideo && it.media.mimeType.equals("image/gif", ignoreCase = true),
                 )
             }.toImmutableList(),
             aspectRatio = c.aspectRatio,
@@ -97,20 +112,25 @@ internal fun FfiTimelineRow.toUi(): TimelineRowUi {
             mimeType = c.media.mimeType,
             packName = null,
         )
-        is FfiMessageContent.Image -> MessageContentUi.MediaAlbum(
-            items = persistentListOf(
-                MediaAlbumItemUi(
-                    eventId = eventId ?: stableId,
-                    mxcUri = c.media.mxcUri,
-                    encryptedFileJson = c.media.encryptedFileJson,
-                    blurHash = c.media.blurhash,
-                    isVideo = false,
-                    slot = AlbumSlotUi(0f, 0f, 1f, 1f),
-                    caption = sanitizeMediaCaption(c.caption),
+        is FfiMessageContent.Image -> {
+            val isGif = c.media.mimeType.equals("image/gif", ignoreCase = true)
+            val naturalAspect = computeAspectRatio(c.media.width, c.media.height, fallback = 1.2f)
+            MessageContentUi.MediaAlbum(
+                items = persistentListOf(
+                    MediaAlbumItemUi(
+                        eventId = eventId ?: stableId,
+                        mxcUri = c.media.mxcUri,
+                        encryptedFileJson = c.media.encryptedFileJson,
+                        blurHash = c.media.blurhash,
+                        isVideo = false,
+                        slot = AlbumSlotUi(0f, 0f, 1f, 1f),
+                        caption = sanitizeMediaCaption(c.caption),
+                        isGif = isGif,
+                    ),
                 ),
-            ),
-            aspectRatio = 1.2f,
-        )
+                aspectRatio = naturalAspect,
+            )
+        }
         is FfiMessageContent.Video -> MessageContentUi.MediaAlbum(
             items = persistentListOf(
                 MediaAlbumItemUi(
@@ -123,7 +143,7 @@ internal fun FfiTimelineRow.toUi(): TimelineRowUi {
                     caption = sanitizeMediaCaption(c.caption),
                 ),
             ),
-            aspectRatio = 1.2f,
+            aspectRatio = computeAspectRatio(c.media.width, c.media.height, fallback = 1.2f),
         )
         is FfiMessageContent.File -> MessageContentUi.FileAttachment(
             filename = c.filename,
@@ -165,6 +185,44 @@ internal fun FfiTimelineRow.toUi(): TimelineRowUi {
     )
 }
 
+internal fun FfiStickerPack.toUi(): StickerPackUi = StickerPackUi(
+    packId = packId,
+    displayName = displayName,
+    iconEmoji = stickers.firstOrNull()?.emojis?.firstOrNull() ?: "✨",
+    stickers = stickers.map { item ->
+        val animated = item.format == FfiStickerFormat.LOTTIE_TGS ||
+            item.format == FfiStickerFormat.ANIMATED_WEBP ||
+            item.mimeType.equals("image/gif", ignoreCase = true) ||
+            item.mimeType.equals("image/apng", ignoreCase = true)
+        StickerUi(
+            shortcode = item.shortcode,
+            emoji = item.emojis.firstOrNull() ?: "✨",
+            label = item.body.ifBlank { item.shortcode },
+            mxcUri = item.mxcUri,
+            isAnimated = animated,
+            mimeType = item.mimeType,
+        )
+    }.toImmutableList(),
+    isCustom = false,
+    avatarMxc = avatarMxc,
+    isMatrixRoomPack = true,
+)
+
+internal fun FfiGifSearchItem.toUi(): RemoteGifUi = RemoteGifUi(
+    id = id,
+    title = title.ifBlank { "GIF" },
+    previewUrl = previewUrl,
+    fullUrl = fullUrl,
+    aspectRatio = computeAspectRatio(width, height, fallback = 1.33f),
+)
+
+private fun computeAspectRatio(width: UInt?, height: UInt?, fallback: Float): Float {
+    val w = width?.toFloat() ?: return fallback
+    val h = height?.toFloat() ?: return fallback
+    if (w <= 0f || h <= 0f) return fallback
+    return (w / h).coerceIn(0.65f, 1.85f)
+}
+
 internal fun FfiSpanKind.toUi(): SpanKindUi = when (this) {
     FfiSpanKind.PLAIN -> SpanKindUi.Plain
     FfiSpanKind.BOLD -> SpanKindUi.Bold
@@ -199,10 +257,15 @@ internal fun formatDateGroup(
     }
 }
 
+private val BARE_MEDIA_FILENAME_REGEX = Regex(
+    "^[^\\s/\\\\]+\\.(gif|jpe?g|png|webp|heic|heif|avif|bmp|mp4|mov|m4v|webm|mkv)$",
+    RegexOption.IGNORE_CASE,
+)
+
 internal fun sanitizeMediaCaption(raw: String?): String? {
     val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    // Hide auto-generated upload/camera filenames (e.g., media_1700000000_abcd1234.jpg)
-    if (trimmed.matches(Regex("^(media|capture)_\\d+_[a-zA-Z0-9]+\\.[a-z0-9]{2,5}$"))) return null
+    // Hide Matrix default filename bodies (e.g. 1000045265.gif, IMG_1234.jpg, media_...png)
+    if (BARE_MEDIA_FILENAME_REGEX.matches(trimmed)) return null
     return trimmed
 }
 

@@ -28,8 +28,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.chat.core.design.components.BlurBehindWindow
+import dev.chat.core.design.components.MishmishSheetDragHandle
+import dev.chat.core.design.components.MishmishSheetShape
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.tactileClickable
@@ -68,7 +72,11 @@ internal fun ForwardTargetBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = palette.cardSurface,
+        shape = MishmishSheetShape,
+        dragHandle = { MishmishSheetDragHandle() },
+        scrimColor = Color.Black.copy(alpha = 0.14f),
     ) {
+        BlurBehindWindow()
         Column(
             modifier = Modifier
                 .fillMaxWidth()

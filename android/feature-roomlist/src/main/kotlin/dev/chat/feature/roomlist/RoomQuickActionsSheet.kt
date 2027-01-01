@@ -33,7 +33,10 @@ import com.adamglin.phosphoricons.fill.BellSlash
 import com.adamglin.phosphoricons.fill.Phone
 import com.adamglin.phosphoricons.fill.PushPin
 import com.adamglin.phosphoricons.fill.VideoCamera
+import dev.chat.core.design.components.BlurBehindWindow
 import dev.chat.core.design.components.IconMedallion
+import dev.chat.core.design.components.MishmishSheetDragHandle
+import dev.chat.core.design.components.MishmishSheetShape
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -55,7 +58,11 @@ internal fun RoomQuickActionsBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = palette.cardSurface,
+        shape = MishmishSheetShape,
+        dragHandle = { MishmishSheetDragHandle() },
+        scrimColor = Color.Black.copy(alpha = 0.14f),
     ) {
+        BlurBehindWindow()
         Column(
             modifier = Modifier
                 .fillMaxWidth()

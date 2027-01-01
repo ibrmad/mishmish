@@ -436,6 +436,7 @@ private fun CallControlButton(
                 imageVector = icon,
                 contentDescription = label,
                 tint = if (active) Color(0xFF1F1A17) else CallWarmWhite,
+                modifier = Modifier.size(22.dp),
             )
         }
         Spacer(Modifier.height(6.dp))

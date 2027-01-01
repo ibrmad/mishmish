@@ -2,6 +2,7 @@ package dev.chat.feature.timeline.components
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -38,6 +39,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,15 +61,17 @@ import com.adamglin.phosphoricons.bold.CaretUp
 import com.adamglin.phosphoricons.fill.Phone
 import com.adamglin.phosphoricons.fill.VideoCamera
 import com.adamglin.phosphoricons.regular.MagnifyingGlass
+import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.FocusLiftWell
-import dev.chat.core.design.components.IconMedallion
 import dev.chat.core.design.components.SyncStatusBanner
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.TypingIndicatorLabel
+import dev.chat.core.design.components.chatMotionSpec
 import dev.chat.core.design.components.chatSharedBounds
 import dev.chat.core.design.components.chatSharedElement
 import dev.chat.core.design.components.coralGlow
+import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -79,6 +84,7 @@ internal fun TimelineTopBar(
     room: RoomSummaryUi,
     headerHeight: Dp,
     headerBg: Color,
+    headerElevated: Boolean = true,
     showBackButton: Boolean,
     typingNames: List<String>,
     syncStatus: SyncStatusUi,
@@ -99,6 +105,12 @@ internal fun TimelineTopBar(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalChatPalette.current
+    val reduced = rememberReducedMotion()
+    val dividerAlpha by animateFloatAsState(
+        targetValue = if (headerElevated || isSearchOpen) 0.72f else 0f,
+        animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+        label = "timeline_header_divider_alpha",
+    )
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -107,7 +119,13 @@ internal fun TimelineTopBar(
         Column(modifier = Modifier.statusBarsPadding()) {
             AnimatedContent(
                 targetState = isSearchOpen,
-                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                transitionSpec = {
+                    if (reduced) {
+                        fadeIn(tween(1)) togetherWith fadeOut(tween(1))
+                    } else {
+                        fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+                    }
+                },
                 label = "timeline_header_search_mode",
             ) { searching ->
                 if (searching) {
@@ -126,22 +144,18 @@ internal fun TimelineTopBar(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(headerHeight)
-                            .padding(horizontal = 8.dp),
+                            .padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (showBackButton) {
-                            IconMedallion(
+                            TopBarActionIcon(
                                 icon = PhosphorIcons.Bold.ArrowLeft,
                                 contentDescription = "Back",
                                 tint = MaterialTheme.colorScheme.onSurface,
-                                containerColor = palette.subtleSurface,
-                                visualSize = 40.dp,
-                                iconSize = 19.dp,
                                 onClick = onBack,
                             )
-                            Spacer(Modifier.width(4.dp))
                         } else {
-                            Spacer(Modifier.width(8.dp))
+                            Spacer(Modifier.width(12.dp))
                         }
 
                         Row(
@@ -188,37 +202,31 @@ internal fun TimelineTopBar(
                                 }
                             }
                         }
-                        IconMedallion(
+                        TopBarActionIcon(
                             icon = PhosphorIcons.Regular.MagnifyingGlass,
                             contentDescription = "Search in chat",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            containerColor = palette.subtleSurface,
-                            visualSize = 38.dp,
-                            iconSize = 18.dp,
+                            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.86f),
                             onClick = onOpenSearch,
                         )
-                        IconMedallion(
+                        TopBarActionIcon(
                             icon = PhosphorIcons.Fill.Phone,
                             contentDescription = "Voice call",
                             tint = palette.onlineGreen,
-                            containerColor = palette.onlineSoft,
-                            visualSize = 38.dp,
-                            iconSize = 18.dp,
                             onClick = onStartVoiceCall,
                         )
-                        IconMedallion(
+                        TopBarActionIcon(
                             icon = PhosphorIcons.Fill.VideoCamera,
                             contentDescription = "Video call",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            containerColor = palette.subtleSurface,
-                            visualSize = 38.dp,
-                            iconSize = 18.dp,
+                            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.86f),
                             onClick = onStartVideoCall,
                         )
                     }
                 }
             }
-            HorizontalDivider(color = palette.divider, thickness = 1.dp)
+            HorizontalDivider(
+                color = palette.divider.copy(alpha = dividerAlpha),
+                thickness = 0.5.dp,
+            )
         }
 
         when (val status = syncStatus) {
@@ -283,6 +291,30 @@ internal fun TimelineTopBar(
 }
 
 @Composable
+private fun TopBarActionIcon(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    tint: Color,
+    iconSize: Dp = 21.dp,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .tactileClickable(onClick = onClick, pressedScale = 0.88f),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = Modifier.size(iconSize),
+        )
+    }
+}
+
+@Composable
 private fun TimelineSearchHeaderRow(
     headerHeight: Dp,
     query: String,
@@ -294,6 +326,8 @@ private fun TimelineSearchHeaderRow(
     onNewerMatch: () -> Unit,
 ) {
     val palette = LocalChatPalette.current
+    val latestQuery by rememberUpdatedState(query)
+    val latestOnQueryChange by rememberUpdatedState(onQueryChange)
     val searchFieldState = rememberTextFieldState(initialText = query)
     LaunchedEffect(query) {
         if (searchFieldState.text.toString() != query) {
@@ -302,63 +336,63 @@ private fun TimelineSearchHeaderRow(
     }
     LaunchedEffect(searchFieldState) {
         snapshotFlow { searchFieldState.text.toString() }.collect { next ->
-            if (next != query) onQueryChange(next)
+            if (next != latestQuery) latestOnQueryChange(next)
         }
     }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(headerHeight)
-            .padding(horizontal = 8.dp),
+            .padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        IconMedallion(
+        TopBarActionIcon(
             icon = PhosphorIcons.Bold.ArrowLeft,
             contentDescription = "Close search",
             tint = MaterialTheme.colorScheme.onSurface,
-            containerColor = palette.subtleSurface,
-            visualSize = 38.dp,
-            iconSize = 18.dp,
             onClick = onCloseSearch,
         )
         FocusLiftWell(
             focused = true,
             shape = CircleShape,
-            restingColor = palette.cardSurface,
+            restingColor = palette.subtleSurface,
             focusedColor = palette.cardSurface,
             modifier = Modifier
                 .weight(1f)
-                .height(42.dp),
+                .height(48.dp),
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 12.dp),
+                    .padding(horizontal = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(
+                BasicTextField(
+                    state = searchFieldState,
+                    lineLimits = TextFieldLineLimits.SingleLine,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(
+                        color = MaterialTheme.colorScheme.onSurface,
+                    ),
+                    cursorBrush = SolidColor(palette.accent),
                     modifier = Modifier.weight(1f),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (query.isEmpty()) {
-                        Text(
-                            text = "Find in chat…",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.secondaryText,
-                            maxLines = 1,
-                        )
-                    }
-                    BasicTextField(
-                        state = searchFieldState,
-                        lineLimits = TextFieldLineLimits.SingleLine,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(
-                            color = MaterialTheme.colorScheme.onSurface,
-                        ),
-                        cursorBrush = SolidColor(palette.accent),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+                    decorator = { innerTextField ->
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (query.isEmpty()) {
+                                Text(
+                                    text = "Find in chat…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.secondaryText,
+                                    maxLines = 1,
+                                )
+                            }
+                            innerTextField()
+                        }
+                    },
+                )
                 if (query.isNotBlank()) {
                     val pos = if (matchCount == 0) 0 else (activeMatchCursor.coerceIn(0, matchCount - 1) + 1)
                     Text(
@@ -371,30 +405,26 @@ private fun TimelineSearchHeaderRow(
                 }
             }
         }
-        IconMedallion(
+        TopBarActionIcon(
             icon = PhosphorIcons.Bold.CaretUp,
             contentDescription = "Older match",
             tint = if (matchCount > 0) {
                 MaterialTheme.colorScheme.onSurface
             } else {
-                palette.secondaryText.copy(alpha = 0.45f)
+                palette.secondaryText.copy(alpha = 0.42f)
             },
-            containerColor = palette.subtleSurface,
-            visualSize = 36.dp,
-            iconSize = 16.dp,
+            iconSize = 18.dp,
             onClick = onOlderMatch,
         )
-        IconMedallion(
+        TopBarActionIcon(
             icon = PhosphorIcons.Bold.CaretDown,
             contentDescription = "Newer match",
             tint = if (matchCount > 0) {
                 MaterialTheme.colorScheme.onSurface
             } else {
-                palette.secondaryText.copy(alpha = 0.45f)
+                palette.secondaryText.copy(alpha = 0.42f)
             },
-            containerColor = palette.subtleSurface,
-            visualSize = 36.dp,
-            iconSize = 16.dp,
+            iconSize = 18.dp,
             onClick = onNewerMatch,
         )
     }
@@ -408,13 +438,22 @@ internal fun TimelineJumpToLatestPill(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalChatPalette.current
+    val reduced = rememberReducedMotion()
     AnimatedVisibility(
         visible = visible,
-        enter = scaleIn(
-            initialScale = 0.75f,
-            animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f),
-        ) + fadeIn(),
-        exit = scaleOut(targetScale = 0.75f) + fadeOut(),
+        enter = if (reduced) {
+            fadeIn(tween(1))
+        } else {
+            scaleIn(
+                initialScale = 0.75f,
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f),
+            ) + fadeIn()
+        },
+        exit = if (reduced) {
+            fadeOut(tween(1))
+        } else {
+            scaleOut(targetScale = 0.75f) + fadeOut()
+        },
         modifier = modifier,
     ) {
         Box(contentAlignment = Alignment.TopCenter) {

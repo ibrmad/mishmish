@@ -19,6 +19,14 @@ pub struct FolderSummary {
     pub unread_mentions: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceSummary {
+    pub space_id: String,
+    pub display_name: String,
+    pub avatar_mxc: Option<String>,
+    pub child_room_ids: Vec<String>,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomSummary {

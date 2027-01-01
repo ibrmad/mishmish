@@ -74,6 +74,13 @@ object StickerPackStore {
         }
     }.toImmutableList()
 
+    fun deletePack(
+        current: ImmutableList<StickerPackUi>,
+        packId: String,
+    ): ImmutableList<StickerPackUi> = current
+        .filterNot { it.packId == packId && it.isCustom }
+        .toImmutableList()
+
     fun encodeCustomPacksJson(packs: List<StickerPackUi>): String {
         val root = JSONObject()
         val images = JSONObject()

@@ -61,6 +61,7 @@ import com.adamglin.phosphoricons.regular.ChatCircleText
 import com.adamglin.phosphoricons.regular.GearSix
 import com.adamglin.phosphoricons.regular.Phone
 import dev.chat.core.design.components.BlurBehindWindow
+import dev.chat.core.design.components.BottomDockScrim
 import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.DockTabItem
 import dev.chat.core.design.components.GlassBottomDock
@@ -269,6 +270,7 @@ fun RoomListScreen(
                             onStartVoiceCall = onJoinActiveCall,
                             onStartVideoCall = onStartVideoCall,
                             onClearCallHistory = repository::clearCallHistory,
+                            onNewChat = { showNewChatDialog = true },
                         )
 
                         HomeDestination.Settings -> SettingsDestinationContent(
@@ -286,8 +288,11 @@ fun RoomListScreen(
                     }
                 }
 
-                // Compact Material 3 Expressive Floating Bottom Dock (white shell + coral pill)
+                // Subtle warm edge scrim + Compact Material 3 Expressive Floating Bottom Dock
                 if (!useRail) {
+                    BottomDockScrim(
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    )
                     GlassBottomDock(
                         tabs = dockTabs,
                         selectedIndex = selectedDestinationIdx,

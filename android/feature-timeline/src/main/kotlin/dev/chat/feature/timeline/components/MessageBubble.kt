@@ -84,28 +84,25 @@ fun TimelineBubbleRow(
     val reduced = rememberReducedMotion()
     val alignment = if (row.isOwn) Alignment.CenterEnd else Alignment.CenterStart
     val bubbleColor = if (row.isOwn) palette.outgoingBubble else palette.incomingBubble
-    val borderColor = if (highlighted) {
-        palette.accent
-    } else if (row.isOwn) {
-        palette.outgoingBubbleBorder
-    } else {
-        palette.incomingBubbleBorder
+    val bubbleBorder: BorderStroke? = when {
+        highlighted -> BorderStroke(2.dp, palette.accent)
+        !row.isOwn && !palette.isDark -> BorderStroke(0.5.dp, palette.incomingBubbleBorder)
+        else -> null
     }
-    val borderWidth = if (highlighted) 2.dp else 1.dp
     val textColor = if (row.isOwn) palette.outgoingText else palette.incomingText
     val metaColor = if (row.isOwn) palette.outgoingSecondaryText else palette.secondaryText
     val bubbleShape = if (row.isOwn) {
         RoundedCornerShape(
             topStart = 20.dp,
-            topEnd = if (groupedWithPrevious) 7.dp else 20.dp,
+            topEnd = if (groupedWithPrevious) 6.dp else 20.dp,
             bottomStart = 20.dp,
-            bottomEnd = if (groupedWithNext) 7.dp else 6.dp,
+            bottomEnd = if (groupedWithNext) 6.dp else 5.dp,
         )
     } else {
         RoundedCornerShape(
-            topStart = if (groupedWithPrevious) 7.dp else 20.dp,
+            topStart = if (groupedWithPrevious) 6.dp else 20.dp,
             topEnd = 20.dp,
-            bottomStart = if (groupedWithNext) 7.dp else 6.dp,
+            bottomStart = if (groupedWithNext) 6.dp else 5.dp,
             bottomEnd = 20.dp,
         )
     }
@@ -117,8 +114,8 @@ fun TimelineBubbleRow(
             popProgress.animateTo(
                 targetValue = 1f,
                 animationSpec = spring(
-                    dampingRatio = 0.88f,
-                    stiffness = 620f,
+                    dampingRatio = 0.86f,
+                    stiffness = 560f,
                 ),
             )
         }
@@ -169,11 +166,11 @@ fun TimelineBubbleRow(
         contentAlignment = alignment,
         modifier = modifier.graphicsLayer {
             val p = popProgress.value
-            val s = 0.94f + 0.06f * p
+            val s = 0.95f + 0.05f * p
             scaleX = s
             scaleY = s
             alpha = p.coerceIn(0f, 1f)
-            translationY = (1f - p) * 24.dp.toPx()
+            translationY = (1f - p) * 16.dp.toPx()
             transformOrigin = if (row.isOwn) {
                 TransformOrigin(0.95f, 0.92f)
             } else {
@@ -212,7 +209,7 @@ fun TimelineBubbleRow(
                         Surface(
                             shape = bubbleShape,
                             color = bubbleColor,
-                            border = BorderStroke(borderWidth, borderColor),
+                            border = bubbleBorder,
                             shadowElevation = 0.dp,
                             tonalElevation = 0.dp,
                         ) {
@@ -290,7 +287,7 @@ fun TimelineBubbleRow(
                         Surface(
                             shape = bubbleShape,
                             color = bubbleColor,
-                            border = BorderStroke(borderWidth, borderColor),
+                            border = bubbleBorder,
                             shadowElevation = 0.dp,
                             tonalElevation = 0.dp,
                         ) {
@@ -310,6 +307,7 @@ fun TimelineBubbleRow(
                                         text = shortInlineText.spans.first().text,
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = textColor,
+                                        modifier = Modifier.weight(1f, fill = false),
                                     )
                                     DeliveryStatusRow(
                                         timeLabel = row.timeLabel,

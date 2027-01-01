@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use crate::types::{
-    FfiCallKeyEvent, FfiCallSignalEvent, FfiPushNotification, FfiRoomSummary, FfiSyncState,
-    FfiTimelineRow, FfiVerificationUpdate,
+    FfiCallKeyEvent, FfiCallSignalEvent, FfiPushNotification, FfiRoomSummary, FfiSpaceSummary,
+    FfiSyncState, FfiTimelineRow, FfiVerificationUpdate,
 };
 
 /// Cancellable handle returned by real-time `UniFFI` stream subscriptions (`subscribe_room_list`, `subscribe_timeline`).
@@ -45,7 +45,13 @@ impl FfiSubscription {
 
 #[uniffi::export(with_foreign)]
 pub trait FfiRoomListListener: Send + Sync {
-    fn on_rooms_updated(&self, rooms: Vec<FfiRoomSummary>);
+    fn on_rooms_updated(&self, rooms: Vec<FfiRoomSummary>, spaces: Vec<FfiSpaceSummary>);
+}
+
+#[uniffi::export(with_foreign)]
+pub trait FfiSessionChangeListener: Send + Sync {
+    fn on_tokens_refreshed(&self, session_json: String);
+    fn on_session_invalidated(&self);
 }
 
 #[uniffi::export(with_foreign)]

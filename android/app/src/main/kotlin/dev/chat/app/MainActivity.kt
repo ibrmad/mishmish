@@ -29,6 +29,7 @@ class MainActivity : ComponentActivity() {
     private val pendingOpenRoom = MutableStateFlow<DeepLinkRoomIntent?>(null)
     private val pendingIncomingCall = MutableStateFlow<DeepLinkCallIntent?>(null)
     private val pendingSharedContent = MutableStateFlow<SharedContentIntent?>(null)
+    private val pendingOidcCallback = MutableStateFlow<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -47,6 +48,7 @@ class MainActivity : ComponentActivity() {
             val openRoom by pendingOpenRoom.collectAsStateWithLifecycle()
             val deepLinkCall by pendingIncomingCall.collectAsStateWithLifecycle()
             val sharedContent by pendingSharedContent.collectAsStateWithLifecycle()
+            val oidcCallback by pendingOidcCallback.collectAsStateWithLifecycle()
             val darkTheme = when (themeMode) {
                 ThemeMode.System -> isSystemInDarkTheme()
                 ThemeMode.Light -> false
@@ -62,6 +64,8 @@ class MainActivity : ComponentActivity() {
                     onConsumeDeepLinkCall = { pendingIncomingCall.value = null },
                     sharedContent = sharedContent,
                     onConsumeSharedContent = { pendingSharedContent.value = null },
+                    oidcCallbackUrl = oidcCallback,
+                    onConsumeOidcCallback = { pendingOidcCallback.value = null },
                 )
             }
         }
@@ -143,6 +147,26 @@ class MainActivity : ComponentActivity() {
                 )
             }
             return
+        }
+
+        // OAuth 2.0 / OIDC browser callback (`sh.mishmi.app://auth/callback?code=...&state=...`)
+        if (intent.action == Intent.ACTION_VIEW) {
+            val data = intent.data
+            if (data != null &&
+                data.scheme.equals("sh.mishmi.app", ignoreCase = true) &&
+                data.host.equals("auth", ignoreCase = true) &&
+                data.path == "/callback" &&
+                data.userInfo == null &&
+                data.port == -1 &&
+                !data.getQueryParameter("state").isNullOrBlank() &&
+                (!data.getQueryParameter("code").isNullOrBlank() ||
+                    !data.getQueryParameter("error").isNullOrBlank())
+            ) {
+                intent.data = null
+                intent.action = Intent.ACTION_MAIN
+                pendingOidcCallback.value = data.toString()
+                return
+            }
         }
 
         // External Android Share Sheet (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`)

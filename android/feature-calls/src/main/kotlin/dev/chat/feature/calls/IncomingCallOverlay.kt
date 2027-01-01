@@ -1,7 +1,13 @@
 package dev.chat.feature.calls
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,15 +33,20 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.TactileFeedback
+import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tactileClickable
 
 private val RingStageTop = Color(0xFF211C18)
@@ -90,27 +101,65 @@ fun IncomingCallOverlay(
 
         Spacer(Modifier.weight(1f))
 
-        Box(
-            modifier = Modifier
-                .size(146.dp)
-                .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.06f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            TactileAvatar(
-                seedKey = incoming.roomId,
-                displayName = incoming.callerName,
-                size = 118.dp,
+        val reduced = rememberReducedMotion()
+        val pulseState: State<Float>? = if (reduced) {
+            null
+        } else {
+            val transition = rememberInfiniteTransition(label = "incoming_call_ring_halo")
+            transition.animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(1_600, easing = ChatMotion.EaseOutQuint),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "incoming_call_ring_progress",
             )
         }
 
-        Spacer(Modifier.height(22.dp))
+        Box(
+            modifier = Modifier.size(176.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (pulseState != null) {
+                Box(
+                    modifier = Modifier
+                        .size(132.dp)
+                        .graphicsLayer {
+                            val progress = pulseState.value
+                            val scale = 1f + 0.34f * progress
+                            scaleX = scale
+                            scaleY = scale
+                            alpha = (1f - progress) * 0.40f
+                        }
+                        .clip(CircleShape)
+                        .border(1.5.dp, RingSageBright, CircleShape),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(144.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.06f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                TactileAvatar(
+                    seedKey = incoming.roomId,
+                    displayName = incoming.callerName,
+                    size = 118.dp,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(18.dp))
 
         Text(
             text = incoming.callerName,
             color = RingWarmWhite,
             style = MaterialTheme.typography.headlineLarge,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
         Spacer(Modifier.height(6.dp))
         Text(

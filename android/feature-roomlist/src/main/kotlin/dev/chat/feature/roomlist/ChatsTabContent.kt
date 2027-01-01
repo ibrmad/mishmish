@@ -1,7 +1,9 @@
 package dev.chat.feature.roomlist
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -26,6 +28,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -45,6 +48,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -70,16 +74,17 @@ import com.adamglin.phosphoricons.fill.PushPin
 import com.adamglin.phosphoricons.regular.ChatCircleText
 import com.adamglin.phosphoricons.regular.MagnifyingGlass
 import dev.chat.core.design.components.CapsuleTabOption
+import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.FocusLiftWell
 import dev.chat.core.design.components.IconMedallion
 import dev.chat.core.design.components.LiquidCapsuleTabs
 import dev.chat.core.design.components.SyncStatusBanner
 import dev.chat.core.design.components.TactileAvatar
-import dev.chat.core.design.components.TactileCard
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.TypingIndicatorLabel
 import dev.chat.core.design.components.chatSharedBounds
 import dev.chat.core.design.components.chatSharedElement
+import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -115,10 +120,16 @@ internal fun ChatsDestinationContent(
     val palette = LocalChatPalette.current
     val pagerState = rememberPagerState(pageCount = { folders.size.coerceAtLeast(1) })
     val scope = rememberCoroutineScope()
+    LaunchedEffect(folders.size) {
+        val maxPage = (folders.size - 1).coerceAtLeast(0)
+        if (pagerState.currentPage > maxPage) {
+            pagerState.scrollToPage(maxPage)
+        }
+    }
     var quickActionRoom by remember { mutableStateOf<RoomSummaryUi?>(null) }
     val activeCallRooms = remember(allRooms) { allRooms.filter { it.activeCallParticipants > 0 } }
     val capsuleOptions = remember(folders) {
-        folders.map { CapsuleTabOption(it.title, it.unreadCount) }
+        folders.map { CapsuleTabOption(it.title, it.unreadCount, id = it.id.toString()) }
     }
     val totalUnread = remember(allRooms) { allRooms.sumOf { if (it.isMuted) 0 else it.unreadCount } }
     val headerAddBg = if (palette.isDark) Color(0xFFFAF7F2) else Color(0xFF241F1C)
@@ -129,11 +140,11 @@ internal fun ChatsDestinationContent(
             .fillMaxSize()
             .statusBarsPadding(),
     ) {
-        // Clean, Playful Header with top-right + compose action button
+        // Clean, Playful Header with top-right + compose action button aligned to the 16dp grid
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 8.dp),
+                .padding(start = 20.dp, end = 13.dp, top = 14.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -228,17 +239,20 @@ internal fun ChatsDestinationContent(
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
         )
 
-        // Airy Compact Filter Chips (zero heavy outer tray)
+        // Airy Compact Filter Chips scrolling edge-to-edge without hard clipping
         LiquidCapsuleTabs(
             options = capsuleOptions,
             selectedIndex = pagerState.currentPage,
             onSelect = { index -> scope.launch { pagerState.animateScrollToPage(index) } },
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            modifier = Modifier.padding(vertical = 2.dp),
         )
 
-        // Swipeable Folder Pages
+        // Swipeable Full-Bleed Folder Pages (true LazyColumn virtualization + smooth item placement)
+        val reduced = rememberReducedMotion()
         HorizontalPager(
             state = pagerState,
+            key = { page -> folders.getOrNull(page)?.id?.toString() ?: page },
             modifier = Modifier.weight(1f),
         ) { page ->
             val folder = folders.getOrNull(page) ?: return@HorizontalPager
@@ -248,50 +262,60 @@ internal fun ChatsDestinationContent(
 
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 112.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(top = 4.dp, bottom = 116.dp),
             ) {
                 if (activeCallRooms.isNotEmpty() && searchQuery.isBlank()) {
                     item(key = "active_call_banner") {
                         val callRoom = activeCallRooms.first()
-                        ActiveCallHighlightCard(
+                        ActiveCallHighlightBanner(
                             room = callRoom,
                             onJoin = { onJoinActiveCall(callRoom) },
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                         )
                     }
                 }
 
                 if (filteredRooms.isEmpty() && globalSearchHits.isEmpty()) {
-                    item(key = "empty_folder_${folder.title}") {
-                        EmptyChatsCard(
+                    item(key = "empty_folder_${folder.id}") {
+                        EmptyChatsState(
                             isSearching = searchQuery.isNotBlank(),
-                            folderTitle = folder.title,
+                            isUnreadFolder = folder.id == FolderId.Unread,
+                            onNewChat = onNewChat,
+                            onClearSearch = { onSearchQueryChange("") },
                         )
                     }
                 } else {
-                    if (filteredRooms.isNotEmpty()) {
-                        item(key = "grouped_rooms_${folder.title}") {
-                            TactileCard(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(20.dp),
-                                borderColor = palette.cardBorder.copy(alpha = 0.8f),
-                            ) {
-                                filteredRooms.forEachIndexed { index, room ->
-                                    RoomRowItem(
-                                        room = room,
-                                        typingNames = typingByRoom[room.roomId].orEmpty(),
-                                        onClick = { onRoomClick(room) },
-                                        onLongPress = { if (!room.isInvited) quickActionRoom = room },
-                                        onJoinCall = { onJoinActiveCall(room) },
+                    itemsIndexed(
+                        items = filteredRooms,
+                        key = { _, room -> room.roomId },
+                        contentType = { _, _ -> "room_row" },
+                    ) { index, room ->
+                        Column(
+                            modifier = if (reduced) {
+                                Modifier.fillMaxWidth()
+                            } else {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .animateItem(
+                                        fadeInSpec = tween(180, easing = ChatMotion.EaseOutQuint),
+                                        placementSpec = spring(dampingRatio = 0.86f, stiffness = 500f),
+                                        fadeOutSpec = tween(140),
                                     )
-                                    if (index < filteredRooms.lastIndex) {
-                                        HorizontalDivider(
-                                            color = palette.divider,
-                                            thickness = 1.dp,
-                                            modifier = Modifier.padding(start = 80.dp, end = 16.dp),
-                                        )
-                                    }
-                                }
+                            },
+                        ) {
+                            RoomRowItem(
+                                room = room,
+                                typingNames = typingByRoom[room.roomId].orEmpty(),
+                                onClick = { onRoomClick(room) },
+                                onLongPress = { if (!room.isInvited) quickActionRoom = room },
+                                onJoinCall = { onJoinActiveCall(room) },
+                            )
+                            if (index < filteredRooms.lastIndex) {
+                                HorizontalDivider(
+                                    color = palette.divider.copy(alpha = 0.72f),
+                                    thickness = 0.5.dp,
+                                    modifier = Modifier.padding(start = 86.dp, end = 18.dp),
+                                )
                             }
                         }
                     }
@@ -302,26 +326,25 @@ internal fun ChatsDestinationContent(
                                 text = "Messages (${globalSearchHits.size})",
                                 style = MaterialTheme.typography.labelLarge.tabular(),
                                 color = palette.secondaryText,
-                                modifier = Modifier.padding(start = 6.dp, top = 4.dp),
+                                modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 4.dp),
                             )
                         }
-                        item(key = "global_message_hits_card") {
-                            TactileCard(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(22.dp),
-                            ) {
-                                globalSearchHits.forEachIndexed { idx, hit ->
-                                    MessageSearchHitRow(
-                                        hit = hit,
-                                        onClick = { onSearchHitClick(hit) },
+                        itemsIndexed(
+                            items = globalSearchHits,
+                            key = { idx, hit -> "hit_${idx}_${hit.roomId}_${hit.eventId}" },
+                            contentType = { _, _ -> "search_hit" },
+                        ) { idx, hit ->
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                MessageSearchHitRow(
+                                    hit = hit,
+                                    onClick = { onSearchHitClick(hit) },
+                                )
+                                if (idx < globalSearchHits.lastIndex) {
+                                    HorizontalDivider(
+                                        color = palette.divider.copy(alpha = 0.72f),
+                                        thickness = 0.5.dp,
+                                        modifier = Modifier.padding(horizontal = 18.dp),
                                     )
-                                    if (idx < globalSearchHits.lastIndex) {
-                                        HorizontalDivider(
-                                            color = palette.divider,
-                                            thickness = 1.dp,
-                                            modifier = Modifier.padding(start = 16.dp, end = 16.dp),
-                                        )
-                                    }
                                 }
                             }
                         }
@@ -367,6 +390,9 @@ private fun SearchPillField(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalChatPalette.current
+    val reduced = rememberReducedMotion()
+    val latestQuery by rememberUpdatedState(query)
+    val latestOnQueryChange by rememberUpdatedState(onQueryChange)
     val textFieldState = rememberTextFieldState(initialText = query)
     LaunchedEffect(query) {
         if (textFieldState.text.toString() != query) {
@@ -375,7 +401,7 @@ private fun SearchPillField(
     }
     LaunchedEffect(textFieldState) {
         snapshotFlow { textFieldState.text.toString() }.collect { current ->
-            if (current != query) onQueryChange(current)
+            if (current != latestQuery) latestOnQueryChange(current)
         }
     }
     val interactionSource = remember { MutableInteractionSource() }
@@ -383,53 +409,58 @@ private fun SearchPillField(
 
     FocusLiftWell(
         focused = isFocused,
-        shape = RoundedCornerShape(20.dp),
-        restingColor = palette.cardSurface,
+        shape = CircleShape,
+        restingColor = palette.subtleSurface,
         focusedColor = palette.cardSurface,
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 50.dp),
+            .height(48.dp),
     ) {
         Row(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                .fillMaxSize()
+                .padding(start = 16.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
                 imageVector = PhosphorIcons.Regular.MagnifyingGlass,
                 contentDescription = null,
                 tint = if (isFocused) palette.accentContent else palette.secondaryText,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(19.dp),
             )
             Spacer(Modifier.width(10.dp))
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(vertical = 12.dp),
-                contentAlignment = Alignment.CenterStart,
+            BasicTextField(
+                state = textFieldState,
+                lineLimits = TextFieldLineLimits.SingleLine,
+                interactionSource = interactionSource,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                    color = MaterialTheme.colorScheme.onSurface,
+                ),
+                cursorBrush = SolidColor(palette.accent),
+                modifier = Modifier.weight(1f),
+                decorator = { innerTextField ->
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (query.isEmpty()) {
+                            Text(
+                                text = "Search people or messages",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.secondaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        innerTextField()
+                    }
+                },
+            )
+            AnimatedVisibility(
+                visible = query.isNotEmpty(),
+                enter = if (reduced) fadeIn(tween(1)) else fadeIn(tween(140)) + scaleIn(initialScale = 0.8f),
+                exit = if (reduced) fadeOut(tween(1)) else fadeOut(tween(100)) + scaleOut(targetScale = 0.8f),
             ) {
-                if (query.isEmpty()) {
-                    Text(
-                        text = "Search people or messages",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.secondaryText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                BasicTextField(
-                    state = textFieldState,
-                    lineLimits = TextFieldLineLimits.SingleLine,
-                    interactionSource = interactionSource,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(
-                        color = MaterialTheme.colorScheme.onSurface,
-                    ),
-                    cursorBrush = SolidColor(palette.accent),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            if (query.isNotEmpty()) {
                 Box(
                     modifier = Modifier
                         .size(48.dp)
@@ -444,7 +475,7 @@ private fun SearchPillField(
                         imageVector = PhosphorIcons.Bold.X,
                         contentDescription = "Clear search",
                         tint = palette.secondaryText,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(15.dp),
                     )
                 }
             }
@@ -453,19 +484,21 @@ private fun SearchPillField(
 }
 
 @Composable
-private fun ActiveCallHighlightCard(
+private fun ActiveCallHighlightBanner(
     room: RoomSummaryUi,
     onJoin: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val palette = LocalChatPalette.current
-    TactileCard(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = palette.onlineSoft,
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -476,9 +509,10 @@ private fun ActiveCallHighlightCard(
                 IconMedallion(
                     icon = PhosphorIcons.Fill.Phone,
                     contentDescription = null,
-                    tint = palette.onlineGreen,
-                    containerColor = palette.onlineSoft,
-                    visualSize = 44.dp,
+                    tint = Color.White,
+                    containerColor = palette.onlineGreen,
+                    visualSize = 40.dp,
+                    iconSize = 18.dp,
                 )
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -492,7 +526,8 @@ private fun ActiveCallHighlightCard(
                     Text(
                         text = "${room.activeCallParticipants} active · Live call",
                         style = MaterialTheme.typography.bodySmall.tabular(),
-                        color = palette.secondaryText,
+                        color = palette.onlineGreen,
+                        fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -509,7 +544,7 @@ private fun ActiveCallHighlightCard(
                         feedback = TactileFeedback.Confirm,
                         pressedScale = 0.94f,
                     )
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                    .padding(horizontal = 18.dp, vertical = 12.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -531,34 +566,26 @@ private fun RoomRowItem(
     onJoinCall: () -> Unit,
 ) {
     val palette = LocalChatPalette.current
-    val hasUnread = room.unreadCount > 0 && !room.isMuted
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .then(
-                if (hasUnread) {
-                    Modifier.background(palette.accentSoft.copy(alpha = if (palette.isDark) 0.24f else 0.36f))
-                } else {
-                    Modifier
-                },
-            )
             .tactileClickable(
                 onClick = onClick,
                 pressedScale = 0.985f,
                 onLongClick = if (!room.isInvited) onLongPress else null,
             )
-            .padding(horizontal = 15.dp, vertical = 13.dp),
+            .padding(horizontal = 18.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         TactileAvatar(
             seedKey = room.roomId,
             displayName = room.displayName,
             avatarModel = matrixAvatarRequest(room.avatarMxc),
-            size = 52.dp,
+            size = 54.dp,
             modifier = Modifier.chatSharedElement("room_avatar_${room.roomId}"),
         )
 
-        Spacer(Modifier.width(13.dp))
+        Spacer(Modifier.width(14.dp))
 
         Column(modifier = Modifier.weight(1f)) {
             Row(
@@ -614,31 +641,38 @@ private fun RoomRowItem(
                 }
 
                 if (room.activeCallParticipants > 0) {
-                    Surface(
-                        color = palette.onlineSoft,
-                        shape = CircleShape,
-                        modifier = Modifier.tactileClickable(
-                            onClick = onJoinCall,
-                            pressedScale = 0.94f,
-                        ),
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .widthIn(min = 48.dp)
+                            .tactileClickable(
+                                onClick = onJoinCall,
+                                pressedScale = 0.94f,
+                            ),
+                        contentAlignment = Alignment.CenterEnd,
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        Surface(
+                            color = palette.onlineSoft,
+                            shape = CircleShape,
                         ) {
-                            Icon(
-                                imageVector = PhosphorIcons.Fill.Phone,
-                                contentDescription = "Join active call",
-                                tint = palette.onlineGreen,
-                                modifier = Modifier.size(12.dp),
-                            )
-                            Text(
-                                text = room.activeCallParticipants.toString(),
-                                style = MaterialTheme.typography.labelSmall.tabular(),
-                                fontWeight = FontWeight.Bold,
-                                color = palette.onlineGreen,
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = PhosphorIcons.Fill.Phone,
+                                    contentDescription = "Join active call",
+                                    tint = palette.onlineGreen,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = room.activeCallParticipants.toString(),
+                                    style = MaterialTheme.typography.labelSmall.tabular(),
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.onlineGreen,
+                                )
+                            }
                         }
                     }
                 }
@@ -677,13 +711,18 @@ private fun RoomRowItem(
                 }
 
                 if (room.unreadCount > 0) {
+                    val badgeReduced = rememberReducedMotion()
                     AnimatedContent(
                         targetState = room.unreadCount,
                         transitionSpec = {
-                            (scaleIn(
-                                initialScale = 0.78f,
-                                animationSpec = spring(dampingRatio = 0.80f, stiffness = 560f),
-                            ) + fadeIn()) togetherWith (scaleOut(targetScale = 0.78f) + fadeOut())
+                            if (badgeReduced) {
+                                fadeIn(tween(1)) togetherWith fadeOut(tween(1))
+                            } else {
+                                (scaleIn(
+                                    initialScale = 0.78f,
+                                    animationSpec = spring(dampingRatio = 0.80f, stiffness = 560f),
+                                ) + fadeIn()) togetherWith (scaleOut(targetScale = 0.78f) + fadeOut())
+                            }
                         },
                         label = "unread_badge_count",
                     ) { count ->
@@ -711,49 +750,68 @@ private fun RoomRowItem(
 }
 
 @Composable
-private fun EmptyChatsCard(
+private fun EmptyChatsState(
     isSearching: Boolean,
-    folderTitle: String,
+    isUnreadFolder: Boolean,
+    onNewChat: () -> Unit,
+    onClearSearch: () -> Unit,
 ) {
     val palette = LocalChatPalette.current
-    TactileCard(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 32.dp, vertical = 64.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            IconMedallion(
-                icon = if (isSearching) PhosphorIcons.Regular.MagnifyingGlass else PhosphorIcons.Regular.ChatCircleText,
-                contentDescription = null,
-                tint = palette.accentContent,
-                containerColor = palette.accentSoft,
-                visualSize = 54.dp,
-                iconSize = 24.dp,
-            )
-            Spacer(Modifier.height(14.dp))
-            Text(
-                text = when {
-                    isSearching -> "No matching conversations"
-                    folderTitle == "Unread" -> "All caught up"
-                    else -> "No conversations yet"
-                },
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = when {
-                    isSearching -> "Try another name or clear your search."
-                    folderTitle == "Unread" -> "No unread messages."
-                    else -> "Tap + above to start a chat."
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = palette.secondaryText,
-            )
+        IconMedallion(
+            icon = if (isSearching) PhosphorIcons.Regular.MagnifyingGlass else PhosphorIcons.Regular.ChatCircleText,
+            contentDescription = null,
+            tint = palette.accentContent,
+            containerColor = palette.accentSoft,
+            visualSize = 56.dp,
+            iconSize = 24.dp,
+        )
+        Spacer(Modifier.height(16.dp))
+        Text(
+            text = when {
+                isSearching -> "No matching conversations"
+                isUnreadFolder -> "All caught up"
+                else -> "No conversations yet"
+            },
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = when {
+                isSearching -> "Try another name or clear your search."
+                isUnreadFolder -> "No unread messages right now."
+                else -> "Start a direct chat or create a group."
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = palette.secondaryText,
+        )
+        if (isSearching || !isUnreadFolder) {
+            Spacer(Modifier.height(20.dp))
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(CircleShape)
+                    .background(if (isSearching) palette.subtleSurface else palette.accent)
+                    .tactileClickable(
+                        onClick = if (isSearching) onClearSearch else onNewChat,
+                        feedback = TactileFeedback.Confirm,
+                        pressedScale = 0.94f,
+                    )
+                    .padding(horizontal = 24.dp, vertical = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (isSearching) "Clear search" else "Start a chat",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (isSearching) MaterialTheme.colorScheme.onSurface else Color.White,
+                )
+            }
         }
     }
 }

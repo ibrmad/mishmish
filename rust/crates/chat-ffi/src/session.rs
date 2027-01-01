@@ -1,16 +1,20 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use chat_core::matrix::LiveMatrixSession;
+use chat_core::matrix::{
+    LiveMatrixSession, PendingOidcLogin, download_gif_to_file, search_gifs,
+};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::listeners::{
     FfiCallKeyListener, FfiCallSignalListener, FfiNotificationListener, FfiRoomListListener,
-    FfiSubscription, FfiSyncStateListener, FfiTimelineListener, FfiTypingListener,
-    FfiVerificationListener,
+    FfiSessionChangeListener, FfiSubscription, FfiSyncStateListener, FfiTimelineListener,
+    FfiTypingListener, FfiVerificationListener,
 };
 use crate::types::{
-    FfiChatError, FfiDirectoryUser, FfiHomeserverInfo, FfiLiveKitJoinInfo, FfiOwnProfile,
-    FfiPushNotification, FfiRoomDetails, FfiRoomSummary, FfiSearchHit, FfiTimelineRow,
+    FfiChatError, FfiDirectoryUser, FfiGifSearchItem, FfiHomeserverInfo, FfiLiveKitJoinInfo,
+    FfiOwnProfile, FfiPushNotification, FfiRoomDetails, FfiRoomSummary, FfiSearchHit,
+    FfiSpaceSummary, FfiStickerPack, FfiTimelineRow,
 };
 
 /// Live authenticated Matrix 2.0 session exported across `UniFFI` to Kotlin & Swift.
@@ -82,6 +86,22 @@ impl FfiMatrixSession {
 
     pub fn export_session_json(&self) -> Result<String, FfiChatError> {
         self.inner.export_session_json().map_err(Into::into)
+    }
+
+    pub fn subscribe_session_changes(
+        &self,
+        listener: Arc<dyn FfiSessionChangeListener>,
+    ) -> Arc<FfiSubscription> {
+        let handle = self
+            .inner
+            .subscribe_session_changes(move |updated_json, invalidated| {
+                if invalidated {
+                    listener.on_session_invalidated();
+                } else if let Some(json) = updated_json {
+                    listener.on_tokens_refreshed(json);
+                }
+            });
+        FfiSubscription::new(handle)
     }
 
     pub fn start_background_sync(&self) -> Result<(), FfiChatError> {
@@ -317,6 +337,13 @@ impl FfiMatrixSession {
             .map_err(Into::into)
     }
 
+    pub async fn set_room_muted(&self, room_id: String, muted: bool) -> Result<(), FfiChatError> {
+        self.inner
+            .set_room_muted(&room_id, muted)
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn kick_member(
         &self,
         room_id: String,
@@ -365,9 +392,10 @@ impl FfiMatrixSession {
     }
 
     pub fn subscribe_room_list(&self, listener: Arc<dyn FfiRoomListListener>) -> Arc<FfiSubscription> {
-        let handle = self.inner.subscribe_room_list(move |rooms| {
-            let mapped: Vec<FfiRoomSummary> = rooms.into_iter().map(Into::into).collect();
-            listener.on_rooms_updated(mapped);
+        let handle = self.inner.subscribe_room_list(move |rooms, spaces| {
+            let mapped_rooms: Vec<FfiRoomSummary> = rooms.into_iter().map(Into::into).collect();
+            let mapped_spaces: Vec<FfiSpaceSummary> = spaces.into_iter().map(Into::into).collect();
+            listener.on_rooms_updated(mapped_rooms, mapped_spaces);
         });
         FfiSubscription::new(handle)
     }
@@ -397,6 +425,11 @@ impl FfiMatrixSession {
     pub async fn snapshot_rooms(&self) -> Result<Vec<FfiRoomSummary>, FfiChatError> {
         let rooms = self.inner.snapshot_rooms().await?;
         Ok(rooms.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn snapshot_spaces(&self) -> Result<Vec<FfiSpaceSummary>, FfiChatError> {
+        let spaces = self.inner.snapshot_spaces().await?;
+        Ok(spaces.into_iter().map(Into::into).collect())
     }
 
     pub async fn load_timeline(
@@ -569,6 +602,11 @@ impl FfiMatrixSession {
             .map_err(Into::into)
     }
 
+    pub async fn list_matrix_sticker_packs(&self) -> Result<Vec<FfiStickerPack>, FfiChatError> {
+        let packs = self.inner.list_matrix_sticker_packs().await?;
+        Ok(packs.into_iter().map(Into::into).collect())
+    }
+
     pub async fn fetch_livekit_join_info(
         &self,
         room_id: String,
@@ -732,4 +770,94 @@ pub async fn ffi_discover_homeserver(raw_server: String) -> Result<FfiHomeserver
         .await
         .map(Into::into)
         .map_err(Into::into)
+}
+
+/// Active OIDC (`MSC3861`) browser authorization flow handle held across the browser redirect.
+#[derive(Debug, uniffi::Object)]
+pub struct FfiPendingOidcLogin {
+    auth_url: String,
+    inner: AsyncMutex<Option<PendingOidcLogin>>,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl FfiPendingOidcLogin {
+    pub fn auth_url(&self) -> String {
+        self.auth_url.clone()
+    }
+
+    pub async fn matches_callback(&self, callback_url: String) -> bool {
+        self.inner
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|pending| pending.matches_callback(&callback_url))
+    }
+
+    pub async fn finish(&self, callback_url: String) -> Result<Arc<FfiMatrixSession>, FfiChatError> {
+        let mut guard = self.inner.lock().await;
+        let Some(ref pending_ref) = *guard else {
+            return Err(FfiChatError::Core {
+                reason: "Sign-in flow already completed or cancelled".to_string(),
+            });
+        };
+        // Reject mismatched/spoofed callbacks BEFORE consuming the active flow
+        if !pending_ref.matches_callback(&callback_url) {
+            return Err(FfiChatError::Core {
+                reason: "Sign-in callback did not match active session".to_string(),
+            });
+        }
+        let pending = guard.take().ok_or_else(|| FfiChatError::Core {
+            reason: "Sign-in flow already completed or cancelled".to_string(),
+        })?;
+        drop(guard);
+        let session = pending.finish(&callback_url).await?;
+        Ok(Arc::new(FfiMatrixSession { inner: session }))
+    }
+
+    pub async fn abort(&self) {
+        if let Some(pending) = self.inner.lock().await.take() {
+            pending.abort().await;
+        }
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn ffi_start_oidc_login(
+    homeserver_url: String,
+    redirect_uri: String,
+    data_dir: String,
+    passphrase: Option<String>,
+) -> Result<Arc<FfiPendingOidcLogin>, FfiChatError> {
+    let pending = PendingOidcLogin::start(
+        &homeserver_url,
+        &redirect_uri,
+        Path::new(&data_dir),
+        passphrase.as_deref(),
+    )
+    .await?;
+    let auth_url = pending.auth_url().to_string();
+    Ok(Arc::new(FfiPendingOidcLogin {
+        auth_url,
+        inner: AsyncMutex::new(Some(pending)),
+    }))
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn ffi_search_gifs(
+    endpoint_url: String,
+    api_key: String,
+    query: String,
+    limit: u32,
+) -> Result<Vec<FfiGifSearchItem>, FfiChatError> {
+    let items = search_gifs(&endpoint_url, &api_key, &query, limit).await?;
+    Ok(items.into_iter().map(Into::into).collect())
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn ffi_download_gif_file(
+    gif_url: String,
+    dest_dir: String,
+) -> Result<String, FfiChatError> {
+    let path = download_gif_to_file(&gif_url, Path::new(&dest_dir)).await?;
+    Ok(path.to_string_lossy().to_string())
 }

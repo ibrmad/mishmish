@@ -1,8 +1,12 @@
 package dev.chat.app.navigation
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -12,8 +16,8 @@ import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.runtime.CompositionLocalProvider
 import dev.chat.app.BuildConfig
@@ -22,24 +26,31 @@ import dev.chat.app.notifications.UnifiedPushController
 import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.LocalAnimatedVisibilityScope
 import dev.chat.core.design.components.LocalSharedTransitionScope
+import dev.chat.core.design.components.rememberReducedMotion
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import dev.chat.core.design.components.BlurBehindWindow
 import dev.chat.core.design.components.FloatingDockHeight
 import dev.chat.core.design.components.GlassSnackbarHost
 import dev.chat.core.design.theme.LocalChatPalette
@@ -106,6 +117,8 @@ fun ChatAppNavigation(
     onConsumeDeepLinkCall: () -> Unit = {},
     sharedContent: SharedContentIntent? = null,
     onConsumeSharedContent: () -> Unit = {},
+    oidcCallbackUrl: String? = null,
+    onConsumeOidcCallback: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -212,6 +225,12 @@ fun ChatAppNavigation(
         fallbackActiveRoom = selected
         highlightEventId = null
         activeRoomId = selected.roomId
+    }
+
+    LaunchedEffect(oidcCallbackUrl) {
+        val callback = oidcCallbackUrl ?: return@LaunchedEffect
+        onConsumeOidcCallback()
+        repository.finishOidcLogin(callback)
     }
 
     var wasLiveSession by remember { mutableStateOf(false) }
@@ -462,6 +481,33 @@ fun ChatAppNavigation(
                     onRegister = { url, user, pass, inviteCode ->
                         repository.registerWithToken(url, user, pass, inviteCode)
                     },
+                    onStartOidcLogin = { url ->
+                        val res = repository.startOidcLogin(url)
+                        res.mapCatching { authUrl ->
+                            val parsed = Uri.parse(authUrl)
+                            val scheme = parsed.scheme?.lowercase()
+                            val isAllowed = scheme == "https" ||
+                                (BuildConfig.DEBUG && scheme == "http" && parsed.host in setOf("127.0.0.1", "localhost"))
+                            if (!isAllowed || parsed.host.isNullOrBlank()) {
+                                repository.cancelPendingOidcLogin()
+                                error("Unsupported sign-in address")
+                            }
+                            val browserIntent = Intent(Intent.ACTION_VIEW, parsed).apply {
+                                addCategory(Intent.CATEGORY_BROWSABLE)
+                                // Hint Chrome/Firefox/Brave to open as an in-app Custom Tab
+                                val customTabsExtras = Bundle().apply {
+                                    putBinder("android.support.customtabs.extra.SESSION", null as IBinder?)
+                                }
+                                putExtras(customTabsExtras)
+                            }
+                            try {
+                                context.startActivity(browserIntent)
+                            } catch (_: Exception) {
+                                repository.cancelPendingOidcLogin()
+                                error("No browser app found to complete sign-in")
+                            }
+                        }
+                    },
                     onContinueOfflineDemo = repository::enterOfflineDemo,
                 )
             }
@@ -543,38 +589,33 @@ fun ChatAppNavigation(
                             }
                         }
                     } else {
+                        val reduced = rememberReducedMotion()
                         @OptIn(ExperimentalSharedTransitionApi::class)
                         SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
                             CompositionLocalProvider(LocalSharedTransitionScope provides this) {
                                 AnimatedContent(
                                     targetState = activeRoomId,
                                     transitionSpec = {
-                                        if (targetState != null) {
-                                            // Fluid zoom-reveal while avatar + name fly smoothly into the header
-                                            (fadeIn(tween(260, easing = ChatMotion.EaseOutQuint)) +
-                                                scaleIn(
-                                                    initialScale = 0.96f,
-                                                    animationSpec = tween(320, easing = ChatMotion.EaseOutQuint),
-                                                ))
+                                        if (reduced) {
+                                            fadeIn(tween(1)) togetherWith fadeOut(tween(1))
+                                        } else if (targetState != null) {
+                                            // Crisp directional push with subtle parallax recoil + hero avatar flight
+                                            (slideInHorizontally(
+                                                animationSpec = tween(280, easing = ChatMotion.EaseOutQuint),
+                                            ) { it / 4 } + fadeIn(tween(220, easing = ChatMotion.EaseOutQuint)))
                                                 .togetherWith(
-                                                    fadeOut(tween(200)) +
-                                                        scaleOut(
-                                                            targetScale = 0.95f,
-                                                            animationSpec = tween(260, easing = ChatMotion.EaseOutQuint),
-                                                        ),
+                                                    slideOutHorizontally(
+                                                        animationSpec = tween(260, easing = ChatMotion.EaseOutQuint),
+                                                    ) { -it / 10 } + fadeOut(tween(180)),
                                                 )
                                         } else {
-                                            (fadeIn(tween(240, easing = ChatMotion.EaseOutQuint)) +
-                                                scaleIn(
-                                                    initialScale = 0.96f,
-                                                    animationSpec = tween(280, easing = ChatMotion.EaseOutQuint),
-                                                ))
+                                            (slideInHorizontally(
+                                                animationSpec = tween(260, easing = ChatMotion.EaseOutQuint),
+                                            ) { -it / 10 } + fadeIn(tween(200, easing = ChatMotion.EaseOutQuint)))
                                                 .togetherWith(
-                                                    fadeOut(tween(180)) +
-                                                        scaleOut(
-                                                            targetScale = 0.96f,
-                                                            animationSpec = tween(240, easing = ChatMotion.EaseOutQuint),
-                                                        ),
+                                                    slideOutHorizontally(
+                                                        animationSpec = tween(240, easing = ChatMotion.EaseOutQuint),
+                                                    ) { it / 4 } + fadeOut(tween(160)),
                                                 )
                                         }
                                     },
@@ -631,15 +672,31 @@ fun ChatAppNavigation(
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .imePadding()
-                .padding(bottom = if (activeRoomId == null) FloatingDockHeight + 18.dp else 8.dp),
+                .padding(bottom = if (activeRoomId == null) FloatingDockHeight + 18.dp else 68.dp),
         )
 
         val inviteToConfirm = pendingInviteRoom
         if (inviteToConfirm != null && authState is AuthState.Live) {
+            val dialogPalette = LocalChatPalette.current
             AlertDialog(
                 onDismissRequest = { pendingInviteRoom = null },
-                title = { Text("Join ${inviteToConfirm.displayName}?") },
-                text = { Text("Accept this invitation to join the chat and start receiving messages.") },
+                containerColor = dialogPalette.cardSurface,
+                shape = RoundedCornerShape(26.dp),
+                title = {
+                    BlurBehindWindow()
+                    Text(
+                        text = "Join ${inviteToConfirm.displayName}?",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                },
+                text = {
+                    Text(
+                        text = "Accept this invitation to join the chat and start receiving messages.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = dialogPalette.secondaryText,
+                    )
+                },
                 confirmButton = {
                     Button(
                         onClick = {
@@ -651,13 +708,26 @@ fun ChatAppNavigation(
                                 activeRoomId = target.roomId
                             }
                         },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = dialogPalette.accent,
+                            contentColor = Color.White,
+                        ),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        Text("Join")
+                        Text("Join", style = MaterialTheme.typography.labelLarge)
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { pendingInviteRoom = null }) {
-                        Text("Cancel")
+                    TextButton(
+                        onClick = { pendingInviteRoom = null },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = "Cancel",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = dialogPalette.secondaryText,
+                        )
                     }
                 },
             )

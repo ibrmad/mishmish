@@ -117,6 +117,10 @@ fun HeroMediaViewer(
             isThumbnail = false,
         )
     }
+    val imageModel = rememberAnimatedImageRequest(
+        data = request,
+        reducedMotion = reduced,
+    )
 
     val dragFraction = (abs(dragOffsetY.value) / (dismissThresholdPx * 2.2f)).coerceIn(0f, 1f)
     val backdropAlpha = (0.96f * entrance.value * (1f - dragFraction * 0.72f)).coerceIn(0f, 1f)
@@ -185,7 +189,7 @@ fun HeroMediaViewer(
             contentAlignment = Alignment.Center,
         ) {
             AsyncImage(
-                model = request,
+                model = imageModel,
                 contentDescription = "Photo from ${photo.senderName}",
                 contentScale = ContentScale.Fit,
                 modifier = Modifier

@@ -57,6 +57,9 @@ import com.adamglin.phosphoricons.Fill
 import com.adamglin.phosphoricons.bold.X
 import com.adamglin.phosphoricons.fill.PaperPlaneTilt
 import com.adamglin.phosphoricons.fill.Play
+import dev.chat.core.design.components.BlurBehindWindow
+import dev.chat.core.design.components.MishmishSheetDragHandle
+import dev.chat.core.design.components.MishmishSheetShape
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
@@ -84,7 +87,11 @@ internal fun MediaSendPreviewSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = palette.cardSurface,
+        shape = MishmishSheetShape,
+        dragHandle = { MishmishSheetDragHandle() },
+        scrimColor = Color.Black.copy(alpha = 0.14f),
     ) {
+        BlurBehindWindow()
         Column(
             modifier = Modifier
                 .fillMaxWidth()

@@ -25,6 +25,7 @@ import com.adamglin.phosphoricons.bold.ArrowBendUpLeft
 import com.adamglin.phosphoricons.bold.ArrowBendUpRight
 import com.adamglin.phosphoricons.regular.Copy
 import com.adamglin.phosphoricons.regular.PencilSimple
+import com.adamglin.phosphoricons.regular.Star
 import com.adamglin.phosphoricons.regular.Trash
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -47,10 +48,13 @@ import androidx.compose.ui.unit.sp
 import dev.chat.core.design.components.BlurBehindWindow
 import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.IconMedallion
+import dev.chat.core.design.components.MishmishSheetDragHandle
+import dev.chat.core.design.components.MishmishSheetShape
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
+import dev.chat.core.rust.model.MediaAlbumItemUi
 import dev.chat.core.rust.model.MessageContentUi
 import dev.chat.core.rust.model.TimelineRowUi
 
@@ -64,12 +68,19 @@ fun MessageActionSheet(
     onReact: (String) -> Unit,
     onReply: () -> Unit,
     onForward: () -> Unit = {},
+    onSaveSticker: ((MessageContentUi.Sticker) -> Unit)? = null,
+    onSaveGif: ((MediaAlbumItemUi) -> Unit)? = null,
     onCopy: (String) -> Unit,
     onEdit: (eventId: String, currentText: String) -> Unit,
     onDelete: (eventId: String) -> Unit,
 ) {
     val palette = LocalChatPalette.current
     val textContent = row.content as? MessageContentUi.Text
+    val stickerContent = row.content as? MessageContentUi.Sticker
+    val singleGifItem = (row.content as? MessageContentUi.MediaAlbum)
+        ?.items
+        ?.singleOrNull()
+        ?.takeIf { it.isGif && it.mxcUri.startsWith("mxc://") }
     val serverEventId = row.eventId?.takeIf { it.startsWith("$") }
     val canForward = textContent == null ||
         (textContent.plainBody.isNotBlank() &&
@@ -80,7 +91,8 @@ fun MessageActionSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = palette.canvasBackground,
-        shape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp),
+        shape = MishmishSheetShape,
+        dragHandle = { MishmishSheetDragHandle() },
         scrimColor = Color.Black.copy(alpha = 0.08f),
     ) {
         BlurBehindWindow()
@@ -177,6 +189,42 @@ fun MessageActionSheet(
                             label = "Forward",
                             onClick = {
                                 onForward()
+                                onDismiss()
+                            },
+                        )
+                    }
+
+                    if (stickerContent != null && onSaveSticker != null) {
+                        HorizontalDivider(
+                            color = palette.divider,
+                            thickness = 1.dp,
+                            modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                        )
+                        ActionSheetRow(
+                            icon = PhosphorIcons.Regular.Star,
+                            label = "Save sticker",
+                            tint = palette.accentContent,
+                            medallionBg = palette.accentSoft,
+                            onClick = {
+                                onSaveSticker(stickerContent)
+                                onDismiss()
+                            },
+                        )
+                    }
+
+                    if (singleGifItem != null && onSaveGif != null) {
+                        HorizontalDivider(
+                            color = palette.divider,
+                            thickness = 1.dp,
+                            modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                        )
+                        ActionSheetRow(
+                            icon = PhosphorIcons.Regular.Star,
+                            label = "Save GIF",
+                            tint = palette.accentContent,
+                            medallionBg = palette.accentSoft,
+                            onClick = {
+                                onSaveGif(singleGifItem)
                                 onDismiss()
                             },
                         )

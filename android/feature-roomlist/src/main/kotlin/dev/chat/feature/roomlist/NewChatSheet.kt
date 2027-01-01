@@ -2,6 +2,8 @@ package dev.chat.feature.roomlist
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,6 +11,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -40,6 +43,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -64,6 +68,8 @@ import dev.chat.core.design.components.CapsuleTabOption
 import dev.chat.core.design.components.FocusLiftWell
 import dev.chat.core.design.components.IconMedallion
 import dev.chat.core.design.components.LiquidCapsuleTabs
+import dev.chat.core.design.components.MishmishSheetDragHandle
+import dev.chat.core.design.components.MishmishSheetShape
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.TactileCard
 import dev.chat.core.design.components.TactileFeedback
@@ -126,7 +132,8 @@ internal fun NewChatBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = palette.canvasBackground,
-        shape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp),
+        shape = MishmishSheetShape,
+        dragHandle = { MishmishSheetDragHandle() },
         scrimColor = Color.Black.copy(alpha = 0.14f),
     ) {
         BlurBehindWindow()
@@ -185,7 +192,7 @@ internal fun NewChatBottomSheet(
                         color = palette.secondaryText,
                         modifier = Modifier.padding(start = 4.dp),
                     )
-                    TactileCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp)) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
                         directoryMatches.forEachIndexed { idx, user ->
                             DirectoryUserRow(
                                 user = user,
@@ -197,9 +204,9 @@ internal fun NewChatBottomSheet(
                             )
                             if (idx < directoryMatches.lastIndex) {
                                 HorizontalDivider(
-                                    color = palette.divider,
-                                    thickness = 1.dp,
-                                    modifier = Modifier.padding(start = 70.dp, end = 16.dp),
+                                    color = palette.divider.copy(alpha = 0.72f),
+                                    thickness = 0.5.dp,
+                                    modifier = Modifier.padding(start = 58.dp, end = 4.dp),
                                 )
                             }
                         }
@@ -268,9 +275,8 @@ internal fun NewChatBottomSheet(
                         if (candidate.startsWith("@") && candidate.contains(":") && candidate !in invitedMembers) {
                             Box(
                                 modifier = Modifier
-                                    .size(40.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
-                                    .background(palette.accent)
                                     .tactileClickable(
                                         onClick = {
                                             invitedMembers.add(candidate)
@@ -281,19 +287,27 @@ internal fun NewChatBottomSheet(
                                     ),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(
-                                    imageVector = PhosphorIcons.Bold.Plus,
-                                    contentDescription = "Add member",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.accent),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = PhosphorIcons.Bold.Plus,
+                                        contentDescription = "Add member",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                         }
                     },
                 )
 
                 if (memberMatches.isNotEmpty()) {
-                    TactileCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
                         memberMatches.take(4).forEachIndexed { idx, user ->
                             val alreadyAdded = user.userId in invitedMembers
                             DirectoryUserRow(
@@ -306,9 +320,9 @@ internal fun NewChatBottomSheet(
                             )
                             if (idx < memberMatches.take(4).lastIndex) {
                                 HorizontalDivider(
-                                    color = palette.divider,
-                                    thickness = 1.dp,
-                                    modifier = Modifier.padding(start = 70.dp, end = 16.dp),
+                                    color = palette.divider.copy(alpha = 0.72f),
+                                    thickness = 0.5.dp,
+                                    modifier = Modifier.padding(start = 58.dp, end = 4.dp),
                                 )
                             }
                         }
@@ -322,34 +336,38 @@ internal fun NewChatBottomSheet(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         invitedMembers.forEach { handle ->
-                            Surface(
-                                shape = CircleShape,
-                                color = palette.accentSoft,
-                                border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.35f)),
+                            Box(
                                 modifier = Modifier
-                                    .clip(CircleShape)
+                                    .heightIn(min = 48.dp)
                                     .tactileClickable(
                                         onClick = { invitedMembers.remove(handle) },
                                         pressedScale = 0.94f,
                                     ),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(start = 12.dp, end = 9.dp, top = 7.dp, bottom = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                Surface(
+                                    shape = CircleShape,
+                                    color = palette.accentSoft,
+                                    border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.35f)),
                                 ) {
-                                    Text(
-                                        text = handle,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = palette.accentContent,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Icon(
-                                        imageVector = PhosphorIcons.Bold.X,
-                                        contentDescription = "Remove $handle",
-                                        tint = palette.accentContent,
-                                        modifier = Modifier.size(13.dp),
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(start = 12.dp, end = 9.dp, top = 7.dp, bottom = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = handle,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.accentContent,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Icon(
+                                            imageVector = PhosphorIcons.Bold.X,
+                                            contentDescription = "Remove $handle",
+                                            tint = palette.accentContent,
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -453,8 +471,9 @@ private fun DirectoryUserRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
             .tactileClickable(onClick = onClick, pressedScale = 0.985f)
-            .padding(horizontal = 14.dp, vertical = 11.dp),
+            .padding(horizontal = 4.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         TactileAvatar(
@@ -504,65 +523,71 @@ private fun SheetTextField(
     trailingAction: @Composable (() -> Unit)? = null,
 ) {
     val palette = LocalChatPalette.current
+    val latestValue by rememberUpdatedState(value)
+    val latestOnValueChange by rememberUpdatedState(onValueChange)
     val state = rememberTextFieldState(initialText = value)
     LaunchedEffect(value) {
         if (state.text.toString() != value) state.setTextAndPlaceCursorAtEnd(value)
     }
     LaunchedEffect(state) {
         snapshotFlow { state.text.toString() }.collect { current ->
-            if (current != value) onValueChange(current)
+            if (current != latestValue) latestOnValueChange(current)
         }
     }
+    val interactionSource = remember { MutableInteractionSource() }
+    val isFocused by interactionSource.collectIsFocusedAsState()
 
     FocusLiftWell(
-        focused = value.isNotEmpty(),
+        focused = isFocused,
         shape = RoundedCornerShape(18.dp),
-        restingColor = palette.cardSurface,
+        restingColor = palette.subtleSurface,
         focusedColor = palette.cardSurface,
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 50.dp),
+            .height(50.dp),
     ) {
         Row(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 14.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                .fillMaxSize()
+                .padding(start = 14.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (leadingIcon != null) {
                 Icon(
                     imageVector = leadingIcon,
                     contentDescription = null,
-                    tint = palette.secondaryText,
+                    tint = if (isFocused) palette.accentContent else palette.secondaryText,
                     modifier = Modifier.size(19.dp),
                 )
                 Spacer(Modifier.width(10.dp))
             }
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(vertical = 10.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (value.isEmpty()) {
-                    Text(
-                        text = placeholder,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.secondaryText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                BasicTextField(
-                    state = state,
-                    lineLimits = TextFieldLineLimits.SingleLine,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(
-                        color = MaterialTheme.colorScheme.onSurface,
-                    ),
-                    cursorBrush = SolidColor(palette.accent),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+            BasicTextField(
+                state = state,
+                lineLimits = TextFieldLineLimits.SingleLine,
+                interactionSource = interactionSource,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                    color = MaterialTheme.colorScheme.onSurface,
+                ),
+                cursorBrush = SolidColor(palette.accent),
+                modifier = Modifier.weight(1f),
+                decorator = { innerTextField ->
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (value.isEmpty()) {
+                            Text(
+                                text = placeholder,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.secondaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        innerTextField()
+                    }
+                },
+            )
             trailingAction?.invoke()
         }
     }

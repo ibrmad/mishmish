@@ -55,6 +55,7 @@ import com.adamglin.phosphoricons.fill.Check
 import com.adamglin.phosphoricons.fill.Lock
 import com.adamglin.phosphoricons.regular.ArrowsClockwise
 import com.adamglin.phosphoricons.regular.Bell
+import com.adamglin.phosphoricons.regular.CaretRight
 import com.adamglin.phosphoricons.regular.Copy
 import com.adamglin.phosphoricons.regular.Info
 import com.adamglin.phosphoricons.regular.MagnifyingGlass
@@ -168,8 +169,8 @@ internal fun SettingsDestinationContent(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 132.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 132.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
             Text(
@@ -321,29 +322,35 @@ internal fun SettingsDestinationContent(
                         }
                     }
 
-                    Row(
+                    Surface(
+                        shape = CircleShape,
+                        color = palette.subtleSurface,
+                        border = BorderStroke(1.dp, palette.cardBorder.copy(alpha = 0.65f)),
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        ThemeMode.entries.forEach { mode ->
-                            val selected = mode == themeMode
-                            val activeBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
-                            val activeInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
-                            Surface(
-                                shape = CircleShape,
-                                color = if (selected) activeBg else palette.subtleSurface,
-                                border = if (selected) null else BorderStroke(1.dp, palette.cardBorder.copy(alpha = 0.7f)),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 42.dp)
-                                    .clip(CircleShape)
-                                    .tactileClickable(
-                                        onClick = { repository.setThemeMode(mode) },
-                                        feedback = TactileFeedback.Tap,
-                                        pressedScale = 0.94f,
-                                    ),
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            ThemeMode.entries.forEach { mode ->
+                                val selected = mode == themeMode
+                                val activeBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
+                                val activeInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .clip(CircleShape)
+                                        .background(if (selected) activeBg else Color.Transparent)
+                                        .tactileClickable(
+                                            onClick = { repository.setThemeMode(mode) },
+                                            feedback = TactileFeedback.Tap,
+                                            pressedScale = 0.95f,
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
                                     Text(
                                         text = mode.label,
                                         style = MaterialTheme.typography.labelMedium,
@@ -407,7 +414,7 @@ internal fun SettingsDestinationContent(
 
         // Privacy & Security Card (Device Verification + Key Backup + RAM Search)
         item {
-            SettingsSectionLabel("Privacy & Security")
+            SettingsSectionLabel("Privacy & security")
             Spacer(Modifier.height(6.dp))
             TactileCard(modifier = Modifier.fillMaxWidth()) {
                 val isDeviceVerified = deviceVerificationState == "Verified"
@@ -535,6 +542,7 @@ internal fun SettingsDestinationContent(
                     title = "Sign out",
                     titleColor = palette.destructive,
                     subtitle = "Removes your session and local keys from this phone",
+                    showChevron = false,
                     onClick = onRequestSignOut,
                 )
             }
@@ -609,7 +617,7 @@ private fun SettingsSectionLabel(text: String) {
         text = text,
         style = MaterialTheme.typography.labelLarge,
         color = palette.secondaryText,
-        modifier = Modifier.padding(horizontal = 6.dp),
+        modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 6.dp),
     )
 }
 
@@ -623,6 +631,7 @@ private fun SettingsRowItem(
     titleColor: Color = MaterialTheme.colorScheme.onSurface,
     trailingLabel: String? = null,
     trailingColor: Color = LocalChatPalette.current.secondaryText,
+    showChevron: Boolean = true,
     onClick: (() -> Unit)?,
 ) {
     val palette = LocalChatPalette.current
@@ -637,7 +646,7 @@ private fun SettingsRowItem(
                     Modifier
                 },
             )
-            .padding(horizontal = 14.dp, vertical = 11.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconMedallion(
@@ -675,6 +684,15 @@ private fun SettingsRowItem(
                 style = MaterialTheme.typography.labelMedium.tabular(),
                 fontWeight = FontWeight.SemiBold,
                 color = trailingColor,
+            )
+        }
+        if (onClick != null && showChevron) {
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                imageVector = PhosphorIcons.Regular.CaretRight,
+                contentDescription = null,
+                tint = palette.secondaryText.copy(alpha = 0.55f),
+                modifier = Modifier.size(14.dp),
             )
         }
     }

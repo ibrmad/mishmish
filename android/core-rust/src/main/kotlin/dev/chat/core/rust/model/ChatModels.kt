@@ -22,6 +22,13 @@ data class FolderTabUi(
 )
 
 @Immutable
+data class SpaceSummaryUi(
+    val spaceId: String,
+    val displayName: String,
+    val avatarMxc: String? = null,
+)
+
+@Immutable
 data class RoomSummaryUi(
     val roomId: String,
     val displayName: String,
@@ -31,6 +38,7 @@ data class RoomSummaryUi(
     val isInvited: Boolean = false,
     val isPinned: Boolean,
     val isMuted: Boolean,
+    val parentSpaceIds: ImmutableList<String> = persistentListOf(),
     val unreadCount: Int,
     val highlightCount: Int,
     val lastMessagePreview: String,
@@ -76,6 +84,7 @@ data class MediaAlbumItemUi(
     val isVideo: Boolean,
     val slot: AlbumSlotUi,
     val caption: String? = null,
+    val isGif: Boolean = false,
 )
 
 @Immutable
@@ -180,7 +189,19 @@ data class StickerUi(
     val mxcUri: String,
     val isAnimated: Boolean,
     val mimeType: String = "image/png",
-)
+    val encryptedFileJson: String? = null,
+) {
+    val isLottieTgs: Boolean
+        get() = mimeType.equals("application/x-tgsticker", ignoreCase = true) ||
+            mimeType.equals("application/lottie+json", ignoreCase = true)
+
+    val stableKey: String
+        get() = if (mxcUri.startsWith("mxc://") && !mxcUri.startsWith("mxc://local/")) {
+            "$mxcUri|$shortcode"
+        } else {
+            shortcode
+        }
+}
 
 @Immutable
 data class StickerPackUi(
@@ -189,7 +210,40 @@ data class StickerPackUi(
     val iconEmoji: String,
     val stickers: ImmutableList<StickerUi>,
     val isCustom: Boolean = false,
+    val avatarMxc: String? = null,
+    val isMatrixRoomPack: Boolean = false,
 )
+
+@Immutable
+data class SavedGifUi(
+    val id: String,
+    val mxcUri: String,
+    val title: String,
+    val aspectRatio: Float = 1.33f,
+    val isFavorite: Boolean = false,
+    val encryptedFileJson: String? = null,
+)
+
+@Immutable
+data class RemoteGifUi(
+    val id: String,
+    val title: String,
+    val previewUrl: String,
+    val fullUrl: String,
+    val aspectRatio: Float = 1.33f,
+)
+
+@Immutable
+data class GifSearchConfigUi(
+    val enabled: Boolean = false,
+    val endpointUrl: String = DEFAULT_GIF_SEARCH_ENDPOINT,
+    val hasApiKey: Boolean = false,
+) {
+    companion object {
+        const val DEFAULT_GIF_SEARCH_ENDPOINT = "https://api.klipy.com"
+        const val TENOR_V2_ENDPOINT = "https://tenor.googleapis.com/v2"
+    }
+}
 
 @Immutable
 data class DirectoryUserUi(

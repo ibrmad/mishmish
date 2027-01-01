@@ -14,13 +14,13 @@ Android adaptive launcher drawables mirror these in `android/app/src/main/res/dr
 
 | Token | Light | Dark | Usage |
 | :--- | :--- | :--- | :--- |
-| Canvas background | `#F4EFE8` | `#171412` | Root screen background |
-| Card surface | `#FFFFFF` | `#221E1A` | Grouped cards, incoming bubbles, dialogs |
-| Subtle surface | `#EDE5DA` | `#2C2722` | Recessed wells, icon medallions, resting chips |
-| Hairline border | `#E6DDD1` | `#332D27` | 1dp perimeter stroke on flat cards and bubbles |
+| Canvas background | `#F4EFE8` | `#141210` | Root screen background |
+| Card surface | `#FCF9F5` | `#201C19` | Dialogs, sheets, elevated controls |
+| Subtle surface | `#EDE5DA` | `#26221E` | Tonal search wells, composer pill, resting chips |
+| Hairline border | `#E6DDD1` | `#302A25` | Subtle `0.5dp` to `1dp` inset dividers and floating chrome rims |
 | Primary ink | `#241F1C` | `#F5F0E9` | Headings, room titles, primary body text |
-| Secondary ink | `#635B54` | `#ADA49B` | Timestamps, previews, subtitles |
-| Outgoing bubble | `#27221E` | `#372F29` | Outgoing chat bubbles (never accent coral) |
+| Secondary ink | `#635B54` | `#9F968D` | Timestamps, previews, subtitles |
+| Outgoing bubble | `#27221E` | `#3B2E26` | Outgoing chat bubbles (never accent coral) |
 | Accent (Persimmon) | `#C4411B` | `#C4411B` | Active dock pill, unread badges, primary CTAs, Send button |
 | Accent ink | `#B53814` | `#F2734B` | Accent labels, unread timestamps, read ticks |
 | Online / Call sage | `#27724E` | `#52B788` | Active calls, voice-call controls, verified status |
@@ -36,7 +36,8 @@ Contact avatars draw deterministically from 6 warm swatches per theme (terracott
 
 ## Layout & Surfaces
 
-- **Flat content, lifted chrome:** Cards and bubbles sit at `0dp` elevation with a single `1dp` warm hairline border. Elevation and soft directional shadows are reserved for floating chrome (bottom dock, jump-to-latest pill, frosted timeline bar, primary CTAs).
+- **Full-bleed lists, lifted floating chrome:** Conversation, call, and directory rows run edge-to-edge on the canvas separated by `0.5dp` inset hairlines aligned to titles, with unboxed empty states. Elevation and soft directional shadows are reserved for floating chrome (bottom dock, expression tray dock, jump-to-latest pill, primary CTAs).
+- **Centered typography & tonal inputs:** `ChatTypography` disables legacy Android font padding (`includeFontPadding = false`) and centers line height (`LineHeightStyle.Alignment.Center`) so single-line inputs, search pills, and the composer align cleanly with leading/trailing icons.
 - **Bottom navigation dock:** Crisp white (light) / warm espresso (dark) floating pill centered at the bottom on compact screens (`< 600dp`) with a persimmon-coral active tab capsule. Switches to a Material 3 `NavigationRail` and two-pane split on wide screens (`>= 600dp`).
 - **Compose action:** Circular `+` button anchored in the top-right header beside "Chats".
 - **Filter tabs:** Compact unboxed pill chips (`All`, `Direct`, `Groups`, `Unread`) with high-contrast dark espresso (light) / warm cream (dark) active state.

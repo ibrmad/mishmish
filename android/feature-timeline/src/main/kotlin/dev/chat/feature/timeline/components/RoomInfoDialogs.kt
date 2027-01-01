@@ -43,6 +43,8 @@ import com.adamglin.phosphoricons.regular.ShieldCheck
 import com.adamglin.phosphoricons.regular.UserMinus
 import dev.chat.core.design.components.BlurBehindWindow
 import dev.chat.core.design.components.IconMedallion
+import dev.chat.core.design.components.MishmishSheetDragHandle
+import dev.chat.core.design.components.MishmishSheetShape
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -293,7 +295,11 @@ internal fun MemberActionsBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = palette.cardSurface,
+        shape = MishmishSheetShape,
+        dragHandle = { MishmishSheetDragHandle() },
+        scrimColor = Color.Black.copy(alpha = 0.14f),
     ) {
+        BlurBehindWindow()
         Column(
             modifier = Modifier
                 .fillMaxWidth()

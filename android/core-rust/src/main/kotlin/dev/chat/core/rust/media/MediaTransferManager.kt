@@ -356,35 +356,22 @@ class MediaTransferManager {
     }
 
     /**
-     * Decodes a user-selected image [uri], optionally applies a die-cut border
-     * ([StickerShape.Circle] or [StickerShape.RoundedDieCut]) with transparent corners, and writes
-     * a crisp PNG file (<= 512px) ready to upload as a Matrix sticker.
+     * Decodes a user-selected image [uri] via [ImageDecoder] (supporting JPEG, PNG, WebP, GIF,
+     * HEIC/HEIF, AVIF, and automatic EXIF rotation while downscaling before allocation),
+     * optionally applies a die-cut border ([StickerShape.Circle] or [StickerShape.RoundedDieCut])
+     * with transparent corners, and writes a crisp PNG file (<= 512px) ready to upload as a
+     * Matrix sticker. Falls back to [BitmapFactory] if [ImageDecoder] cannot read the stream.
      */
     fun prepareCustomStickerPng(
         context: Context,
         uri: Uri,
         shape: StickerShape = StickerShape.RoundedDieCut,
     ): Triple<File, Int, Int>? {
-        val resolver = context.contentResolver
-        // First pass: decode bounds only so 50 MP photos never OOM mid-RAM devices
-        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { input ->
-            BitmapFactory.decodeStream(input, null, boundsOpts)
-        } ?: return null
-        if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
-
-        var sampleSize = 1
-        val maxBound = max(boundsOpts.outWidth, boundsOpts.outHeight)
-        while (maxBound / (sampleSize * 2) >= 1024) {
-            sampleSize *= 2
+        val rawBitmap = decodeStickerSourceBitmap(context, uri) ?: return null
+        if (rawBitmap.width <= 0 || rawBitmap.height <= 0) {
+            rawBitmap.recycle()
+            return null
         }
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val rawBitmap = resolver.openInputStream(uri)?.use { input ->
-            BitmapFactory.decodeStream(input, null, decodeOpts)
-        } ?: return null
 
         val finalBitmap: Bitmap = when (shape) {
             StickerShape.Original -> {
@@ -445,13 +432,83 @@ class MediaTransferManager {
         val dir = File(context.cacheDir, "custom_stickers").apply { mkdirs() }
         val file = File(dir, "sticker_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.png")
         try {
-            FileOutputStream(file).use { out ->
+            val ok = FileOutputStream(file).use { out ->
                 finalBitmap.compress(Bitmap.CompressFormat.PNG, 95, out)
             }
+            if (!ok) {
+                file.delete()
+                return null
+            }
+        } catch (t: Throwable) {
+            file.delete()
+            throw t
         } finally {
             finalBitmap.recycle()
         }
         return Triple(file, outW, outH)
+    }
+
+    private fun decodeStickerSourceBitmap(context: Context, uri: Uri): Bitmap? {
+        // Primary path: ImageDecoder supports HEIC/HEIF/AVIF/WebP/PNG/JPEG/GIF + EXIF rotation safely
+        val decodedViaImageDecoder = try {
+            val source = ImageDecoder.createSource(context.contentResolver, uri)
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val w = info.size.width
+                val h = info.size.height
+                val maxDim = max(w, h)
+                if (maxDim > 1024 && w > 0 && h > 0) {
+                    val scale = 1024f / maxDim.toFloat()
+                    val targetW = (w * scale).roundToInt().coerceAtLeast(64)
+                    val targetH = (h * scale).roundToInt().coerceAtLeast(64)
+                    decoder.setTargetSize(targetW, targetH)
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+        if (decodedViaImageDecoder != null) return decodedViaImageDecoder
+
+        // Fallback path: stage to a local temp file (handles non-seekable streams) and decode
+        val staged = try {
+            copyUriToTempFile(context, uri)
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        return try {
+            try {
+                val fileSource = ImageDecoder.createSource(staged.file)
+                ImageDecoder.decodeBitmap(fileSource) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val w = info.size.width
+                    val h = info.size.height
+                    val maxDim = max(w, h)
+                    if (maxDim > 1024 && w > 0 && h > 0) {
+                        val scale = 1024f / maxDim.toFloat()
+                        decoder.setTargetSize(
+                            (w * scale).roundToInt().coerceAtLeast(64),
+                            (h * scale).roundToInt().coerceAtLeast(64),
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(staged.file.absolutePath, boundsOpts)
+                if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
+                var sampleSize = 1
+                val maxBound = max(boundsOpts.outWidth, boundsOpts.outHeight)
+                while (maxBound / (sampleSize * 2) >= 1024) {
+                    sampleSize *= 2
+                }
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                BitmapFactory.decodeFile(staged.file.absolutePath, decodeOpts)
+            }
+        } finally {
+            staged.file.delete()
+        }
     }
 
     private fun queryDisplayName(context: Context, uri: Uri): String? {

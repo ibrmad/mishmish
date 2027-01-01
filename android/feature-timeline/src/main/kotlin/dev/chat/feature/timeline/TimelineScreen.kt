@@ -14,31 +14,31 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imeNestedScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -47,6 +47,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.compose.LifecycleStartEffect
@@ -56,25 +57,34 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chat.core.design.components.ChatMotion
+import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.chatMotionSpec
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.theme.LocalChatPalette
+import dev.chat.core.rust.media.matrixAvatarRequest
 import dev.chat.core.rust.model.MessageContentUi
+import dev.chat.core.rust.model.RemoteGifUi
 import dev.chat.core.rust.model.ReplyPreviewUi
 import dev.chat.core.rust.model.RoomSummaryUi
 import dev.chat.core.rust.model.TimelineRowUi
 import dev.chat.core.rust.repo.ChatRepository
 import dev.chat.feature.timeline.audio.VoicePlaybackController
 import dev.chat.feature.timeline.audio.VoiceRecorderController
+import dev.chat.feature.timeline.components.ExpressionPreviewItem
+import dev.chat.feature.timeline.components.ExpressionPreviewOverlay
+import dev.chat.feature.timeline.components.ExpressionTray
 import dev.chat.feature.timeline.components.ForwardTargetBottomSheet
 import dev.chat.feature.timeline.components.HeroMediaViewer
 import dev.chat.feature.timeline.components.HeroPhotoPayload
@@ -93,7 +103,7 @@ import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private val TimelineHeaderHeight = 64.dp
+private val TimelineHeaderHeight = 56.dp
 
 private fun TimelineRowUi.matchesTargetEventId(targetId: String): Boolean {
     if (eventId == targetId || stableId == targetId) return true
@@ -101,7 +111,6 @@ private fun TimelineRowUi.matchesTargetEventId(targetId: String): Boolean {
     return album.items.any { it.eventId == targetId }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TimelineScreen(
     room: RoomSummaryUi,
@@ -117,6 +126,10 @@ fun TimelineScreen(
         .collectAsStateWithLifecycle()
     val allRooms by repository.rooms.collectAsStateWithLifecycle()
     val stickerPacks by repository.stickerPacks.collectAsStateWithLifecycle()
+    val recentStickers by repository.recentStickers.collectAsStateWithLifecycle()
+    val favoriteStickers by repository.favoriteStickers.collectAsStateWithLifecycle()
+    val savedGifs by repository.savedGifs.collectAsStateWithLifecycle()
+    val gifSearchConfig by repository.gifSearchConfig.collectAsStateWithLifecycle()
     val syncStatus by repository.syncStatus.collectAsStateWithLifecycle()
     val typingByRoom by repository.typingByRoom.collectAsStateWithLifecycle()
     val typingNames = typingByRoom[room.roomId].orEmpty()
@@ -327,7 +340,26 @@ fun TimelineScreen(
     var activeHeroVideo by remember(room.roomId) { mutableStateOf<HeroVideoPayload?>(null) }
     var showRoomInfo by rememberSaveable(room.roomId) { mutableStateOf(false) }
     var stickerDrawerOpen by remember { mutableStateOf(false) }
-    var cachedKeyboardHeightDp by remember { mutableStateOf(290.dp) }
+    var expressionTrayExpanded by remember { mutableStateOf(false) }
+    var expressionTrayOpenNonce by remember(room.roomId) { mutableIntStateOf(0) }
+    var activeExpressionPreview by remember(room.roomId) { mutableStateOf<ExpressionPreviewItem?>(null) }
+    var sendingRemoteGifId by remember(room.roomId) { mutableStateOf<String?>(null) }
+    var cachedKeyboardHeightDp by remember { mutableStateOf(296.dp) }
+
+    fun sendRemoteGifGuarded(gif: RemoteGifUi) {
+        if (sendingRemoteGifId != null) return
+        sendingRemoteGifId = gif.id
+        scope.launch {
+            try {
+                val res = repository.sendRemoteGif(room.roomId, gif)
+                if (res.isSuccess) pendingAutoScroll++
+            } finally {
+                if (sendingRemoteGifId == gif.id) {
+                    sendingRemoteGifId = null
+                }
+            }
+        }
+    }
 
     // In-chat search state
     var isSearchOpen by rememberSaveable(room.roomId) { mutableStateOf(false) }
@@ -348,13 +380,14 @@ fun TimelineScreen(
         }
     }
 
-    BackHandler(enabled = isSearchOpen || stickerDrawerOpen) {
+    BackHandler(enabled = isSearchOpen || expressionTrayExpanded || stickerDrawerOpen) {
         when {
             isSearchOpen -> {
                 isSearchOpen = false
                 inChatQuery = ""
                 activeMatchCursor = 0
             }
+            expressionTrayExpanded -> expressionTrayExpanded = false
             stickerDrawerOpen -> stickerDrawerOpen = false
         }
     }
@@ -413,13 +446,14 @@ fun TimelineScreen(
     val density = LocalDensity.current
     val imeBottomPx = WindowInsets.ime.getBottom(density)
     LaunchedEffect(imeBottomPx) {
-        if (imeBottomPx > 120) {
+        if (imeBottomPx > 120 && !stickerDrawerOpen) {
             cachedKeyboardHeightDp = with(density) { imeBottomPx.toDp() }
-            stickerDrawerOpen = false
         }
     }
 
     val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val composerFocusRequester = remember { FocusRequester() }
     val palette = LocalChatPalette.current
     val suggestedStickers = remember(draft) { repository.suggestStickersForInput(draft) }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
@@ -432,6 +466,16 @@ fun TimelineScreen(
         label = "timeline_header_bg",
     )
 
+    var showEmptyTimeline by remember(room.roomId) { mutableStateOf(false) }
+    LaunchedEffect(room.roomId, rows.isEmpty()) {
+        if (rows.isEmpty()) {
+            delay(280L)
+            showEmptyTimeline = true
+        } else {
+            showEmptyTimeline = false
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -443,46 +487,105 @@ fun TimelineScreen(
                     .weight(1f)
                     .fillMaxWidth(),
             ) {
-                LazyColumn(
-                    state = listState,
-                    reverseLayout = true,
-                    contentPadding = PaddingValues(
-                        start = 14.dp,
-                        end = 14.dp,
-                        top = statusBarTop + TimelineHeaderHeight + 12.dp,
-                        bottom = 14.dp,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .imeNestedScroll(),
-                ) {
-                    itemsIndexed(
-                        items = rows,
-                        key = { _, it -> it.stableId },
-                        contentType = { _, it -> it.contentType },
-                    ) { index, row ->
-                        val isFresh = remember(row.stableId) {
-                            initializedSeen && seenIds.add(row.stableId)
-                        }
-                        val olderRow = rows.getOrNull(index + 1)
-                        val newerRow = rows.getOrNull(index - 1)
-                        val showDateHeader = row.dateGroupLabel.isNotEmpty() &&
-                            (olderRow == null || olderRow.dateGroupLabel != row.dateGroupLabel)
-                        val groupedWithPrevious = !showDateHeader &&
-                            olderRow != null &&
-                            olderRow.isOwn == row.isOwn &&
-                            olderRow.senderName == row.senderName
-                        val groupedWithNext = newerRow != null &&
-                            newerRow.dateGroupLabel == row.dateGroupLabel &&
-                            newerRow.isOwn == row.isOwn &&
-                            newerRow.senderName == row.senderName
-
-                        Column(
+                if (rows.isEmpty()) {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showEmptyTimeline,
+                        enter = if (reduced) fadeIn(tween(1)) else fadeIn(tween(200, easing = ChatMotion.EaseOutQuint)),
+                        exit = if (reduced) fadeOut(tween(1)) else fadeOut(tween(120)),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = if (groupedWithPrevious) 1.dp else 7.dp),
+                                .fillMaxSize()
+                                .padding(
+                                    start = 32.dp,
+                                    end = 32.dp,
+                                    top = statusBarTop + TimelineHeaderHeight + 16.dp,
+                                    bottom = 24.dp,
+                                ),
+                            contentAlignment = Alignment.Center,
                         ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                TactileAvatar(
+                                    seedKey = room.roomId,
+                                    displayName = room.displayName,
+                                    avatarModel = matrixAvatarRequest(room.avatarMxc, sizePx = 220),
+                                    size = 68.dp,
+                                )
+                                Spacer(Modifier.height(16.dp))
+                                Text(
+                                    text = room.displayName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = if (room.isDirect) {
+                                        "Say hello to start your conversation."
+                                    } else {
+                                        "No messages here yet. Start the conversation below."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.secondaryText,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        reverseLayout = true,
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = statusBarTop + TimelineHeaderHeight + 12.dp,
+                            bottom = 16.dp,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        itemsIndexed(
+                            items = rows,
+                            key = { _, it -> it.stableId },
+                            contentType = { _, it -> it.contentType },
+                        ) { index, row ->
+                            val isFresh = remember(row.stableId) {
+                                initializedSeen && seenIds.add(row.stableId)
+                            }
+                            val olderRow = rows.getOrNull(index + 1)
+                            val newerRow = rows.getOrNull(index - 1)
+                            val showDateHeader = row.dateGroupLabel.isNotEmpty() &&
+                                (olderRow == null || olderRow.dateGroupLabel != row.dateGroupLabel)
+                            val groupedWithPrevious = !showDateHeader &&
+                                olderRow != null &&
+                                olderRow.isOwn == row.isOwn &&
+                                olderRow.senderName == row.senderName
+                            val groupedWithNext = newerRow != null &&
+                                newerRow.dateGroupLabel == row.dateGroupLabel &&
+                                newerRow.isOwn == row.isOwn &&
+                                newerRow.senderName == row.senderName
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(
+                                        if (reduced) {
+                                            Modifier
+                                        } else {
+                                            Modifier.animateItem(
+                                                fadeInSpec = tween(180, easing = ChatMotion.EaseOutQuint),
+                                                placementSpec = spring(dampingRatio = 0.88f, stiffness = 540f),
+                                                fadeOutSpec = tween(140),
+                                            )
+                                        },
+                                    )
+                                    .padding(top = if (groupedWithPrevious) 2.dp else 8.dp),
+                            ) {
                             if (showDateHeader) {
                                 Box(
                                     modifier = Modifier
@@ -492,8 +595,7 @@ fun TimelineScreen(
                                 ) {
                                     Surface(
                                         shape = CircleShape,
-                                        color = palette.subtleSurface,
-                                        border = BorderStroke(1.dp, palette.cardBorder.copy(alpha = 0.7f)),
+                                        color = palette.subtleSurface.copy(alpha = 0.78f),
                                     ) {
                                         Text(
                                             text = row.dateGroupLabel,
@@ -584,18 +686,10 @@ fun TimelineScreen(
                                     repository.toggleReaction(room.roomId, row.eventId ?: row.stableId, emoji)
                                 },
                                 animatePopIn = isFresh,
-                                modifier = if (reduced) {
-                                    Modifier
-                                } else {
-                                    Modifier.animateItem(
-                                        fadeInSpec = tween(180, easing = ChatMotion.EaseOutQuint),
-                                        placementSpec = spring(dampingRatio = 0.88f, stiffness = 540f),
-                                        fadeOutSpec = tween(140),
-                                    )
-                                },
                             )
                         }
                     }
+                }
                 }
 
                 TimelineJumpToLatestPill(
@@ -614,6 +708,7 @@ fun TimelineScreen(
                     room = room,
                     headerHeight = TimelineHeaderHeight,
                     headerBg = headerBg,
+                    headerElevated = headerElevated,
                     showBackButton = showBackButton,
                     typingNames = typingNames,
                     syncStatus = syncStatus,
@@ -681,13 +776,24 @@ fun TimelineScreen(
                 stickerDrawerOpen = stickerDrawerOpen,
                 onToggleStickerDrawer = {
                     if (stickerDrawerOpen) {
+                        expressionTrayExpanded = false
                         stickerDrawerOpen = false
+                        composerFocusRequester.requestFocus()
                         keyboardController?.show()
                     } else {
+                        focusManager.clearFocus(force = true)
                         keyboardController?.hide()
+                        expressionTrayOpenNonce++
                         stickerDrawerOpen = true
                     }
                 },
+                onComposerFocused = {
+                    if (stickerDrawerOpen) {
+                        expressionTrayExpanded = false
+                        stickerDrawerOpen = false
+                    }
+                },
+                focusRequester = composerFocusRequester,
                 isRecording = isRecording,
                 recordingSeconds = recordingSeconds,
                 onStartRecording = {
@@ -738,42 +844,66 @@ fun TimelineScreen(
                 enter = if (reduced) {
                     fadeIn(tween(1))
                 } else {
-                    slideInVertically(
+                    expandVertically(
                         animationSpec = tween(220, easing = ChatMotion.EaseOutQuint),
-                        initialOffsetY = { it / 2 },
-                    ) + fadeIn(tween(180))
+                        expandFrom = Alignment.Top,
+                    ) + fadeIn(tween(150))
                 },
                 exit = if (reduced) {
                     fadeOut(tween(1))
                 } else {
-                    slideOutVertically(
-                        animationSpec = tween(160, easing = ChatMotion.EaseOutQuint),
-                        targetOffsetY = { it / 2 },
-                    ) + fadeOut(tween(130))
+                    shrinkVertically(
+                        animationSpec = tween(170, easing = ChatMotion.EaseOutQuint),
+                        shrinkTowards = Alignment.Top,
+                    ) + fadeOut(tween(110))
                 },
             ) {
-                StickerDrawer(
-                    packs = stickerPacks,
-                    height = cachedKeyboardHeightDp,
-                    onSelectSticker = { sticker, packName ->
-                        repository.sendStickerOptimistic(room.roomId, sticker, packName)
-                        pendingAutoScroll++
-                    },
-                    onAddCustomSticker = { packId, packName, emoji, label, uri, shape ->
-                        repository.addCustomStickerFromUri(
-                            context = context,
-                            packId = packId,
-                            packName = packName,
-                            emoji = emoji,
-                            label = label,
-                            uri = uri,
-                            shape = shape,
-                        )
-                    },
-                    onCreateCustomPack = repository::createCustomStickerPack,
-                    onRemoveCustomSticker = repository::removeCustomSticker,
-                    resolveLottieStickerJson = repository::resolveLottieStickerJson,
-                )
+                key(expressionTrayOpenNonce) {
+                    ExpressionTray(
+                        packs = stickerPacks,
+                        recentStickers = recentStickers,
+                        favoriteStickers = favoriteStickers,
+                        savedGifs = savedGifs,
+                        gifSearchConfig = gifSearchConfig,
+                        collapsedHeight = cachedKeyboardHeightDp,
+                        expanded = expressionTrayExpanded,
+                        onExpandedChange = { expressionTrayExpanded = it },
+                        onClose = {
+                            expressionTrayExpanded = false
+                            stickerDrawerOpen = false
+                        },
+                        onSelectSticker = { sticker, packName ->
+                            repository.sendStickerOptimistic(room.roomId, sticker, packName)
+                            pendingAutoScroll++
+                        },
+                        onAddCustomSticker = { packId, packName, emoji, label, uri, shape ->
+                            repository.addCustomStickerFromUri(
+                                context = context,
+                                packId = packId,
+                                packName = packName,
+                                emoji = emoji,
+                                label = label,
+                                uri = uri,
+                                shape = shape,
+                            )
+                        },
+                        onCreateCustomPack = repository::createCustomStickerPack,
+                        onSendSavedGif = { gif ->
+                            repository.sendSavedGif(room.roomId, gif)
+                            pendingAutoScroll++
+                        },
+                        onSendDeviceGifUri = { uri ->
+                            repository.sendDeviceGifUri(context, room.roomId, uri)
+                            pendingAutoScroll++
+                        },
+                        onSearchRemoteGifs = repository::searchRemoteGifs,
+                        sendingRemoteGifId = sendingRemoteGifId,
+                        onSendRemoteGif = ::sendRemoteGifGuarded,
+                        onConfigureGifSearch = repository::configureGifSearch,
+                        onRequestPreview = { previewItem -> activeExpressionPreview = previewItem },
+                        resolveLottieStickerJson = repository::resolveLottieStickerJson,
+                    )
+                }
             }
         }
 
@@ -919,6 +1049,12 @@ fun TimelineScreen(
                 onForward = {
                     forwardTargetRow = selectedRow
                 },
+                onSaveSticker = { sticker ->
+                    repository.saveReceivedStickerToFavorites(sticker)
+                },
+                onSaveGif = { gifItem ->
+                    repository.saveReceivedGifToLibrary(gifItem)
+                },
                 onCopy = { text ->
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     clipboard.setPrimaryClip(ClipData.newPlainText("Message", text))
@@ -944,6 +1080,64 @@ fun TimelineScreen(
                     repository.forwardMessage(targetRoom.roomId, rowToForward)
                 },
                 onDismiss = { forwardTargetRow = null },
+            )
+        }
+
+        activeExpressionPreview?.let { previewItem ->
+            val previewSending = (previewItem as? ExpressionPreviewItem.RemoteGif)?.gif?.id == sendingRemoteGifId
+            ExpressionPreviewOverlay(
+                item = previewItem,
+                isSending = previewSending,
+                resolveLottieStickerJson = repository::resolveLottieStickerJson,
+                onSend = {
+                    when (previewItem) {
+                        is ExpressionPreviewItem.Sticker -> {
+                            repository.sendStickerOptimistic(
+                                room.roomId,
+                                previewItem.sticker,
+                                previewItem.packName,
+                            )
+                            pendingAutoScroll++
+                        }
+
+                        is ExpressionPreviewItem.SavedGif -> {
+                            repository.sendSavedGif(room.roomId, previewItem.gif)
+                            pendingAutoScroll++
+                        }
+
+                        is ExpressionPreviewItem.RemoteGif -> {
+                            sendRemoteGifGuarded(previewItem.gif)
+                        }
+                    }
+                },
+                onToggleFavorite = when (previewItem) {
+                    is ExpressionPreviewItem.Sticker -> {
+                        { repository.toggleFavoriteSticker(previewItem.sticker) }
+                    }
+
+                    is ExpressionPreviewItem.SavedGif -> {
+                        { repository.toggleFavoriteGif(previewItem.gif.id) }
+                    }
+
+                    is ExpressionPreviewItem.RemoteGif -> null
+                },
+                onRemove = when (previewItem) {
+                    is ExpressionPreviewItem.Sticker -> {
+                        val packId = previewItem.packId
+                        if (previewItem.isCustomPack && packId != null) {
+                            { repository.removeCustomSticker(packId, previewItem.sticker.shortcode) }
+                        } else {
+                            null
+                        }
+                    }
+
+                    is ExpressionPreviewItem.SavedGif -> {
+                        { repository.removeSavedGif(previewItem.gif.id) }
+                    }
+
+                    is ExpressionPreviewItem.RemoteGif -> null
+                },
+                onDismiss = { activeExpressionPreview = null },
             )
         }
     }

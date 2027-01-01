@@ -62,6 +62,7 @@ import dev.chat.core.design.components.SpoilerSpanPill
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.VoiceWaveformCanvas
 import dev.chat.core.design.components.coralGlow
+import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -86,6 +87,7 @@ internal fun StickerBubbleContent(
     onLongPress: () -> Unit,
 ) {
     val palette = LocalChatPalette.current
+    val reduced = rememberReducedMotion()
     val stickerReq = remember(content.mxcUri, content.encryptedFileJson) {
         if (content.mxcUri.startsWith("mxc://")) {
             MatrixMediaRequest(
@@ -97,6 +99,10 @@ internal fun StickerBubbleContent(
             null
         }
     }
+    val stickerImageModel = rememberAnimatedImageRequest(
+        data = stickerReq,
+        reducedMotion = reduced,
+    )
     Column(
         horizontalAlignment = if (isOwn) Alignment.End else Alignment.Start,
         modifier = Modifier
@@ -114,9 +120,9 @@ internal fun StickerBubbleContent(
                 resolveLottieStickerJson = resolveLottieStickerJson,
                 modifier = Modifier.size(148.dp),
             )
-        } else if (stickerReq != null) {
+        } else if (stickerImageModel != null) {
             AsyncImage(
-                model = stickerReq,
+                model = stickerImageModel,
                 contentDescription = content.shortcode,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier.size(148.dp),
@@ -705,7 +711,7 @@ internal fun DeliveryStatusRow(
             val (icon, tint) = when (sendState) {
                 SendStateUi.Sending -> PhosphorIcons.Regular.Clock to metaColor
                 SendStateUi.Sent -> PhosphorIcons.Bold.Check to metaColor
-                SendStateUi.Read -> PhosphorIcons.Bold.Checks to Color(0xFFF2734B)
+                SendStateUi.Read -> PhosphorIcons.Bold.Checks to Color(0xFFFA8864)
                 SendStateUi.Failed -> PhosphorIcons.Regular.WarningCircle to palette.destructive
             }
             Icon(
@@ -727,7 +733,8 @@ internal fun ReactionPillsRow(
     val palette = LocalChatPalette.current
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier.padding(top = 5.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.padding(top = 6.dp),
     ) {
         reactions.forEach { reaction ->
             Surface(
@@ -740,12 +747,13 @@ internal fun ReactionPillsRow(
             ) {
                 Row(
                     modifier = Modifier
+                        .heightIn(min = 32.dp)
                         .tactileClickable(
                             onClick = { onReactionClick(reaction.emoji) },
                             feedback = TactileFeedback.Tap,
                             pressedScale = 0.88f,
                         )
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {

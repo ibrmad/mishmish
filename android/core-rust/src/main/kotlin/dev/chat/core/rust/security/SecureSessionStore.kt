@@ -102,6 +102,26 @@ class SecureSessionStore(context: Context) {
 
     fun loadCallHistoryJson(): String? = readDecrypted(KEY_CALL_HISTORY)
 
+    fun saveExpressionLibraryJson(json: String) {
+        if (json.isBlank()) {
+            prefs.edit().remove(KEY_EXPRESSION_LIBRARY).commit()
+        } else {
+            writeEncrypted(KEY_EXPRESSION_LIBRARY, json)
+        }
+    }
+
+    fun loadExpressionLibraryJson(): String? = readDecrypted(KEY_EXPRESSION_LIBRARY)
+
+    fun saveGifSearchPrefsJson(json: String) {
+        if (json.isBlank()) {
+            prefs.edit().remove(KEY_GIF_SEARCH_PREFS).commit()
+        } else {
+            writeEncrypted(KEY_GIF_SEARCH_PREFS, json)
+        }
+    }
+
+    fun loadGifSearchPrefsJson(): String? = readDecrypted(KEY_GIF_SEARCH_PREFS)
+
     fun clearSession() {
         prefs.edit()
             .remove(KEY_SESSION_JSON)
@@ -110,6 +130,8 @@ class SecureSessionStore(context: Context) {
             .remove(KEY_PUSH_ENDPOINT)
             .remove(KEY_PUSH_GATEWAY)
             .remove(KEY_CALL_HISTORY)
+            .remove(KEY_EXPRESSION_LIBRARY)
+            .remove(KEY_GIF_SEARCH_PREFS)
             .commit()
     }
 
@@ -123,6 +145,8 @@ class SecureSessionStore(context: Context) {
             .remove(KEY_PUSH_ENDPOINT)
             .remove(KEY_PUSH_GATEWAY)
             .remove(KEY_CALL_HISTORY)
+            .remove(KEY_EXPRESSION_LIBRARY)
+            .remove(KEY_GIF_SEARCH_PREFS)
             .commit()
         File(appContext.filesDir, "matrix_core").deleteRecursively()
         SENSITIVE_CACHE_DIRS.forEach { dirName ->
@@ -209,10 +233,13 @@ class SecureSessionStore(context: Context) {
         const val KEY_PUSH_GATEWAY = "push_gateway_v1"
         const val KEY_PUSH_ENABLED = "push_enabled_v1"
         const val KEY_CALL_HISTORY = "call_history_v1"
+        const val KEY_EXPRESSION_LIBRARY = "expression_library_v1"
+        const val KEY_GIF_SEARCH_PREFS = "gif_search_prefs_v1"
         val SENSITIVE_CACHE_DIRS = listOf(
             "video_thumbs",
             "coil_image_cache",
             "custom_stickers",
+            "downloaded_gifs",
             "outgoing_media",
             "opened_files",
             "camera_captures",

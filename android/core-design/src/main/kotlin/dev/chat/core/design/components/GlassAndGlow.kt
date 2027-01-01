@@ -5,23 +5,29 @@ import android.view.View
 import android.view.Window
 import android.view.WindowManager
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -34,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -51,7 +58,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
@@ -75,6 +81,50 @@ import dev.chrisbanes.haze.hazeEffect
 val LocalRootHaze = staticCompositionLocalOf<HazeState?> { null }
 
 val FloatingDockHeight = 66.dp
+val MishmishSheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+
+@Composable
+fun MishmishSheetDragHandle(modifier: Modifier = Modifier) {
+    val palette = LocalChatPalette.current
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 12.dp, bottom = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .width(36.dp)
+                .height(4.dp)
+                .clip(CircleShape)
+                .background(palette.cardBorder),
+        )
+    }
+}
+
+/**
+ * Subtle warm canvas scrim seated beneath the floating bottom dock so scrolling cards
+ * dissolve cleanly into the edge instead of colliding harshly behind the pill.
+ */
+@Composable
+fun BottomDockScrim(modifier: Modifier = Modifier) {
+    val palette = LocalChatPalette.current
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(navBarBottom + 96.dp)
+            .background(
+                Brush.verticalGradient(
+                    colorStops = arrayOf(
+                        0.0f to palette.canvasBackground.copy(alpha = 0f),
+                        0.45f to palette.canvasBackground.copy(alpha = 0.72f),
+                        1.0f to palette.canvasBackground.copy(alpha = 0.96f),
+                    ),
+                ),
+            ),
+    )
+}
 
 /**
  * Warm translucent glass for floating chrome only (dock, frosted top bar, floating buttons).
@@ -180,43 +230,35 @@ fun Modifier.coralGlow(
 @Composable
 fun FocusLiftWell(
     focused: Boolean,
-    shape: Shape = RoundedCornerShape(20.dp),
+    shape: Shape = RoundedCornerShape(22.dp),
     restingColor: Color = LocalChatPalette.current.subtleSurface,
     focusedColor: Color = LocalChatPalette.current.cardSurface,
+    showRestingBorder: Boolean = false,
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
     val palette = LocalChatPalette.current
-    val lift by animateFloatAsState(
-        targetValue = if (focused) 1f else 0f,
-        animationSpec = chatMotionSpec(ChatMotion.ease(220)),
-        label = "well_lift",
-    )
     val fill by animateColorAsState(
         targetValue = if (focused) focusedColor else restingColor,
-        animationSpec = chatMotionSpec(ChatMotion.ease(220)),
+        animationSpec = chatMotionSpec(ChatMotion.ease(180)),
         label = "well_fill",
     )
     val borderColor by animateColorAsState(
-        targetValue = if (focused) palette.accent else palette.cardBorder,
-        animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+        targetValue = when {
+            focused -> palette.accent.copy(alpha = 0.85f)
+            showRestingBorder -> palette.cardBorder.copy(alpha = 0.7f)
+            else -> Color.Transparent
+        },
+        animationSpec = chatMotionSpec(ChatMotion.ease(160)),
         label = "well_border",
     )
 
     Box(
         modifier = modifier
-            .graphicsLayer { translationY = -1.5.dp.toPx() * lift }
-            .dropShadow(
-                shape,
-                Shadow(
-                    radius = 14.dp,
-                    color = palette.accent.copy(alpha = (if (palette.isDark) 0.18f else 0.22f) * lift),
-                    offset = DpOffset(0.dp, 4.dp),
-                ),
-            )
             .clip(shape)
             .background(fill)
-            .border(if (focused) 1.5.dp else 1.dp, borderColor, shape),
+            .border(if (focused) 1.25.dp else 1.dp, borderColor, shape),
+        contentAlignment = Alignment.CenterStart,
     ) {
         content()
     }
@@ -422,11 +464,12 @@ fun GlassBottomDock(
 data class CapsuleTabOption(
     val title: String,
     val badgeCount: Int = 0,
+    val id: String = title,
 )
 
 /**
- * Clean, airy, unboxed filter chips (All, Direct, Groups, Unread) with crisp warm-espresso
- * active state so folder tabs stay tidy and never visually compete with the coral dock or unread badges.
+ * Clean, airy, unboxed filter chips (All, Direct, Groups, Unread, and joined Matrix Spaces)
+ * with crisp warm-espresso active state and automatic horizontal centering on selection.
  */
 @Composable
 fun LiquidCapsuleTabs(
@@ -434,19 +477,45 @@ fun LiquidCapsuleTabs(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    contentPadding: PaddingValues = PaddingValues(0.dp),
 ) {
     val palette = LocalChatPalette.current
     val activeBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
     val activeInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
-    val inactiveBg = palette.subtleSurface.copy(alpha = 0.8f)
+    val inactiveBg = palette.subtleSurface.copy(alpha = 0.85f)
 
-    Row(
+    val safeSelected = selectedIndex.coerceIn(0, (options.size - 1).coerceAtLeast(0))
+    val listState = rememberLazyListState()
+    val reduced = rememberReducedMotion()
+
+    LaunchedEffect(safeSelected, options.size) {
+        if (options.isEmpty()) return@LaunchedEffect
+        val visible = listState.layoutInfo.visibleItemsInfo
+        val targetInfo = visible.find { it.index == safeSelected }
+        val fullyVisible = targetInfo != null &&
+            targetInfo.offset >= listState.layoutInfo.viewportStartOffset &&
+            targetInfo.offset + targetInfo.size <= listState.layoutInfo.viewportEndOffset
+        if (!fullyVisible) {
+            if (reduced) {
+                listState.scrollToItem(safeSelected)
+            } else {
+                listState.animateScrollToItem(safeSelected)
+            }
+        }
+    }
+
+    LazyRow(
+        state = listState,
         modifier = modifier.fillMaxWidth(),
+        contentPadding = contentPadding,
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        options.forEachIndexed { index, option ->
-            val isSelected = index == selectedIndex
+        itemsIndexed(
+            items = options,
+            key = { _, option -> option.id },
+        ) { index, option ->
+            val isSelected = index == safeSelected
             val chipBg by animateColorAsState(
                 targetValue = if (isSelected) activeBg else inactiveBg,
                 animationSpec = chatMotionSpec(ChatMotion.ease(180)),
@@ -459,7 +528,8 @@ fun LiquidCapsuleTabs(
             )
             Box(
                 modifier = Modifier
-                    .heightIn(min = 44.dp)
+                    .widthIn(min = 48.dp)
+                    .heightIn(min = 48.dp)
                     .tactileClickable(
                         onClick = { onSelect(index) },
                         role = Role.Tab,

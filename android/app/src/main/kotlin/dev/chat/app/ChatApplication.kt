@@ -18,6 +18,8 @@ import dev.chat.app.notifications.NotificationChannels
 import dev.chat.app.notifications.UnifiedPushController
 import dev.chat.core.rust.media.MatrixMediaFetcher
 import dev.chat.core.rust.media.MatrixMediaRequestKeyer
+import dev.chat.core.rust.media.RemoteGifPreviewFetcher
+import dev.chat.core.rust.media.RemoteGifPreviewKeyer
 import dev.chat.core.rust.model.CallHistoryDirection
 import dev.chat.core.rust.model.PushNotificationKindUi
 import dev.chat.core.rust.model.PushNotificationUi
@@ -244,6 +246,9 @@ class ChatApplication : Application(), SingletonImageLoader.Factory {
                 // Stable Coil 3 memory-cache keyer + authenticated MSC3916/E2EE Rust media cache fetcher
                 add(MatrixMediaRequestKeyer())
                 add(MatrixMediaFetcher.Factory { req -> repository.resolveMediaFile(req) })
+                // Hardened opt-in remote GIF preview fetcher backed by Rust's HTTPS/rustls client
+                add(RemoteGifPreviewKeyer())
+                add(RemoteGifPreviewFetcher.Factory { url -> repository.resolveRemoteGifPreviewFile(url) })
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     add(AnimatedImageDecoder.Factory())
                 }

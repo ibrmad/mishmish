@@ -119,7 +119,7 @@ internal fun KeyBackupDialog(
         title = {
             BlurBehindWindow()
             Text(
-                text = "Chat Key Backup",
+                text = "Chat key backup",
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.onSurface,
             )
