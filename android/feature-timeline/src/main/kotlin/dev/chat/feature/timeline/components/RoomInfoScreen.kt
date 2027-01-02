@@ -8,8 +8,17 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,8 +35,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
@@ -37,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -46,10 +58,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -73,8 +94,10 @@ import com.adamglin.phosphoricons.regular.Link
 import com.adamglin.phosphoricons.regular.PencilSimple
 import com.adamglin.phosphoricons.regular.ShareNetwork
 import com.adamglin.phosphoricons.regular.SignOut
+import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.TactileFeedback
+import dev.chat.core.design.components.chatMotionSpec
 import dev.chat.core.design.components.mirrorInRtl
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
@@ -114,6 +137,33 @@ fun RoomInfoScreen(
     BackHandler(onBack = onBack)
     val palette = LocalChatPalette.current
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val reduced = rememberReducedMotion()
+    val listState = rememberLazyListState()
+    val dividerThresholdPx = with(density) { 4.dp.roundToPx() }
+    val compactTitleThresholdPx = with(density) { 140.dp.roundToPx() }
+    val isScrolled by remember(dividerThresholdPx) {
+        derivedStateOf {
+            listState.firstVisibleItemIndex > 0 ||
+                listState.firstVisibleItemScrollOffset > dividerThresholdPx
+        }
+    }
+    val showCompactTitle by remember(compactTitleThresholdPx) {
+        derivedStateOf {
+            listState.firstVisibleItemIndex > 0 ||
+                listState.firstVisibleItemScrollOffset > compactTitleThresholdPx
+        }
+    }
+    val headerDividerAlpha = animateFloatAsState(
+        targetValue = if (isScrolled) 0.72f else 0f,
+        animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+        label = "room_info_divider_alpha",
+    )
+    val compactTitleAlpha = animateFloatAsState(
+        targetValue = if (showCompactTitle) 1f else 0f,
+        animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+        label = "room_info_compact_title_alpha",
+    )
 
     var details by remember(room.roomId) { mutableStateOf<RoomDetailsUi?>(null) }
     var isLoadingDetails by remember(room.roomId) { mutableStateOf(true) }
@@ -177,48 +227,79 @@ fun RoomInfoScreen(
     }
     val canEditGroup = !room.isDirect && selfPowerLevel >= 50L
 
-    Box(
+    Column(
         modifier = modifier
             .fillMaxSize()
             .background(palette.canvasBackground),
     ) {
-        LazyColumn(
+        // Pinned top bar: Back & Edit stay reachable while scrolling, with scroll-reactive hairline & title
+        Column(
             modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding(),
-            contentPadding = PaddingValues(top = 4.dp, bottom = 36.dp),
+                .fillMaxWidth()
+                .background(palette.canvasBackground)
+                .statusBarsPadding(),
         ) {
-            item(key = "header_nav", contentType = "header_nav") {
-                Row(
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RoomInfoActionIcon(
+                    icon = PhosphorIcons.Bold.ArrowLeft,
+                    contentDescription = "Back",
+                    onClick = onBack,
+                    iconModifier = Modifier.mirrorInRtl(),
+                )
+                Text(
+                    text = displayTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 56.dp)
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
+                        .weight(1f)
+                        .padding(horizontal = 6.dp)
+                        .graphicsLayer { alpha = compactTitleAlpha.value }
+                        .then(
+                            if (!showCompactTitle) {
+                                Modifier.clearAndSetSemantics { hideFromAccessibility() }
+                            } else {
+                                Modifier
+                            },
+                        ),
+                )
+                if (canEditGroup) {
                     RoomInfoActionIcon(
-                        icon = PhosphorIcons.Bold.ArrowLeft,
-                        contentDescription = "Back",
-                        onClick = onBack,
-                        iconModifier = Modifier.mirrorInRtl(),
+                        icon = PhosphorIcons.Regular.PencilSimple,
+                        contentDescription = "Edit group",
+                        onClick = { showEditDialog = true },
                     )
-                    if (canEditGroup) {
-                        RoomInfoActionIcon(
-                            icon = PhosphorIcons.Regular.PencilSimple,
-                            contentDescription = "Edit group",
-                            onClick = { showEditDialog = true },
-                        )
-                    }
+                } else {
+                    Spacer(Modifier.width(48.dp))
                 }
             }
+            HorizontalDivider(
+                color = palette.divider,
+                thickness = 0.5.dp,
+                modifier = Modifier.graphicsLayer { alpha = headerDividerAlpha.value },
+            )
+        }
 
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .navigationBarsPadding(),
+            contentPadding = PaddingValues(top = 6.dp, bottom = 36.dp),
+        ) {
             item(key = "profile_hero", contentType = "profile_hero") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 18.dp),
+                        .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 18.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     val roomAvatarMxc = details?.avatarMxc ?: room.avatarMxc
@@ -227,14 +308,17 @@ fun RoomInfoScreen(
                     }
                     Box(
                         modifier = if (canEditGroup) {
-                            Modifier.tactileClickable(
-                                onClick = {
-                                    roomAvatarPicker.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                                    )
-                                },
-                                pressedScale = 0.94f,
-                            )
+                            Modifier
+                                .tactileClickable(
+                                    onClick = {
+                                        roomAvatarPicker.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                        )
+                                    },
+                                    role = Role.Button,
+                                    pressedScale = 0.94f,
+                                )
+                                .semantics { contentDescription = "Change group photo" }
                         } else {
                             Modifier
                         },
@@ -244,12 +328,13 @@ fun RoomInfoScreen(
                             displayName = displayTitle,
                             avatarModel = roomAvatarReq,
                             size = 86.dp,
+                            modifier = if (canEditGroup) Modifier.clearAndSetSemantics {} else Modifier,
                         )
                         if (canEditGroup) {
                             Surface(
                                 shape = CircleShape,
                                 color = palette.cardSurface,
-                                border = BorderStroke(1.dp, palette.cardBorder),
+                                border = BorderStroke(0.75.dp, palette.cardBorder),
                                 modifier = Modifier
                                     .align(Alignment.BottomEnd)
                                     .size(30.dp),
@@ -257,7 +342,7 @@ fun RoomInfoScreen(
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         imageVector = PhosphorIcons.Regular.Camera,
-                                        contentDescription = "Change group photo",
+                                        contentDescription = null,
                                         tint = MaterialTheme.colorScheme.onSurface,
                                         modifier = Modifier.size(16.dp),
                                     )
@@ -270,6 +355,7 @@ fun RoomInfoScreen(
                         text = displayTitle,
                         style = MaterialTheme.typography.headlineSmall,
                         color = MaterialTheme.colorScheme.onBackground,
+                        textAlign = TextAlign.Center,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -290,6 +376,7 @@ fun RoomInfoScreen(
                             text = displayTopic,
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.secondaryText,
+                            textAlign = TextAlign.Center,
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -322,6 +409,7 @@ fun RoomInfoScreen(
                             label = if (isPinned) "Pinned" else "Pin",
                             tint = if (isPinned) palette.accentContent else MaterialTheme.colorScheme.onSurface,
                             tileBg = if (isPinned) palette.accentSoft else palette.subtleSurface,
+                            isSelected = isPinned,
                             onClick = {
                                 repository.toggleRoomPinned(room.roomId, !isPinned) {
                                     reloadNonce++
@@ -334,6 +422,7 @@ fun RoomInfoScreen(
                             label = if (isMuted) "Muted" else "Mute",
                             tint = if (isMuted) palette.accentContent else MaterialTheme.colorScheme.onSurface,
                             tileBg = if (isMuted) palette.accentSoft else palette.subtleSurface,
+                            isSelected = isMuted,
                             onClick = { repository.toggleRoomMuted(room.roomId) },
                             modifier = Modifier.weight(1f),
                         )
@@ -348,7 +437,7 @@ fun RoomInfoScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
+                            .padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
@@ -406,7 +495,7 @@ fun RoomInfoScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -480,7 +569,7 @@ fun RoomInfoScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 4.dp),
+                            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -499,6 +588,7 @@ fun RoomInfoScreen(
                         if (loadDetailsFailed && !isLoadingDetails && members.isEmpty()) {
                             Box(
                                 modifier = Modifier
+                                    .widthIn(min = 48.dp)
                                     .heightIn(min = 48.dp)
                                     .tactileClickable(
                                         onClick = { reloadNonce++ },
@@ -523,6 +613,7 @@ fun RoomInfoScreen(
                         } else if (!room.isDirect) {
                             Box(
                                 modifier = Modifier
+                                    .widthIn(min = 48.dp)
                                     .heightIn(min = 48.dp)
                                     .tactileClickable(
                                         onClick = { showInviteDialog = true },
@@ -557,7 +648,13 @@ fun RoomInfoScreen(
                             }
                         }
                     }
-                    if (members.isEmpty()) {
+                    if (members.isEmpty() && isLoadingDetails) {
+                        RoomMembersSkeletonRows(reducedMotion = reduced)
+                        HorizontalDivider(
+                            color = palette.divider.copy(alpha = 0.85f),
+                            thickness = 0.5.dp,
+                        )
+                    } else if (members.isEmpty()) {
                         HorizontalDivider(
                             color = palette.divider.copy(alpha = 0.85f),
                             thickness = 0.5.dp,
@@ -575,7 +672,21 @@ fun RoomInfoScreen(
                         !member.isSelf &&
                         selfPowerLevel >= 50L &&
                         selfPowerLevel > member.powerLevel
-                    Column(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(
+                                if (reduced) {
+                                    Modifier
+                                } else {
+                                    Modifier.animateItem(
+                                        fadeInSpec = tween(170, easing = ChatMotion.EaseOutQuint),
+                                        placementSpec = spring(dampingRatio = 0.88f, stiffness = 540f),
+                                        fadeOutSpec = tween(120),
+                                    )
+                                },
+                            ),
+                    ) {
                         MemberRowItem(
                             member = member,
                             onClick = if (canManageMember) {
@@ -593,7 +704,7 @@ fun RoomInfoScreen(
                             HorizontalDivider(
                                 color = palette.divider.copy(alpha = 0.72f),
                                 thickness = 0.5.dp,
-                                modifier = Modifier.padding(start = 74.dp, end = 20.dp),
+                                modifier = Modifier.padding(start = 70.dp, end = 16.dp),
                             )
                         } else {
                             HorizontalDivider(
@@ -614,14 +725,16 @@ fun RoomInfoScreen(
                             onClick = { showLeaveDialog = true },
                             pressedScale = 0.985f,
                         )
-                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(
                         imageVector = PhosphorIcons.Regular.SignOut,
                         contentDescription = null,
                         tint = palette.destructive,
-                        modifier = Modifier.size(21.dp),
+                        modifier = Modifier
+                            .mirrorInRtl()
+                            .size(21.dp),
                     )
                     Spacer(Modifier.width(15.dp))
                     Text(
@@ -731,15 +844,37 @@ private fun QuickActionTile(
     label: String,
     tint: Color,
     tileBg: Color,
+    isSelected: Boolean? = null,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val animatedBg by animateColorAsState(
+        targetValue = tileBg,
+        animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+        label = "quick_action_bg",
+    )
+    val animatedTint by animateColorAsState(
+        targetValue = tint,
+        animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+        label = "quick_action_tint",
+    )
     Column(
         modifier = modifier
             .heightIn(min = 66.dp)
             .clip(RoundedCornerShape(16.dp))
-            .background(tileBg)
-            .tactileClickable(onClick = onClick, pressedScale = 0.94f)
+            .background(animatedBg)
+            .tactileClickable(
+                onClick = onClick,
+                role = Role.Button,
+                pressedScale = 0.94f,
+            )
+            .then(
+                if (isSelected != null) {
+                    Modifier.semantics { selected = isSelected }
+                } else {
+                    Modifier
+                },
+            )
             .padding(vertical = 11.dp, horizontal = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp),
@@ -747,17 +882,79 @@ private fun QuickActionTile(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = tint,
+            tint = animatedTint,
             modifier = Modifier.size(20.dp),
         )
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.SemiBold,
-            color = tint,
+            color = animatedTint,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+@Composable
+private fun RoomMembersSkeletonRows(reducedMotion: Boolean) {
+    val palette = LocalChatPalette.current
+    val pulseState = if (reducedMotion) {
+        null
+    } else {
+        val transition = rememberInfiniteTransition(label = "room_members_skeleton")
+        transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 0.85f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(900),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "room_members_skeleton_alpha",
+        )
+    }
+    val widths = remember { listOf(0.44f to 0.56f, 0.36f to 0.50f) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clearAndSetSemantics { hideFromAccessibility() }
+            .graphicsLayer { alpha = pulseState?.value ?: 0.65f },
+    ) {
+        widths.forEach { (nameFrac, idFrac) ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .background(palette.subtleSurface),
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(nameFrac)
+                            .height(13.dp)
+                            .clip(CircleShape)
+                            .background(palette.subtleSurface),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(idFrac)
+                            .height(11.dp)
+                            .clip(CircleShape)
+                            .background(palette.subtleSurface.copy(alpha = 0.72f)),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -779,29 +976,37 @@ private fun SharedMediaThumb(
             heightPx = 300,
         )
     }
-    var videoThumbFile by remember(item.mxcUri) { mutableStateOf<java.io.File?>(null) }
-    LaunchedEffect(item.mxcUri, item.isVideo) {
+    var videoThumbFile by remember(req) { mutableStateOf<java.io.File?>(null) }
+    LaunchedEffect(req, item.isVideo) {
         if (item.isVideo) {
             videoThumbFile = resolveVideoThumbnailFile(req)
         }
     }
     val model: Any? = if (item.isVideo) videoThumbFile else req
     val imageModel = rememberAnimatedImageRequest(data = model, reducedMotion = reduced)
+    val thumbShape = RoundedCornerShape(10.dp)
+    val mediaLabel = when {
+        item.isVideo -> "Open video"
+        item.isGif -> "Open GIF"
+        else -> "Open photo"
+    }
     Box(
         modifier = modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(thumbShape)
             .background(palette.subtleSurface)
-            .tactileClickable(onClick = onClick, pressedScale = 0.94f),
+            .border(0.5.dp, palette.divider.copy(alpha = 0.55f), thumbShape)
+            .tactileClickable(
+                onClick = onClick,
+                role = Role.Button,
+                pressedScale = 0.94f,
+            )
+            .semantics { contentDescription = mediaLabel },
     ) {
         if (imageModel != null) {
             AsyncImage(
                 model = imageModel,
-                contentDescription = when {
-                    item.isVideo -> "Video preview"
-                    item.isGif -> "Animated GIF"
-                    else -> "Photo"
-                },
+                contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -817,7 +1022,7 @@ private fun SharedMediaThumb(
             ) {
                 Icon(
                     imageVector = PhosphorIcons.Fill.Play,
-                    contentDescription = "Play video",
+                    contentDescription = null,
                     tint = Color.White,
                     modifier = Modifier.size(15.dp),
                 )
@@ -838,12 +1043,16 @@ private fun MemberRowItem(
             .fillMaxWidth()
             .then(
                 if (onClick != null) {
-                    Modifier.tactileClickable(onClick = onClick, pressedScale = 0.985f)
+                    Modifier.tactileClickable(
+                        onClick = onClick,
+                        onClickLabel = "Manage ${member.displayName}",
+                        pressedScale = 0.985f,
+                    )
                 } else {
                     Modifier
                 },
             )
-            .padding(horizontal = 20.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val memberAvatarReq = remember(member.avatarMxc) { matrixAvatarRequest(member.avatarMxc) }
@@ -901,9 +1110,12 @@ private fun MemberRowItem(
         if (onVerifyMember != null) {
             Box(
                 modifier = Modifier
+                    .widthIn(min = 48.dp)
                     .heightIn(min = 48.dp)
                     .tactileClickable(
                         onClick = onVerifyMember,
+                        role = Role.Button,
+                        onClickLabel = "Verify ${member.displayName}",
                         feedback = TactileFeedback.Tap,
                         pressedScale = 0.92f,
                     ),

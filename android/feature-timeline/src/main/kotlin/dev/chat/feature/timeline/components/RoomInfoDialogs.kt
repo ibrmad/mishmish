@@ -1,5 +1,6 @@
 package dev.chat.feature.timeline.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,8 +10,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -20,6 +23,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -73,7 +77,10 @@ internal fun EditGroupDialog(
             Text("Edit group", style = MaterialTheme.typography.titleLarge)
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -106,6 +113,7 @@ internal fun EditGroupDialog(
         },
         confirmButton = {
             Button(
+                enabled = name.trim().isNotEmpty(),
                 onClick = { onSave(name.trim(), topic.trim()) },
                 shape = CircleShape,
                 colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.White),
@@ -184,15 +192,19 @@ internal fun InviteMemberDialog(
     val palette = LocalChatPalette.current
     var query by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<DirectoryUserUi>>(emptyList()) }
+    var hasSearched by remember { mutableStateOf(false) }
 
     LaunchedEffect(query) {
         val q = query.trim()
         if (q.isEmpty()) {
             results = emptyList()
+            hasSearched = false
             return@LaunchedEffect
         }
+        hasSearched = false
         delay(180)
         results = repository.searchUserDirectory(q)
+        hasSearched = true
     }
 
     AlertDialog(
@@ -204,7 +216,10 @@ internal fun InviteMemberDialog(
             Text("Invite member", style = MaterialTheme.typography.titleLarge)
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
@@ -219,6 +234,14 @@ internal fun InviteMemberDialog(
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (hasSearched && results.isEmpty() && query.trim().length >= 2) {
+                    Text(
+                        text = "No matching people found",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.secondaryText,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
                 results.take(4).forEach { user ->
                     val avatarReq = remember(user.avatarMxc) { matrixAvatarRequest(user.avatarMxc) }
                     Row(
@@ -296,23 +319,28 @@ internal fun MemberActionsBottomSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = palette.cardSurface,
+        containerColor = palette.canvasBackground,
         shape = MishmishSheetShape,
         dragHandle = { MishmishSheetDragHandle() },
         scrimColor = Color.Black.copy(alpha = 0.14f),
     ) {
         BlurBehindWindow()
+        val cardBorder = BorderStroke(
+            width = 0.5.dp,
+            color = palette.cardBorder.copy(alpha = if (palette.isDark) 0.72f else 0.55f),
+        )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(bottom = 10.dp),
+                modifier = Modifier.padding(horizontal = 4.dp),
             ) {
                 val memberAvatarReq = remember(member.avatarMxc) { matrixAvatarRequest(member.avatarMxc) }
                 TactileAvatar(
@@ -340,37 +368,52 @@ internal fun MemberActionsBottomSheet(
                 }
             }
 
-            if (canChangeRole && !member.isInvited) {
-                val isMod = member.powerLevel >= 50L
-                MemberActionSheetRow(
-                    icon = PhosphorIcons.Regular.ShieldCheck,
-                    label = if (isMod) "Remove moderator role" else "Make moderator",
-                    tint = palette.accentContent,
-                    medallionBg = palette.accentSoft,
-                    onClick = { onSetPowerLevel(if (isMod) 0L else 50L) },
-                )
-                HorizontalDivider(
-                    color = palette.divider,
-                    thickness = 1.dp,
-                    modifier = Modifier.padding(vertical = 4.dp),
-                )
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = palette.cardSurface,
+                border = cardBorder,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (canChangeRole && !member.isInvited) {
+                        val isMod = member.powerLevel >= 50L
+                        MemberActionSheetRow(
+                            icon = PhosphorIcons.Regular.ShieldCheck,
+                            label = if (isMod) "Remove moderator role" else "Make moderator",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            medallionBg = palette.subtleSurface,
+                            onClick = { onSetPowerLevel(if (isMod) 0L else 50L) },
+                        )
+                        HorizontalDivider(
+                            color = palette.divider.copy(alpha = 0.72f),
+                            thickness = 0.5.dp,
+                            modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                        )
+                    }
+
+                    MemberActionSheetRow(
+                        icon = PhosphorIcons.Regular.UserMinus,
+                        label = if (member.isInvited) "Cancel invite" else "Remove from group",
+                        tint = palette.destructive,
+                        medallionBg = palette.destructiveSoft,
+                        onClick = onKick,
+                    )
+
+                    HorizontalDivider(
+                        color = palette.divider.copy(alpha = 0.72f),
+                        thickness = 0.5.dp,
+                        modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                    )
+
+                    MemberActionSheetRow(
+                        icon = PhosphorIcons.Regular.Prohibit,
+                        label = "Ban from group",
+                        tint = palette.destructive,
+                        medallionBg = palette.destructiveSoft,
+                        onClick = { confirmBan = true },
+                    )
+                }
             }
-
-            MemberActionSheetRow(
-                icon = PhosphorIcons.Regular.UserMinus,
-                label = if (member.isInvited) "Cancel invite" else "Remove from group",
-                tint = palette.destructive,
-                medallionBg = palette.destructiveSoft,
-                onClick = onKick,
-            )
-
-            MemberActionSheetRow(
-                icon = PhosphorIcons.Regular.Prohibit,
-                label = "Ban from group",
-                tint = palette.destructive,
-                medallionBg = palette.destructiveSoft,
-                onClick = { confirmBan = true },
-            )
         }
     }
 
@@ -429,10 +472,9 @@ private fun MemberActionSheetRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 54.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .tactileClickable(onClick = onClick, pressedScale = 0.98f)
-            .padding(horizontal = 8.dp, vertical = 10.dp),
+            .heightIn(min = 58.dp)
+            .tactileClickable(onClick = onClick, pressedScale = 0.985f)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconMedallion(

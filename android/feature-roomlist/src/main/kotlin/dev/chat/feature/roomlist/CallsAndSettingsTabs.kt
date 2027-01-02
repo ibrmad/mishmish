@@ -1,6 +1,12 @@
 package dev.chat.feature.roomlist
 
 import android.text.format.DateUtils
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +25,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -27,6 +37,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -34,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -47,11 +59,15 @@ import com.adamglin.phosphoricons.bold.ArrowUpRight
 import com.adamglin.phosphoricons.fill.Phone
 import com.adamglin.phosphoricons.fill.PhoneDisconnect
 import com.adamglin.phosphoricons.fill.VideoCamera
+import dev.chat.core.design.components.BlurBehindWindow
 import dev.chat.core.design.components.CapsuleTabOption
+import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.IconMedallion
 import dev.chat.core.design.components.LiquidCapsuleTabs
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.TactileFeedback
+import dev.chat.core.design.components.mirrorInRtl
+import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -71,17 +87,24 @@ internal fun CallsDestinationContent(
     onNewChat: () -> Unit = {},
 ) {
     val palette = LocalChatPalette.current
+    val reduced = rememberReducedMotion()
     val joinedRooms = remember(rooms) { rooms.filterNot { it.isInvited } }
     val roomById = remember(joinedRooms) { joinedRooms.associateBy { it.roomId } }
 
     var selectedFilterIndex by rememberSaveable { mutableIntStateOf(0) }
+    var showConfirmClear by remember { mutableStateOf(false) }
     val missedCount = remember(callHistory) {
         callHistory.count { it.direction == CallHistoryDirection.Missed }
     }
     val filterOptions = remember(missedCount) {
         listOf(
             CapsuleTabOption(title = "All", id = "calls_all"),
-            CapsuleTabOption(title = "Missed", badgeCount = missedCount, id = "calls_missed"),
+            CapsuleTabOption(
+                title = "Missed",
+                badgeCount = missedCount,
+                id = "calls_missed",
+                badgeUnit = "",
+            ),
         )
     }
     val filteredHistory = remember(callHistory, selectedFilterIndex) {
@@ -103,7 +126,7 @@ internal fun CallsDestinationContent(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 20.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+                    .padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -114,7 +137,7 @@ internal fun CallsDestinationContent(
                 )
                 if (callHistory.isNotEmpty()) {
                     TextButton(
-                        onClick = onClearCallHistory,
+                        onClick = { showConfirmClear = true },
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Text(
@@ -133,7 +156,7 @@ internal fun CallsDestinationContent(
                     options = filterOptions,
                     selectedIndex = selectedFilterIndex,
                     onSelect = { selectedFilterIndex = it },
-                    contentPadding = PaddingValues(horizontal = 20.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp),
                     modifier = Modifier.padding(top = 2.dp, bottom = 4.dp),
                 )
             }
@@ -144,7 +167,7 @@ internal fun CallsDestinationContent(
                         text = "No missed calls",
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.secondaryText,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 18.dp),
                     )
                 }
             } else {
@@ -153,7 +176,7 @@ internal fun CallsDestinationContent(
                         text = if (selectedFilterIndex == 1) "Missed" else "Recent",
                         style = MaterialTheme.typography.labelLarge,
                         color = palette.secondaryText,
-                        modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 4.dp),
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp),
                     )
                 }
 
@@ -164,7 +187,21 @@ internal fun CallsDestinationContent(
                 ) { index, group ->
                     val entry = group.latest
                     val targetRoom = roomById[entry.roomId]
-                    Column(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(
+                                if (reduced) {
+                                    Modifier
+                                } else {
+                                    Modifier.animateItem(
+                                        fadeInSpec = tween(170, easing = ChatMotion.EaseOutQuint),
+                                        placementSpec = spring(dampingRatio = 0.88f, stiffness = 540f),
+                                        fadeOutSpec = tween(120),
+                                    )
+                                },
+                            ),
+                    ) {
                         CallHistoryRowItem(
                             entry = entry,
                             repeatCount = group.count,
@@ -184,7 +221,7 @@ internal fun CallsDestinationContent(
                             HorizontalDivider(
                                 color = palette.divider.copy(alpha = 0.72f),
                                 thickness = 0.5.dp,
-                                modifier = Modifier.padding(start = 78.dp, end = 18.dp),
+                                modifier = Modifier.padding(start = 76.dp, end = 16.dp),
                             )
                         }
                     }
@@ -250,7 +287,7 @@ internal fun CallsDestinationContent(
                     text = "Start a call",
                     style = MaterialTheme.typography.labelLarge,
                     color = palette.secondaryText,
-                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 4.dp),
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = 4.dp),
                 )
             }
 
@@ -268,13 +305,14 @@ internal fun CallsDestinationContent(
                                 onClickLabel = "Voice call ${room.displayName}",
                                 pressedScale = 0.985f,
                             )
-                            .padding(start = 18.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+                            .padding(start = 16.dp, end = 11.dp, top = 10.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        val roomAvatarModel = remember(room.avatarMxc) { matrixAvatarRequest(room.avatarMxc) }
                         TactileAvatar(
                             seedKey = room.roomId,
                             displayName = room.displayName,
-                            avatarModel = matrixAvatarRequest(room.avatarMxc),
+                            avatarModel = roomAvatarModel,
                             size = 48.dp,
                         )
                         Spacer(Modifier.width(12.dp))
@@ -292,11 +330,9 @@ internal fun CallsDestinationContent(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(7.dp)
-                                            .clip(CircleShape)
-                                            .background(palette.onlineGreen),
+                                    CallLivePulseDot(
+                                        color = palette.onlineGreen,
+                                        reducedMotion = reduced,
                                     )
                                     Text(
                                         text = "${room.activeCallParticipants} in call now",
@@ -314,6 +350,7 @@ internal fun CallsDestinationContent(
                             }
                         }
 
+                        Spacer(Modifier.width(4.dp))
                         IconMedallion(
                             icon = PhosphorIcons.Fill.Phone,
                             contentDescription = "Voice call ${room.displayName}",
@@ -337,12 +374,107 @@ internal fun CallsDestinationContent(
                         HorizontalDivider(
                             color = palette.divider.copy(alpha = 0.72f),
                             thickness = 0.5.dp,
-                            modifier = Modifier.padding(start = 78.dp, end = 18.dp),
+                            modifier = Modifier.padding(start = 76.dp, end = 16.dp),
                         )
                     }
                 }
             }
         }
+    }
+
+    if (showConfirmClear) {
+        AlertDialog(
+            onDismissRequest = { showConfirmClear = false },
+            containerColor = palette.cardSurface,
+            shape = RoundedCornerShape(26.dp),
+            title = {
+                BlurBehindWindow()
+                Text(
+                    text = "Clear call history?",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            },
+            text = {
+                Text(
+                    text = "This removes recent and missed calls from this device.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.secondaryText,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirmClear = false
+                        selectedFilterIndex = 0
+                        onClearCallHistory()
+                    },
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.destructiveFill,
+                        contentColor = Color.White,
+                    ),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Clear", style = MaterialTheme.typography.labelLarge)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showConfirmClear = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = palette.secondaryText)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun CallLivePulseDot(
+    color: Color,
+    reducedMotion: Boolean,
+) {
+    val pulseState = if (reducedMotion) {
+        null
+    } else {
+        val transition = rememberInfiniteTransition(label = "calls_live_pulse")
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1400, easing = ChatMotion.EaseOutQuint),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "calls_live_pulse_progress",
+        )
+    }
+    Box(
+        modifier = Modifier.size(10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (pulseState != null) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .graphicsLayer {
+                        val p = pulseState.value
+                        val s = 1f + p * 0.9f
+                        scaleX = s
+                        scaleY = s
+                        alpha = ((1f - p) * 0.55f).coerceIn(0f, 1f)
+                    }
+                    .clip(CircleShape)
+                    .background(color),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(color),
+        )
     }
 }
 
@@ -414,14 +546,18 @@ private fun CallHistoryRowItem(
                 if (canCall) {
                     Modifier.tactileClickable(
                         onClick = onRedial,
-                        onClickLabel = "Call ${entry.roomName} again",
+                        onClickLabel = if (entry.isVideo) {
+                            "Video call ${entry.roomName} again"
+                        } else {
+                            "Voice call ${entry.roomName} again"
+                        },
                         pressedScale = 0.985f,
                     )
                 } else {
                     Modifier
                 },
             )
-            .padding(start = 18.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+            .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val callAvatarModel = remember(avatarMxc) { matrixAvatarRequest(avatarMxc) }
@@ -464,7 +600,15 @@ private fun CallHistoryRowItem(
                     imageVector = dirIcon,
                     contentDescription = null,
                     tint = dirTint,
-                    modifier = Modifier.size(13.dp),
+                    modifier = Modifier
+                        .then(
+                            if (entry.direction != CallHistoryDirection.Missed) {
+                                Modifier.mirrorInRtl()
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .size(13.dp),
                 )
                 Text(
                     text = subtitle,
