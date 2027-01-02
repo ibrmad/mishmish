@@ -88,6 +88,12 @@ fun TactileAvatar(
         )
     }
 
+    val rimColor = if (palette.isDark) {
+        Color.White.copy(alpha = 0.14f)
+    } else {
+        Color.Black.copy(alpha = 0.08f)
+    }
+
     var imageLoaded by remember(avatarModel) { mutableStateOf(false) }
 
     Box(
@@ -101,7 +107,7 @@ fun TactileAvatar(
                     Modifier.background(avatarGradient)
                 },
             )
-            .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape),
+            .border(0.75.dp, rimColor, CircleShape),
         contentAlignment = Alignment.Center,
     ) {
         if (!imageLoaded) {

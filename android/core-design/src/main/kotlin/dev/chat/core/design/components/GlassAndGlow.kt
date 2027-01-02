@@ -4,7 +4,17 @@ import android.os.Build
 import android.view.View
 import android.view.Window
 import android.view.WindowManager
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -25,9 +35,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -43,8 +55,10 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,6 +71,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
@@ -83,7 +98,7 @@ import dev.chrisbanes.haze.hazeEffect
 
 val LocalRootHaze = staticCompositionLocalOf<HazeState?> { null }
 
-val FloatingDockHeight = 66.dp
+val FloatingDockHeight = 60.dp
 val MishmishSheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
 
 @Composable
@@ -282,6 +297,8 @@ fun IconMedallion(
     containerColor: Color = LocalChatPalette.current.subtleSurface,
     visualSize: Dp = 40.dp,
     iconSize: Dp = 20.dp,
+    iconModifier: Modifier = Modifier,
+    enabled: Boolean = true,
     onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -290,7 +307,12 @@ fun IconMedallion(
         modifier = if (onClick != null) {
             base
                 .clip(CircleShape)
-                .tactileClickable(onClick = onClick, pressedScale = 0.90f)
+                .tactileClickable(
+                    enabled = enabled,
+                    role = Role.Button,
+                    onClick = onClick,
+                    pressedScale = 0.90f,
+                )
         } else {
             base
         },
@@ -307,7 +329,7 @@ fun IconMedallion(
                 imageVector = icon,
                 contentDescription = contentDescription,
                 tint = tint,
-                modifier = Modifier.size(iconSize),
+                modifier = iconModifier.size(iconSize),
             )
         }
     }
@@ -322,7 +344,7 @@ data class DockTabItem(
 )
 
 /**
- * Material You / M3 Expressive tonal floating navigation dock: compact (`256dp × 66dp`)
+ * Material You / M3 Expressive tonal floating navigation dock: compact (`256dp × 60dp`)
  * warm tonal container with a stepped tonal active capsule (no stark white pill, no loud glow)
  * and crisp unread badge support on destination icons.
  */
@@ -335,6 +357,7 @@ fun GlassBottomDock(
     hazeState: HazeState? = LocalRootHaze.current,
 ) {
     val palette = LocalChatPalette.current
+    val reduced = rememberReducedMotion()
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val widthPx = remember { mutableIntStateOf(0) }
     val count = tabs.size
@@ -349,9 +372,9 @@ fun GlassBottomDock(
             slot * visualShown to slot * (visualShown + 1)
         }
     }
-    // Crisp white/hearth floating pill with bold persimmon-coral active capsule and quiet neutral shadow
-    val dockSurface = if (palette.isDark) Color(0xFF26211D) else Color(0xFFFFFFFF)
-    val dockBorder = if (palette.isDark) Color(0xFF383029) else Color(0xFFE6DDD1)
+    // Single elevation declaration: soft directional shadow in light, crisp hairline rim in dark
+    val dockSurface = if (palette.isDark) Color(0xFF241F1B) else Color(0xFFFFFFFF)
+    val dockBorder = if (palette.isDark) Color(0xFF3A322B) else Color.Transparent
     val activeCapsuleColor = palette.accent
     val activeInkColor = Color.White
     val inactiveInkColor = palette.secondaryText
@@ -364,19 +387,26 @@ fun GlassBottomDock(
             .dropShadow(
                 CircleShape,
                 Shadow(
-                    radius = 16.dp,
+                    radius = 18.dp,
                     color = if (palette.isDark) {
-                        Color.Black.copy(alpha = 0.44f)
+                        Color.Black.copy(alpha = 0.42f)
                     } else {
-                        Color(0xFF241F1C).copy(alpha = 0.11f)
+                        Color(0xFF241F1C).copy(alpha = 0.12f)
                     },
                     offset = DpOffset(0.dp, 6.dp),
                 ),
             )
             .clip(CircleShape)
             .background(dockSurface)
-            .border(1.dp, dockBorder, CircleShape)
-            .padding(5.dp)
+            .then(
+                if (palette.isDark) {
+                    Modifier.border(0.75.dp, dockBorder, CircleShape)
+                } else {
+                    Modifier
+                },
+            )
+            .selectableGroup()
+            .padding(4.dp)
             .onSizeChanged { if (widthPx.intValue != it.width) widthPx.intValue = it.width }
             .drawBehind {
                 val slot = if (count == 0) 0f else size.width / count
@@ -406,6 +436,20 @@ fun GlassBottomDock(
                 animationSpec = chatMotionSpec(ChatMotion.ease(180)),
                 label = "dock_tab_ink",
             )
+            var wasSelected by remember(index) { mutableStateOf(isSelected) }
+            val iconPop = remember(index) { Animatable(1f) }
+            LaunchedEffect(isSelected, reduced) {
+                if (isSelected && !wasSelected && !reduced) {
+                    iconPop.snapTo(0.86f)
+                    iconPop.animateTo(
+                        targetValue = 1f,
+                        animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f),
+                    )
+                } else {
+                    iconPop.snapTo(1f)
+                }
+                wasSelected = isSelected
+            }
             val tabA11yLabel = if (tab.badgeCount > 0) {
                 "${tab.label}, ${tab.badgeCount} unread"
             } else {
@@ -414,12 +458,12 @@ fun GlassBottomDock(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 56.dp)
+                    .heightIn(min = 52.dp)
                     .clip(CircleShape)
                     .tactileClickable(
                         onClick = { onSelect(index) },
                         role = Role.Tab,
-                        pressedScale = 0.91f,
+                        pressedScale = 0.92f,
                     )
                     .semantics(mergeDescendants = true) {
                         selected = isSelected
@@ -430,39 +474,66 @@ fun GlassBottomDock(
                 Column(
                     modifier = Modifier
                         .clearAndSetSemantics {}
-                        .padding(vertical = 6.dp),
+                        .padding(vertical = 5.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Box(contentAlignment = Alignment.TopEnd) {
+                    Box(
+                        modifier = Modifier.size(22.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Icon(
                             imageVector = if (isSelected) tab.selectedIcon else tab.unselectedIcon,
                             contentDescription = null,
                             tint = ink,
-                            modifier = Modifier.size(22.dp),
+                            modifier = Modifier
+                                .size(21.dp)
+                                .graphicsLayer {
+                                    val s = iconPop.value
+                                    scaleX = s
+                                    scaleY = s
+                                },
                         )
                         if (tab.badgeCount > 0) {
                             val badgeBg = if (isSelected) Color.White else palette.accent
-                            // Always use high-contrast persimmon (#C4411B -> 5.10:1 on white)
                             val badgeInk = if (isSelected) palette.accent else Color.White
-                            Box(
+                            val badgeRing = if (isSelected) activeCapsuleColor else dockSurface
+                            AnimatedContent(
+                                targetState = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
+                                transitionSpec = {
+                                    val transform = if (reduced) {
+                                        fadeIn(tween(1)) togetherWith fadeOut(tween(1))
+                                    } else {
+                                        (scaleIn(initialScale = 0.78f, animationSpec = tween(160, easing = ChatMotion.EaseOutQuint)) + fadeIn(tween(140)))
+                                            .togetherWith(scaleOut(targetScale = 0.78f, animationSpec = tween(110)) + fadeOut(tween(110)))
+                                    }
+                                    transform using SizeTransform(clip = false)
+                                },
+                                label = "dock_badge_count",
                                 modifier = Modifier
-                                    .offset(x = 9.dp, y = (-4).dp)
-                                    .widthIn(min = 17.dp)
-                                    .heightIn(min = 17.dp)
-                                    .clip(CircleShape)
-                                    .background(badgeBg)
-                                    .padding(horizontal = 4.dp, vertical = 1.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
-                                    style = MaterialTheme.typography.labelSmall.tabular().copy(
-                                        fontSize = 10.sp,
-                                        lineHeight = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                    ),
-                                    color = badgeInk,
-                                )
+                                    .align(Alignment.TopEnd)
+                                    .wrapContentSize(align = Alignment.Center, unbounded = true)
+                                    .offset(x = 8.dp, y = (-3).dp),
+                            ) { badgeText ->
+                                Box(
+                                    modifier = Modifier
+                                        .widthIn(min = 17.dp)
+                                        .heightIn(min = 17.dp)
+                                        .clip(CircleShape)
+                                        .background(badgeBg)
+                                        .border(1.5.dp, badgeRing, CircleShape)
+                                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = badgeText,
+                                        style = MaterialTheme.typography.labelSmall.tabular().copy(
+                                            fontSize = 9.5.sp,
+                                            lineHeight = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        ),
+                                        color = badgeInk,
+                                    )
+                                }
                             }
                         }
                     }
@@ -488,6 +559,7 @@ data class CapsuleTabOption(
     val title: String,
     val badgeCount: Int = 0,
     val id: String = title,
+    val badgeUnit: String = "unread",
 )
 
 /**
@@ -529,7 +601,9 @@ fun LiquidCapsuleTabs(
 
     LazyRow(
         state = listState,
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .selectableGroup(),
         contentPadding = contentPadding,
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -550,6 +624,13 @@ fun LiquidCapsuleTabs(
                 animationSpec = chatMotionSpec(ChatMotion.ease(180)),
                 label = "filter_chip_ink",
             )
+            // Keep "All" uncluttered; show quiet inline numerals on specific filter chips
+            val showInlineCount = option.badgeCount > 0 && index > 0
+            val chipA11yLabel = when {
+                !showInlineCount -> option.title
+                option.badgeUnit.isBlank() -> "${option.title}, ${option.badgeCount}"
+                else -> "${option.title}, ${option.badgeCount} ${option.badgeUnit}"
+            }
             Box(
                 modifier = Modifier
                     .widthIn(min = 48.dp)
@@ -559,21 +640,18 @@ fun LiquidCapsuleTabs(
                         role = Role.Tab,
                         pressedScale = 0.94f,
                     )
-                    .semantics { selected = isSelected },
+                    .semantics(mergeDescendants = true) {
+                        selected = isSelected
+                        contentDescription = chipA11yLabel
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 Row(
                     modifier = Modifier
-                        .heightIn(min = 36.dp)
+                        .clearAndSetSemantics {}
+                        .heightIn(min = 34.dp)
                         .clip(CircleShape)
                         .background(chipBg)
-                        .then(
-                            if (isSelected) {
-                                Modifier
-                            } else {
-                                Modifier.border(1.dp, palette.cardBorder.copy(alpha = 0.65f), CircleShape)
-                            },
-                        )
                         .padding(horizontal = 14.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -586,23 +664,19 @@ fun LiquidCapsuleTabs(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (option.badgeCount > 0) {
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(palette.accent)
-                                .padding(horizontal = 5.dp, vertical = 1.dp),
-                        ) {
-                            Text(
-                                text = option.badgeCount.toString(),
-                                style = MaterialTheme.typography.labelSmall.tabular().copy(
-                                    fontSize = 10.5.sp,
-                                    lineHeight = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                ),
-                                color = Color.White,
-                            )
-                        }
+                    if (showInlineCount) {
+                        Text(
+                            text = if (option.badgeCount > 99) "99+" else option.badgeCount.toString(),
+                            style = MaterialTheme.typography.labelSmall.tabular().copy(
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = if (isSelected) {
+                                activeInk.copy(alpha = 0.72f)
+                            } else {
+                                palette.accentContent
+                            },
+                            maxLines = 1,
+                        )
                     }
                 }
             }
