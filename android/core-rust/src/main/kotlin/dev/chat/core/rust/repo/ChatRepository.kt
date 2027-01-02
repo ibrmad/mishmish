@@ -469,11 +469,19 @@ class ChatRepository(context: Context? = null) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    _authError.value = e.message ?: "Login failed"
+                    Log.w(TAG, "loginWithPassword failed: ${e.message}")
+                    _authError.value = sanitizeAuthError(
+                        e,
+                        fallback = "Couldn't sign in. Check your username and password.",
+                    )
                     _authState.value = AuthState.NeedsLogin
                 }
             }
         }
+    }
+
+    fun clearAuthError() {
+        _authError.value = null
     }
 
     /**
@@ -505,11 +513,16 @@ class ChatRepository(context: Context? = null) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val clean = e.message.orEmpty()
-                    .removePrefix("reason=")
-                    .removePrefix("authentication failed: ")
-                    .trim()
-                Result.failure(IllegalStateException(clean.ifBlank { "Browser sign-in isn't supported on this server" }))
+                Log.w(TAG, "startOidcLogin failed: ${e.message}")
+                Result.failure(
+                    IllegalStateException(
+                        sanitizeAuthError(
+                            e,
+                            fallback = "Browser sign-in isn't supported on this server.",
+                            allowOidcUnsupported = true,
+                        ),
+                    ),
+                )
             }
         }
     }
@@ -562,11 +575,11 @@ class ChatRepository(context: Context? = null) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    val clean = e.message.orEmpty()
-                        .removePrefix("reason=")
-                        .removePrefix("authentication failed: ")
-                        .trim()
-                    _authError.value = clean.ifBlank { "Browser sign-in failed" }
+                    Log.w(TAG, "finishOidcLogin failed: ${e.message}")
+                    _authError.value = sanitizeAuthError(
+                        e,
+                        fallback = "Browser sign-in didn't finish. Try again.",
+                    )
                     _authState.value = AuthState.NeedsLogin
                 } finally {
                     try {
@@ -633,11 +646,11 @@ class ChatRepository(context: Context? = null) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    val clean = e.message.orEmpty()
-                        .removePrefix("reason=")
-                        .removePrefix("authentication failed: ")
-                        .trim()
-                    _authError.value = clean.ifBlank { "Account creation failed" }
+                    Log.w(TAG, "registerWithToken failed: ${e.message}")
+                    _authError.value = sanitizeAuthError(
+                        e,
+                        fallback = "Couldn't create account. Check your details and try again.",
+                    )
                     _authState.value = AuthState.NeedsLogin
                 }
             }
@@ -986,7 +999,17 @@ class ChatRepository(context: Context? = null) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Result.failure(e)
+                val target = rawServer.trim()
+                Log.w(TAG, "discoverHomeserver failed: ${e.message}")
+                Result.failure(
+                    IllegalStateException(
+                        sanitizeAuthError(
+                            e,
+                            fallback = "Can't reach ${target.ifBlank { "that server" }} right now. Check the address and try again.",
+                            serverLabel = target,
+                        ),
+                    ),
+                )
             }
         }
 
@@ -1113,11 +1136,97 @@ class ChatRepository(context: Context? = null) {
         }
     }
 
+    private fun sanitizeAuthError(
+        error: Throwable,
+        fallback: String,
+        serverLabel: String? = null,
+        allowOidcUnsupported: Boolean = false,
+    ): String {
+        val raw = error.message
+            .orEmpty()
+            .removePrefix("reason=")
+            .removePrefix("authentication failed: ")
+            .removePrefix("matrix protocol error: ")
+            .removePrefix("protocol error: ")
+            .removePrefix("network error: ")
+            .removePrefix("invalid URL or server address: ")
+            .trim()
+        val target = serverLabel?.takeIf { it.isNotBlank() } ?: "that server"
+        return when {
+            raw.isEmpty() -> fallback
+            raw.contains("M_USER_IN_USE", ignoreCase = true) ||
+                raw.contains("already taken", ignoreCase = true) ||
+                raw.contains("user id already", ignoreCase = true) ->
+                "That username is already taken."
+            raw.contains("M_INVALID_USERNAME", ignoreCase = true) ||
+                raw.contains("invalid or reserved characters", ignoreCase = true) ->
+                "Use letters, numbers, dots, hyphens, or underscores for your username."
+            raw.contains("M_WEAK_PASSWORD", ignoreCase = true) ||
+                raw.contains("stronger password", ignoreCase = true) ->
+                "Please choose a stronger password."
+            raw.contains("extra signup step", ignoreCase = true) ->
+                "This server requires an extra signup step not supported in the app."
+            raw.contains("invite code", ignoreCase = true) ||
+                raw.contains("registration token", ignoreCase = true) ||
+                raw.contains("invite token", ignoreCase = true) ||
+                (raw.contains("M_UNAUTHORIZED", ignoreCase = true) && raw.contains("token", ignoreCase = true)) ->
+                "That invite code isn't valid or has expired."
+            raw.contains("signups are disabled", ignoreCase = true) ||
+                (
+                    raw.contains("registration", ignoreCase = true) &&
+                        (raw.contains("disabled", ignoreCase = true) || raw.contains("closed", ignoreCase = true) || raw.contains("not allowed", ignoreCase = true))
+                    ) ->
+                "This server isn't accepting new accounts."
+            raw.contains("M_LIMIT_EXCEEDED", ignoreCase = true) ||
+                raw.contains("too many requests", ignoreCase = true) ||
+                raw.contains("429") ->
+                "Too many attempts. Wait a moment and try again."
+            raw.contains("M_FORBIDDEN", ignoreCase = true) ||
+                raw.contains("invalid username", ignoreCase = true) ||
+                raw.contains("invalid password", ignoreCase = true) ||
+                raw.contains("incorrect password", ignoreCase = true) ||
+                raw.contains("wrong password", ignoreCase = true) ||
+                raw.contains("user deactivated", ignoreCase = true) ->
+                "Incorrect username or password."
+            allowOidcUnsupported && (
+                raw.contains("oidc", ignoreCase = true) ||
+                    raw.contains("oauth", ignoreCase = true) ||
+                    raw.contains("msc2965", ignoreCase = true) ||
+                    raw.contains("clientregistration", ignoreCase = true) ||
+                    raw.contains("browser sign-in unavailable", ignoreCase = true)
+                ) ->
+                "Browser sign-in isn't supported on this server."
+            raw.contains("invalid url", ignoreCase = true) ||
+                raw.contains("invalid server", ignoreCase = true) ||
+                raw.contains("invalid homeserver", ignoreCase = true) ||
+                raw.contains("relative url", ignoreCase = true) ||
+                raw.contains("missing host", ignoreCase = true) ->
+                "Enter a valid server address."
+            raw.contains("dns", ignoreCase = true) ||
+                raw.contains("failed to lookup", ignoreCase = true) ||
+                raw.contains("no address associated", ignoreCase = true) ->
+                "Can't find $target. Check the address and try again."
+            raw.contains("connection refused", ignoreCase = true) ->
+                "Server refused the connection."
+            raw.contains("timed out", ignoreCase = true) ->
+                "Timed out reaching $target. Try again."
+            raw.contains("http", ignoreCase = true) ||
+                raw.contains("error sending request", ignoreCase = true) ||
+                raw.contains("certificate", ignoreCase = true) ||
+                raw.contains("tls", ignoreCase = true) ||
+                raw.contains("ssl", ignoreCase = true) ||
+                raw.contains("connection", ignoreCase = true) ->
+                "Can't reach $target right now. Check the address and try again."
+            else -> fallback
+        }
+    }
+
     private fun sanitizeFfiErrorMessage(error: Throwable, fallback: String): String {
         val raw = error.message
             .orEmpty()
             .removePrefix("reason=")
             .removePrefix("authentication failed: ")
+            .removePrefix("matrix protocol error: ")
             .removePrefix("protocol error: ")
             .removePrefix("network error: ")
             .trim()
@@ -1132,6 +1241,20 @@ class ChatRepository(context: Context? = null) {
                 "Use Sign out in Settings to sign out this phone"
             raw.contains("Device name cannot be empty", ignoreCase = true) ->
                 "Enter a device name"
+            raw.contains("your device is not verified", ignoreCase = true) ->
+                "Verify this device in Settings first"
+            raw.contains("already in the room", ignoreCase = true) ||
+                raw.contains("already invited", ignoreCase = true) ->
+                "Already in this chat"
+            raw.contains("M_FORBIDDEN", ignoreCase = true) ||
+                raw.contains("not allowed", ignoreCase = true) ||
+                raw.contains("permission", ignoreCase = true) ->
+                "You don't have permission to do that"
+            raw.contains("user not found", ignoreCase = true) ||
+                raw.contains("no such user", ignoreCase = true) ||
+                raw.contains("unknown user", ignoreCase = true) ||
+                (raw.contains("M_NOT_FOUND", ignoreCase = true) && raw.contains("user", ignoreCase = true)) ->
+                "User not found"
             raw.contains("http", ignoreCase = true) ||
                 raw.contains("dns", ignoreCase = true) ||
                 raw.contains("timed out", ignoreCase = true) ||
@@ -4630,7 +4753,7 @@ class ChatRepository(context: Context? = null) {
                 throw e
             } catch (e: Exception) {
                 if (logOp != null) Log.w(TAG, "$logOp failed: ${e.message}")
-                if (noticeOnError != null) emitNotice(noticeOnError, e)
+                if (noticeOnError != null) emitNotice(noticeOnError, e, logError = logOp == null)
             }
         }
     }
@@ -4645,9 +4768,16 @@ class ChatRepository(context: Context? = null) {
         }
     }
 
-    private fun emitNotice(prefix: String, error: Throwable) {
-        val detail = error.message?.takeIf { it.isNotBlank() }
-        _notices.tryEmit(if (detail != null) "$prefix: $detail" else prefix)
+    private fun emitNotice(prefix: String, error: Throwable, logError: Boolean = true) {
+        if (logError) Log.w(TAG, "$prefix: ${error.message}")
+        val friendly = sanitizeFfiErrorMessage(error, fallback = "")
+        _notices.tryEmit(
+            when {
+                friendly.isEmpty() -> prefix
+                friendly.equals(prefix, ignoreCase = true) -> prefix
+                else -> "$prefix. $friendly"
+            },
+        )
     }
 
     companion object {

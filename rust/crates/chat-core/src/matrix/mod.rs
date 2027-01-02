@@ -562,6 +562,9 @@ pub(super) async fn build_client(
         .http_client(http_client)
         .store_config(store_config)
         .sqlite_store(&sqlite_dir, passphrase)
+        // Keep past encrypted room history private to existing members and avoid experimental
+        // MSC4268 key-bundle uploads blocking invites from unverified devices.
+        .with_enable_share_history_on_invite(false)
         .handle_refresh_tokens()
         .build()
         .await
