@@ -67,6 +67,7 @@ import com.adamglin.phosphoricons.bold.Check
 import com.adamglin.phosphoricons.bold.Checks
 import com.adamglin.phosphoricons.fill.Pause
 import com.adamglin.phosphoricons.fill.Play
+import com.adamglin.phosphoricons.regular.ChatCircleText
 import com.adamglin.phosphoricons.regular.Clock
 import com.adamglin.phosphoricons.regular.FileText
 import com.adamglin.phosphoricons.regular.WarningCircle
@@ -86,6 +87,7 @@ import dev.chat.core.rust.model.ReplyPreviewUi
 import dev.chat.core.rust.model.SendStateUi
 import dev.chat.core.rust.model.SpanKindUi
 import dev.chat.core.rust.model.StyledSpanUi
+import dev.chat.core.rust.model.ThreadSummaryUi
 import dev.chat.core.rust.model.TimelineRowUi
 import dev.chat.core.rust.repo.LinkPreviewUrl
 import dev.chat.feature.timeline.audio.VoicePlaybackState
@@ -1073,6 +1075,67 @@ internal fun ReactionPillsRow(
     }
 }
 
+@Composable
+internal fun ThreadSummaryPill(
+    summary: ThreadSummaryUi,
+    isOwn: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalChatPalette.current
+    val countLabel = if (summary.replyCount == 1) "1 reply" else "${summary.replyCount} replies"
+    val preview = summary.latestSnippet.trim().take(48)
+    Box(
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .tactileClickable(
+                onClick = onClick,
+                role = Role.Button,
+                feedback = TactileFeedback.Tap,
+                pressedScale = 0.96f,
+            ),
+        contentAlignment = if (isOwn) Alignment.CenterEnd else Alignment.CenterStart,
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = palette.cardSurface,
+            border = BorderStroke(0.75.dp, palette.cardBorder),
+        ) {
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 32.dp)
+                    .padding(horizontal = 11.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = PhosphorIcons.Regular.ChatCircleText,
+                    contentDescription = null,
+                    tint = palette.accentContent,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = countLabel,
+                    style = MaterialTheme.typography.labelSmall.tabular(),
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.accentContent,
+                    maxLines = 1,
+                )
+                if (preview.isNotEmpty()) {
+                    Text(
+                        text = preview,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 148.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
 fun TimelineRowUi.previewSnippet(): String = when (val c = content) {
     is MessageContentUi.Text -> c.plainBody
     is MessageContentUi.MediaAlbum -> "Photo album (${c.items.size} items)"
@@ -1080,4 +1143,5 @@ fun TimelineRowUi.previewSnippet(): String = when (val c = content) {
     is MessageContentUi.VideoNote -> "Video note (${c.durationLabel})"
     is MessageContentUi.Sticker -> "${c.emoji} Sticker"
     is MessageContentUi.FileAttachment -> "File · ${c.filename}"
+    is MessageContentUi.Poll -> "Poll · ${c.question}"
 }

@@ -28,6 +28,7 @@ import com.adamglin.phosphoricons.Regular
 import com.adamglin.phosphoricons.bold.ArrowBendUpLeft
 import com.adamglin.phosphoricons.bold.ArrowBendUpRight
 import com.adamglin.phosphoricons.bold.Checks
+import com.adamglin.phosphoricons.regular.ChatCircleText
 import com.adamglin.phosphoricons.regular.Copy
 import com.adamglin.phosphoricons.regular.PencilSimple
 import com.adamglin.phosphoricons.regular.PushPin
@@ -85,7 +86,9 @@ fun MessageActionSheet(
     onDismiss: () -> Unit,
     onReact: (String) -> Unit,
     onReply: () -> Unit,
+    onReplyInThread: (() -> Unit)? = null,
     onForward: () -> Unit = {},
+    onSelect: (() -> Unit)? = null,
     onTogglePin: ((eventId: String, currentlyPinned: Boolean) -> Unit)? = null,
     onSaveSticker: ((MessageContentUi.Sticker) -> Unit)? = null,
     onSaveGif: ((MediaAlbumItemUi) -> Unit)? = null,
@@ -203,6 +206,24 @@ fun MessageActionSheet(
                         },
                     )
 
+                    if (onReplyInThread != null && serverEventId != null && canForward) {
+                        HorizontalDivider(
+                            color = palette.divider,
+                            thickness = 1.dp,
+                            modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                        )
+                        ActionSheetRow(
+                            icon = PhosphorIcons.Regular.ChatCircleText,
+                            label = "Reply in thread",
+                            tint = palette.accentContent,
+                            medallionBg = palette.accentSoft,
+                            onClick = {
+                                onReplyInThread()
+                                onDismiss()
+                            },
+                        )
+                    }
+
                     if (canForward) {
                         HorizontalDivider(
                             color = palette.divider,
@@ -214,6 +235,22 @@ fun MessageActionSheet(
                             label = "Forward",
                             onClick = {
                                 onForward()
+                                onDismiss()
+                            },
+                        )
+                    }
+
+                    if (onSelect != null) {
+                        HorizontalDivider(
+                            color = palette.divider,
+                            thickness = 1.dp,
+                            modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                        )
+                        ActionSheetRow(
+                            icon = PhosphorIcons.Bold.Checks,
+                            label = "Select",
+                            onClick = {
+                                onSelect()
                                 onDismiss()
                             },
                         )

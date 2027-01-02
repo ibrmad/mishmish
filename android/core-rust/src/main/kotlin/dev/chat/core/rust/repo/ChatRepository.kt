@@ -190,6 +190,11 @@ class ChatRepository(context: Context? = null) {
     private val roomObserveJobs = ConcurrentHashMap<String, Job>()
     private val paginationLocks = ConcurrentHashMap<String, Mutex>()
     private val reachedStartRooms = ConcurrentHashMap.newKeySet<String>()
+    private val threadTimelines = ConcurrentHashMap<String, MutableStateFlow<ImmutableList<TimelineRowUi>>>()
+    private val threadSubscriptions = ConcurrentHashMap<String, FfiSubscription>()
+    private val threadObserveJobs = ConcurrentHashMap<String, Job>()
+    private val threadPaginationLocks = ConcurrentHashMap<String, Mutex>()
+    private val reachedStartThreads = ConcurrentHashMap.newKeySet<String>()
     private val dismissedVerificationFlowIds = ConcurrentHashMap.newKeySet<String>()
     private val muteOverrideSeq = AtomicLong(0L)
     private val pendingMuteOverrides = ConcurrentHashMap<String, Pair<Long, Boolean>>()
@@ -1292,6 +1297,12 @@ class ChatRepository(context: Context? = null) {
         pinnedSubscriptions.clear()
         paginationLocks.clear()
         reachedStartRooms.clear()
+        threadObserveJobs.values.forEach { it.cancel() }
+        threadObserveJobs.clear()
+        threadSubscriptions.values.forEach { it.cancel() }
+        threadSubscriptions.clear()
+        threadPaginationLocks.clear()
+        reachedStartThreads.clear()
 
         val sessionToStop = liveSession
         val inMemoryPushEndpoint = pendingPushEndpoint
@@ -1383,6 +1394,7 @@ class ChatRepository(context: Context? = null) {
         _pushStatus.update { it.copy(registered = false, statusDetail = "Signed out") }
         recomputeFolders(emptyList())
         timelines.clear()
+        threadTimelines.clear()
         synchronized(lottieStickerCache) {
             lottieStickerCache.clear()
             lottieStickerCacheChars = 0L
@@ -1397,6 +1409,8 @@ class ChatRepository(context: Context? = null) {
         liveSession = session
         paginationLocks.clear()
         reachedStartRooms.clear()
+        threadPaginationLocks.clear()
+        reachedStartThreads.clear()
         clearLinkPreviewCache()
         _linkPreviewsEnabled.value = secureStore?.loadLinkPreviewsEnabled() ?: false
         dismissedVerificationFlowIds.clear()
@@ -2016,6 +2030,359 @@ class ChatRepository(context: Context? = null) {
         timelineSubscriptions.remove(roomId)?.cancel()
         pinnedSubscriptions.remove(roomId)?.cancel()
         flushPendingDrafts()
+    }
+
+    private fun threadKey(roomId: String, threadRootId: String): String = "$roomId|$threadRootId"
+
+    fun observeThreadTimeline(roomId: String, threadRootId: String): StateFlow<ImmutableList<TimelineRowUi>> {
+        val key = threadKey(roomId, threadRootId)
+        return threadTimelines.getOrPut(key) {
+            val rootRow = timelines[roomId]?.value?.find {
+                it.eventId == threadRootId || it.stableId == threadRootId
+            }
+            MutableStateFlow(
+                if (rootRow != null) persistentListOf(rootRow) else persistentListOf(),
+            )
+        }.asStateFlow()
+    }
+
+    fun startObservingThread(roomId: String, threadRootId: String) {
+        val key = threadKey(roomId, threadRootId)
+        val flow = threadTimelines.getOrPut(key) {
+            val rootRow = timelines[roomId]?.value?.find {
+                it.eventId == threadRootId || it.stableId == threadRootId
+            }
+            MutableStateFlow(if (rootRow != null) persistentListOf(rootRow) else persistentListOf())
+        }
+        val session = liveSession ?: return
+        if (!threadRootId.startsWith("$")) return
+        val startGen = signOutGeneration.get()
+        threadObserveJobs.remove(key)?.cancel()
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val sub = session.subscribeThreadTimeline(
+                    roomId = roomId,
+                    threadRootId = threadRootId,
+                    listener = object : FfiTimelineListener {
+                        override fun onTimelineUpdated(rows: List<FfiTimelineRow>) {
+                            if (liveSession !== session || signOutGeneration.get() != startGen) return
+                            flow.value = rows.map { it.toUi() }.toImmutableList()
+                        }
+                    },
+                )
+                if (!isActive || liveSession !== session || signOutGeneration.get() != startGen) {
+                    sub.cancel()
+                    return@launch
+                }
+                threadSubscriptions.put(key, sub)?.cancel()
+                // Re-check after insert in case signOut/stopObservingThread raced right after put
+                if (!isActive || liveSession !== session || signOutGeneration.get() != startGen) {
+                    threadSubscriptions.remove(key, sub)
+                    sub.cancel()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "startObservingThread($roomId, $threadRootId) failed: ${e.message}")
+            }
+        }
+        threadObserveJobs[key] = job
+        job.start()
+    }
+
+    fun stopObservingThread(roomId: String, threadRootId: String) {
+        val key = threadKey(roomId, threadRootId)
+        threadObserveJobs.remove(key)?.cancel()
+        threadSubscriptions.remove(key)?.cancel()
+    }
+
+    fun paginateOlderThreadMessages(roomId: String, threadRootId: String, limit: Int = 30) {
+        val session = liveSession ?: return
+        if (!threadRootId.startsWith("$")) return
+        val key = threadKey(roomId, threadRootId)
+        if (reachedStartThreads.contains(key)) return
+        val lock = threadPaginationLocks.getOrPut(key) { Mutex() }
+        val startGen = signOutGeneration.get()
+        scope.launch {
+            if (!lock.tryLock()) return@launch
+            try {
+                val reachedStart = session.paginateThreadBackwards(
+                    roomId = roomId,
+                    threadRootId = threadRootId,
+                    limit = limit.coerceIn(1, 200).toUShort(),
+                )
+                if (reachedStart && liveSession === session && signOutGeneration.get() == startGen) {
+                    reachedStartThreads.add(key)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "paginateOlderThreadMessages($roomId, $threadRootId) failed: ${e.message}")
+            } finally {
+                lock.unlock()
+            }
+        }
+    }
+
+    fun sendThreadTextOptimistic(
+        roomId: String,
+        threadRootId: String,
+        body: String,
+        replyTo: ReplyPreviewUi? = null,
+    ) {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return
+        val session = liveSession
+        if (session == null) {
+            val key = threadKey(roomId, threadRootId)
+            val newRow = TimelineRowUi(
+                stableId = "local:${UUID.randomUUID()}",
+                eventId = "local:${UUID.randomUUID()}",
+                senderName = "You",
+                isOwn = true,
+                timeLabel = "now",
+                dateGroupLabel = "Today",
+                sendState = SendStateUi.Sent,
+                showSenderHeader = false,
+                replyTo = replyTo,
+                threadRootId = threadRootId,
+                content = MessageContentUi.Text(
+                    plainBody = trimmed,
+                    spans = persistentListOf(StyledSpanUi(trimmed, SpanKindUi.Plain)),
+                ),
+            )
+            threadTimelines.getOrPut(key) { MutableStateFlow(persistentListOf()) }.update { cur ->
+                (listOf(newRow) + cur).toImmutableList()
+            }
+            timelines[roomId]?.update { rows ->
+                rows.map { row ->
+                    if (row.eventId == threadRootId || row.stableId == threadRootId) {
+                        val nextCount = (row.threadSummary?.replyCount ?: 0) + 1
+                        row.copy(
+                            threadSummary = dev.chat.core.rust.model.ThreadSummaryUi(
+                                replyCount = nextCount,
+                                latestSenderName = "You",
+                                latestSnippet = trimmed,
+                            ),
+                        )
+                    } else {
+                        row
+                    }
+                }.toImmutableList()
+            }
+            return
+        }
+        if (!threadRootId.startsWith("$")) return
+        val replyId = replyTo?.eventId?.takeIf { it.startsWith("$") }
+        launchWithSession(noticeOnError = "Couldn't send thread reply", logOp = "sendThreadText") { live ->
+            live.sendThreadText(roomId, threadRootId, trimmed, replyId)
+        }
+    }
+
+    fun toggleThreadReaction(roomId: String, threadRootId: String, eventId: String, emoji: String) {
+        if (!eventId.startsWith("$") || !threadRootId.startsWith("$")) return
+        launchWithSession(noticeOnError = "Couldn't update reaction", logOp = "toggleThreadReaction") { session ->
+            session.toggleThreadReaction(roomId, threadRootId, eventId, emoji)
+        }
+    }
+
+    fun editThreadMessage(roomId: String, threadRootId: String, eventId: String, newBody: String) {
+        val trimmed = newBody.trim()
+        if (trimmed.isEmpty()) return
+        val session = liveSession
+        if (session == null) {
+            threadTimelines[threadKey(roomId, threadRootId)]?.update { rows ->
+                rows.map { row ->
+                    if (row.eventId == eventId || row.stableId == eventId) {
+                        row.copy(
+                            content = MessageContentUi.Text(
+                                plainBody = trimmed,
+                                spans = persistentListOf(StyledSpanUi(trimmed, SpanKindUi.Plain)),
+                                isEdited = true,
+                            ),
+                        )
+                    } else {
+                        row
+                    }
+                }.toImmutableList()
+            }
+            return
+        }
+        if (!eventId.startsWith("$") || !threadRootId.startsWith("$")) return
+        launchWithSession(noticeOnError = "Couldn't edit message", logOp = "editThreadMessage") { live ->
+            live.editThreadText(roomId, threadRootId, eventId, trimmed)
+        }
+    }
+
+    fun deleteThreadMessage(roomId: String, threadRootId: String, eventId: String) {
+        if (!eventId.startsWith("$") || !threadRootId.startsWith("$")) return
+        launchWithSession(noticeOnError = "Couldn't delete message", logOp = "deleteThreadMessage") { session ->
+            session.redactThreadMessage(roomId, threadRootId, eventId, null)
+        }
+    }
+
+    fun createPoll(
+        roomId: String,
+        question: String,
+        options: List<String>,
+        maxSelections: Int = 1,
+        isDisclosed: Boolean = true,
+        threadRootId: String? = null,
+    ) {
+        val cleanQuestion = question.trim().take(300)
+        val cleanOptions = options.map { it.trim().take(200) }.filter { it.isNotEmpty() }.take(20)
+        if (cleanQuestion.isEmpty() || cleanOptions.size < 2) {
+            _notices.tryEmit("Add a question and at least two options")
+            return
+        }
+        val clampedMax = maxSelections.coerceIn(1, cleanOptions.size)
+        val session = liveSession
+        if (session == null) {
+            val pollId = "local_poll:${UUID.randomUUID()}"
+            val pollRow = TimelineRowUi(
+                stableId = pollId,
+                eventId = pollId,
+                senderName = "You",
+                isOwn = true,
+                timeLabel = "now",
+                dateGroupLabel = "Today",
+                sendState = SendStateUi.Sent,
+                showSenderHeader = false,
+                threadRootId = threadRootId,
+                content = MessageContentUi.Poll(
+                    question = cleanQuestion,
+                    isDisclosed = isDisclosed,
+                    maxSelections = clampedMax,
+                    options = cleanOptions.mapIndexed { idx, text ->
+                        dev.chat.core.rust.model.PollOptionUi(
+                            id = "opt_${idx + 1}",
+                            text = text,
+                            voteCount = 0,
+                            selectedByMe = false,
+                        )
+                    }.toImmutableList(),
+                    totalVotes = 0,
+                    isEnded = false,
+                    isEdited = false,
+                ),
+            )
+            if (threadRootId != null) {
+                threadTimelines.getOrPut(threadKey(roomId, threadRootId)) { MutableStateFlow(persistentListOf()) }
+                    .update { (listOf(pollRow) + it).toImmutableList() }
+            } else {
+                timelines.getOrPut(roomId) { MutableStateFlow(seedTimeline(roomId)) }
+                    .update { (listOf(pollRow) + it).toImmutableList() }
+            }
+            return
+        }
+        launchWithSession(noticeOnError = "Couldn't create poll", logOp = "createPoll") { live ->
+            live.sendPoll(
+                roomId = roomId,
+                question = cleanQuestion,
+                options = cleanOptions,
+                maxSelections = clampedMax.toUInt(),
+                isDisclosed = isDisclosed,
+                threadRootId = threadRootId?.takeIf { it.startsWith("$") },
+            )
+        }
+    }
+
+    fun votePoll(
+        roomId: String,
+        pollEventId: String,
+        selectedOptionIds: List<String>,
+        threadRootId: String? = null,
+    ) {
+        val session = liveSession
+        if (session == null) {
+            val selectedSet = selectedOptionIds.toSet()
+            val updateRows: (ImmutableList<TimelineRowUi>) -> ImmutableList<TimelineRowUi> = { rows ->
+                rows.map { row ->
+                    val content = row.content
+                    if ((row.eventId == pollEventId || row.stableId == pollEventId) &&
+                        content is MessageContentUi.Poll && !content.isEnded
+                    ) {
+                        val updatedOpts = content.options.map { opt ->
+                            val wasSelected = opt.selectedByMe
+                            val nowSelected = opt.id in selectedSet
+                            val nextCount = when {
+                                !content.isDisclosed -> 0
+                                wasSelected == nowSelected -> opt.voteCount
+                                nowSelected -> opt.voteCount + 1
+                                else -> (opt.voteCount - 1).coerceAtLeast(0)
+                            }
+                            opt.copy(voteCount = nextCount, selectedByMe = nowSelected)
+                        }.toImmutableList()
+                        val anyMine = updatedOpts.any { it.selectedByMe }
+                        val hadMine = content.options.any { it.selectedByMe }
+                        val nextTotal = when {
+                            !content.isDisclosed -> 0
+                            anyMine == hadMine -> content.totalVotes
+                            anyMine -> content.totalVotes + 1
+                            else -> (content.totalVotes - 1).coerceAtLeast(0)
+                        }
+                        row.copy(content = content.copy(options = updatedOpts, totalVotes = nextTotal))
+                    } else {
+                        row
+                    }
+                }.toImmutableList()
+            }
+            if (threadRootId != null) {
+                threadTimelines[threadKey(roomId, threadRootId)]?.update(updateRows)
+            } else {
+                timelines[roomId]?.update(updateRows)
+            }
+            return
+        }
+        if (!pollEventId.startsWith("$")) return
+        launchWithSession(noticeOnError = "Couldn't submit vote", logOp = "votePoll") { live ->
+            live.votePoll(
+                roomId = roomId,
+                pollStartEventId = pollEventId,
+                selectedOptionIds = selectedOptionIds,
+                threadRootId = threadRootId?.takeIf { it.startsWith("$") },
+            )
+        }
+    }
+
+    fun endPoll(
+        roomId: String,
+        pollEventId: String,
+        summaryText: String = "",
+        threadRootId: String? = null,
+    ) {
+        val session = liveSession
+        if (session == null) {
+            val updateRows: (ImmutableList<TimelineRowUi>) -> ImmutableList<TimelineRowUi> = { rows ->
+                rows.map { row ->
+                    val content = row.content
+                    if ((row.eventId == pollEventId || row.stableId == pollEventId) &&
+                        content is MessageContentUi.Poll
+                    ) {
+                        row.copy(content = content.copy(isEnded = true))
+                    } else {
+                        row
+                    }
+                }.toImmutableList()
+            }
+            if (threadRootId != null) {
+                threadTimelines[threadKey(roomId, threadRootId)]?.update(updateRows)
+            } else {
+                timelines[roomId]?.update(updateRows)
+            }
+            _notices.tryEmit("Poll closed")
+            return
+        }
+        if (!pollEventId.startsWith("$")) return
+        launchWithSession(noticeOnError = "Couldn't end poll", logOp = "endPoll") { live ->
+            live.endPoll(
+                roomId = roomId,
+                pollStartEventId = pollEventId,
+                summaryText = summaryText,
+                threadRootId = threadRootId?.takeIf { it.startsWith("$") },
+            )
+            if (liveSession === live) _notices.tryEmit("Poll closed")
+        }
     }
 
     fun updateRoomDraft(roomId: String, text: String) {
@@ -2686,6 +3053,20 @@ class ChatRepository(context: Context? = null) {
     fun leaveRoom(roomId: String, onLeft: () -> Unit = {}) {
         clearRoomDraft(roomId)
         stopObservingRoom(roomId)
+        val threadPrefix = "$roomId|"
+        threadObserveJobs.keys.filter { it.startsWith(threadPrefix) }.forEach { key ->
+            threadObserveJobs.remove(key)?.cancel()
+        }
+        threadSubscriptions.keys.filter { it.startsWith(threadPrefix) }.forEach { key ->
+            threadSubscriptions.remove(key)?.cancel()
+        }
+        threadTimelines.keys.filter { it.startsWith(threadPrefix) }.forEach { key ->
+            threadTimelines.remove(key)
+        }
+        threadPaginationLocks.keys.filter { it.startsWith(threadPrefix) }.forEach { key ->
+            threadPaginationLocks.remove(key)
+        }
+        reachedStartThreads.removeIf { it.startsWith(threadPrefix) }
         timelines.remove(roomId)
         paginationLocks.remove(roomId)
         reachedStartRooms.remove(roomId)
@@ -3467,178 +3848,227 @@ class ChatRepository(context: Context? = null) {
      * to the target room so per-file encryption keys are never reused across rooms.
      */
     fun forwardMessage(targetRoomId: String, row: TimelineRowUi) {
+        forwardMessages(targetRoomId, listOf(row))
+    }
+
+    /**
+     * Forwards one or more messages in chronological order into [targetRoomId].
+     */
+    fun forwardMessages(targetRoomId: String, rows: List<TimelineRowUi>) {
+        if (rows.isEmpty()) return
         val targetName = _rooms.value.find { it.roomId == targetRoomId }?.displayName ?: "chat"
         if (liveSession == null) {
             val flow = timelines.getOrPut(targetRoomId) { MutableStateFlow(seedTimeline(targetRoomId)) }
-            val copy = row.copy(
-                stableId = "local:${UUID.randomUUID()}",
-                eventId = null,
-                senderName = "You",
-                isOwn = true,
-                timeLabel = "now",
-                sendState = SendStateUi.Sent,
-                showSenderHeader = false,
-                replyTo = null,
-                reactions = persistentListOf(),
+            val copies = rows.map { row ->
+                row.copy(
+                    stableId = "local:${UUID.randomUUID()}",
+                    eventId = null,
+                    senderName = "You",
+                    isOwn = true,
+                    timeLabel = "now",
+                    sendState = SendStateUi.Sent,
+                    showSenderHeader = false,
+                    replyTo = null,
+                    threadRootId = null,
+                    threadSummary = null,
+                    reactions = persistentListOf(),
+                )
+            }
+            flow.update { list -> (copies.reversed() + list).toImmutableList() }
+            _notices.tryEmit(
+                if (copies.size == 1) "Forwarded to $targetName"
+                else "Forwarded ${copies.size} messages to $targetName",
             )
-            flow.update { list -> (listOf(copy) + list).toImmutableList() }
-            _notices.tryEmit("Forwarded to $targetName")
             return
         }
 
-        launchWithSession(noticeOnError = "Couldn't forward message", logOp = "forwardMessage") { session ->
-            when (val c = row.content) {
-                is MessageContentUi.Text -> {
-                    val body = c.plainBody.trim()
-                    if (body.isEmpty() ||
-                        body == "Message deleted" ||
-                        body.startsWith("Unable to decrypt") ||
-                        body == "Unencrypted media blocked in this private chat"
-                    ) {
-                        return@launchWithSession
-                    }
-                    session.sendText(targetRoomId, body, null)
+        launchWithSession(noticeOnError = "Couldn't forward messages", logOp = "forwardMessages") { session ->
+            var forwardedCount = 0
+            for (row in rows) {
+                if (liveSession !== session) return@launchWithSession
+                if (forwardSingleRow(session, targetRoomId, row)) {
+                    forwardedCount++
                 }
+            }
+            if (liveSession === session && forwardedCount > 0) {
+                _notices.tryEmit(
+                    if (forwardedCount == 1) "Forwarded to $targetName"
+                    else "Forwarded $forwardedCount messages to $targetName",
+                )
+            }
+        }
+    }
 
-                is MessageContentUi.MediaAlbum -> {
-                    if (c.items.isEmpty()) return@launchWithSession
-                    var sentAny = false
-                    for (item in c.items) {
-                        if (!item.mxcUri.startsWith("mxc://")) continue
-                        val resolved = resolveMediaFile(
-                            MatrixMediaRequest(
-                                mxcUri = item.mxcUri,
-                                encryptedFileJson = item.encryptedFileJson,
-                                isThumbnail = false,
-                            ),
-                        ) ?: continue
-                        if (liveSession !== session) return@launchWithSession
-                        val (mime, ext) = mediaTransferManager.sniffMediaMimeAndExt(resolved, item.isVideo)
-                        session.sendAttachmentFile(
-                            roomId = targetRoomId,
-                            filePath = resolved.absolutePath,
-                            mimeType = mime,
-                            caption = item.caption,
-                            displayFilename = "media_${System.currentTimeMillis()}_fwd.$ext",
-                        )
-                        sentAny = true
-                    }
-                    if (!sentAny) {
-                        if (liveSession === session) _notices.tryEmit("Couldn't download media to forward")
-                        return@launchWithSession
+    private suspend fun forwardSingleRow(
+        session: FfiMatrixSession,
+        targetRoomId: String,
+        row: TimelineRowUi,
+    ): Boolean {
+        when (val c = row.content) {
+            is MessageContentUi.Text -> {
+                val body = c.plainBody.trim()
+                if (body.isEmpty() ||
+                    body == "Message deleted" ||
+                    body.startsWith("Unable to decrypt") ||
+                    body == "Unencrypted media blocked in this private chat"
+                ) {
+                    return false
+                }
+                session.sendText(targetRoomId, body, null)
+                return true
+            }
+
+            is MessageContentUi.Poll -> {
+                val summary = buildString {
+                    append(c.question)
+                    c.options.forEachIndexed { idx, opt ->
+                        append('\n')
+                        append("${idx + 1}. ${opt.text}")
                     }
                 }
+                session.sendText(targetRoomId, summary, null)
+                return true
+            }
 
-                is MessageContentUi.FileAttachment -> {
+            is MessageContentUi.MediaAlbum -> {
+                if (c.items.isEmpty()) return false
+                var sentAny = false
+                for (item in c.items) {
+                    if (!item.mxcUri.startsWith("mxc://")) continue
                     val resolved = resolveMediaFile(
                         MatrixMediaRequest(
-                            mxcUri = c.mxcUri,
-                            encryptedFileJson = c.encryptedFileJson,
+                            mxcUri = item.mxcUri,
+                            encryptedFileJson = item.encryptedFileJson,
                             isThumbnail = false,
                         ),
-                    )
-                    if (liveSession !== session) return@launchWithSession
-                    if (resolved == null || !resolved.exists()) {
-                        _notices.tryEmit("Couldn't download file to forward")
-                        return@launchWithSession
-                    }
-                    session.sendAttachmentFile(
-                        roomId = targetRoomId,
-                        filePath = resolved.absolutePath,
-                        mimeType = c.mimeType.ifBlank { "application/octet-stream" },
-                        caption = null,
-                        displayFilename = c.filename,
-                    )
-                }
-
-                is MessageContentUi.VoiceNote -> {
-                    val resolved = resolveMediaFile(
-                        MatrixMediaRequest(
-                            mxcUri = c.mxcUri,
-                            encryptedFileJson = c.encryptedFileJson,
-                            isThumbnail = false,
-                        ),
-                    )
-                    if (liveSession !== session) return@launchWithSession
-                    if (resolved == null || !resolved.exists()) {
-                        _notices.tryEmit("Couldn't download voice note to forward")
-                        return@launchWithSession
-                    }
-                    val (audioMime, audioExt) = mediaTransferManager.sniffAudioMimeAndExt(resolved)
-                    val ctx = appContext ?: return@launchWithSession
-                    val tempDir = File(ctx.cacheDir, "outgoing_media").apply { mkdirs() }
-                    val stagedVoice = File(
-                        tempDir,
-                        "voice_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.$audioExt",
-                    )
-                    try {
-                        resolved.copyTo(stagedVoice, overwrite = true)
-                        val durationMs = parseDurationLabelMs(c.durationLabel)
-                        val waveBytes = ByteArray(c.waveform.size) { i -> c.waveform[i].coerceIn(5, 100).toByte() }
-                        session.sendVoiceNoteFile(
-                            roomId = targetRoomId,
-                            filePath = stagedVoice.absolutePath,
-                            mimeType = audioMime,
-                            durationMs = durationMs.toULong(),
-                            waveform = waveBytes,
-                        )
-                    } finally {
-                        stagedVoice.delete()
-                    }
-                }
-
-                is MessageContentUi.VideoNote -> {
-                    val resolved = resolveMediaFile(
-                        MatrixMediaRequest(
-                            mxcUri = c.mxcUri,
-                            encryptedFileJson = c.encryptedFileJson,
-                            isThumbnail = false,
-                        ),
-                    )
-                    if (liveSession !== session) return@launchWithSession
-                    if (resolved == null || !resolved.exists()) {
-                        _notices.tryEmit("Couldn't download video to forward")
-                        return@launchWithSession
-                    }
-                    val (mime, ext) = mediaTransferManager.sniffMediaMimeAndExt(resolved, isVideoHint = true)
+                    ) ?: continue
+                    if (liveSession !== session) return sentAny
+                    val (mime, ext) = mediaTransferManager.sniffMediaMimeAndExt(resolved, item.isVideo)
                     session.sendAttachmentFile(
                         roomId = targetRoomId,
                         filePath = resolved.absolutePath,
                         mimeType = mime,
-                        caption = null,
+                        caption = item.caption,
                         displayFilename = "media_${System.currentTimeMillis()}_fwd.$ext",
                     )
+                    sentAny = true
                 }
-
-                is MessageContentUi.Sticker -> {
-                    if (c.mxcUri.startsWith("mxc://")) {
-                        val resolved = resolveMediaFile(
-                            MatrixMediaRequest(
-                                mxcUri = c.mxcUri,
-                                encryptedFileJson = c.encryptedFileJson,
-                                isThumbnail = false,
-                            ),
-                        )
-                        if (liveSession !== session) return@launchWithSession
-                        if (resolved == null || !resolved.exists()) {
-                            _notices.tryEmit("Couldn't download sticker to forward")
-                            return@launchWithSession
-                        }
-                        session.sendStickerFile(
-                            roomId = targetRoomId,
-                            body = c.shortcode.ifBlank { c.emoji },
-                            filePath = resolved.absolutePath,
-                            mimeType = c.mimeType.ifBlank { "image/png" },
-                            width = 512u,
-                            height = 512u,
-                        )
-                    } else {
-                        session.sendText(targetRoomId, c.emoji, null)
-                    }
+                if (!sentAny && liveSession === session) {
+                    _notices.tryEmit("Couldn't download media to forward")
                 }
+                return sentAny
             }
-            if (liveSession === session) {
-                _notices.tryEmit("Forwarded to $targetName")
+
+            is MessageContentUi.FileAttachment -> {
+                val resolved = resolveMediaFile(
+                    MatrixMediaRequest(
+                        mxcUri = c.mxcUri,
+                        encryptedFileJson = c.encryptedFileJson,
+                        isThumbnail = false,
+                    ),
+                )
+                if (liveSession !== session) return false
+                if (resolved == null || !resolved.exists()) {
+                    _notices.tryEmit("Couldn't download file to forward")
+                    return false
+                }
+                session.sendAttachmentFile(
+                    roomId = targetRoomId,
+                    filePath = resolved.absolutePath,
+                    mimeType = c.mimeType.ifBlank { "application/octet-stream" },
+                    caption = null,
+                    displayFilename = c.filename,
+                )
+                return true
+            }
+
+            is MessageContentUi.VoiceNote -> {
+                val resolved = resolveMediaFile(
+                    MatrixMediaRequest(
+                        mxcUri = c.mxcUri,
+                        encryptedFileJson = c.encryptedFileJson,
+                        isThumbnail = false,
+                    ),
+                )
+                if (liveSession !== session) return false
+                if (resolved == null || !resolved.exists()) {
+                    _notices.tryEmit("Couldn't download voice note to forward")
+                    return false
+                }
+                val (audioMime, audioExt) = mediaTransferManager.sniffAudioMimeAndExt(resolved)
+                val ctx = appContext ?: return false
+                val tempDir = File(ctx.cacheDir, "outgoing_media").apply { mkdirs() }
+                val stagedVoice = File(
+                    tempDir,
+                    "voice_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.$audioExt",
+                )
+                try {
+                    resolved.copyTo(stagedVoice, overwrite = true)
+                    val durationMs = parseDurationLabelMs(c.durationLabel)
+                    val waveBytes = ByteArray(c.waveform.size) { i -> c.waveform[i].coerceIn(5, 100).toByte() }
+                    session.sendVoiceNoteFile(
+                        roomId = targetRoomId,
+                        filePath = stagedVoice.absolutePath,
+                        mimeType = audioMime,
+                        durationMs = durationMs.toULong(),
+                        waveform = waveBytes,
+                    )
+                } finally {
+                    stagedVoice.delete()
+                }
+                return true
+            }
+
+            is MessageContentUi.VideoNote -> {
+                val resolved = resolveMediaFile(
+                    MatrixMediaRequest(
+                        mxcUri = c.mxcUri,
+                        encryptedFileJson = c.encryptedFileJson,
+                        isThumbnail = false,
+                    ),
+                )
+                if (liveSession !== session) return false
+                if (resolved == null || !resolved.exists()) {
+                    _notices.tryEmit("Couldn't download video to forward")
+                    return false
+                }
+                val (mime, ext) = mediaTransferManager.sniffMediaMimeAndExt(resolved, isVideoHint = true)
+                session.sendAttachmentFile(
+                    roomId = targetRoomId,
+                    filePath = resolved.absolutePath,
+                    mimeType = mime,
+                    caption = null,
+                    displayFilename = "media_${System.currentTimeMillis()}_fwd.$ext",
+                )
+                return true
+            }
+
+            is MessageContentUi.Sticker -> {
+                if (c.mxcUri.startsWith("mxc://")) {
+                    val resolved = resolveMediaFile(
+                        MatrixMediaRequest(
+                            mxcUri = c.mxcUri,
+                            encryptedFileJson = c.encryptedFileJson,
+                            isThumbnail = false,
+                        ),
+                    )
+                    if (liveSession !== session) return false
+                    if (resolved == null || !resolved.exists()) {
+                        _notices.tryEmit("Couldn't download sticker to forward")
+                        return false
+                    }
+                    session.sendStickerFile(
+                        roomId = targetRoomId,
+                        body = c.shortcode.ifBlank { c.emoji },
+                        filePath = resolved.absolutePath,
+                        mimeType = c.mimeType.ifBlank { "image/png" },
+                        width = 512u,
+                        height = 512u,
+                    )
+                } else {
+                    session.sendText(targetRoomId, c.emoji, null)
+                }
+                return true
             }
         }
     }
@@ -4062,6 +4492,63 @@ class ChatRepository(context: Context? = null) {
         if (!eventId.startsWith("$")) return
         launchWithSession(noticeOnError = "Couldn't delete message", logOp = "deleteMessage") { session ->
             session.redactMessage(roomId, eventId, null)
+        }
+    }
+
+    fun deleteMessages(roomId: String, eventIds: List<String>, threadRootId: String? = null) {
+        val cleanIds = eventIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanIds.isEmpty()) return
+        val session = liveSession
+        if (session == null) {
+            val idSet = cleanIds.toSet()
+            val redactRows: (ImmutableList<TimelineRowUi>) -> ImmutableList<TimelineRowUi> = { rows ->
+                rows.map { row ->
+                    if (row.eventId in idSet || row.stableId in idSet) {
+                        row.copy(
+                            content = MessageContentUi.Text(
+                                plainBody = "Message deleted",
+                                spans = persistentListOf(StyledSpanUi("Message deleted", SpanKindUi.Italic)),
+                            ),
+                        )
+                    } else {
+                        row
+                    }
+                }.toImmutableList()
+            }
+            if (threadRootId != null) {
+                threadTimelines[threadKey(roomId, threadRootId)]?.update(redactRows)
+            } else {
+                timelines[roomId]?.update(redactRows)
+            }
+            if (cleanIds.size > 1) _notices.tryEmit("Deleted ${cleanIds.size} messages")
+            return
+        }
+        val validIds = cleanIds.filter { it.startsWith("$") }
+        if (validIds.isEmpty()) return
+        launchWithSession(noticeOnError = "Couldn't delete messages", logOp = "deleteMessages") { live ->
+            var deleted = 0
+            for (eid in validIds) {
+                if (liveSession !== live) return@launchWithSession
+                try {
+                    if (threadRootId != null && threadRootId.startsWith("$")) {
+                        live.redactThreadMessage(roomId, threadRootId, eid, null)
+                    } else {
+                        live.redactMessage(roomId, eid, null)
+                    }
+                    deleted++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "deleteMessages($roomId, $eid) failed: ${e.message}")
+                }
+            }
+            if (liveSession === live) {
+                when {
+                    deleted == 0 -> _notices.tryEmit("Couldn't delete messages")
+                    deleted < validIds.size -> _notices.tryEmit("Deleted $deleted of ${validIds.size} messages")
+                    deleted > 1 -> _notices.tryEmit("Deleted $deleted messages")
+                }
+            }
         }
     }
 

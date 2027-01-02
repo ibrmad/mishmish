@@ -102,6 +102,21 @@ data class ReplyPreviewUi(
 )
 
 @Immutable
+data class ThreadSummaryUi(
+    val replyCount: Int,
+    val latestSenderName: String,
+    val latestSnippet: String,
+)
+
+@Immutable
+data class PollOptionUi(
+    val id: String,
+    val text: String,
+    val voteCount: Int,
+    val selectedByMe: Boolean,
+)
+
+@Immutable
 sealed interface MessageContentUi {
     @Immutable
     data class Text(
@@ -154,6 +169,17 @@ sealed interface MessageContentUi {
         val mimeType: String,
         val sizeBytes: Long? = null,
     ) : MessageContentUi
+
+    @Immutable
+    data class Poll(
+        val question: String,
+        val isDisclosed: Boolean,
+        val maxSelections: Int,
+        val options: ImmutableList<PollOptionUi>,
+        val totalVotes: Int,
+        val isEnded: Boolean = false,
+        val isEdited: Boolean = false,
+    ) : MessageContentUi
 }
 
 @Immutable
@@ -175,6 +201,8 @@ data class TimelineRowUi(
     val sendState: SendStateUi,
     val showSenderHeader: Boolean,
     val replyTo: ReplyPreviewUi? = null,
+    val threadRootId: String? = null,
+    val threadSummary: ThreadSummaryUi? = null,
     val reactions: ImmutableList<ReactionUi> = persistentListOf(),
     val readBy: ImmutableList<ReadReceiptUserUi> = persistentListOf(),
     val content: MessageContentUi,
@@ -187,6 +215,7 @@ data class TimelineRowUi(
             is MessageContentUi.VideoNote -> "video_note"
             is MessageContentUi.Sticker -> "sticker"
             is MessageContentUi.FileAttachment -> "file"
+            is MessageContentUi.Poll -> "poll"
         }
 }
 

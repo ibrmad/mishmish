@@ -59,6 +59,7 @@ import com.adamglin.PhosphorIcons
 import com.adamglin.phosphoricons.Bold
 import com.adamglin.phosphoricons.Fill
 import com.adamglin.phosphoricons.Regular
+import com.adamglin.phosphoricons.bold.ArrowBendUpRight
 import com.adamglin.phosphoricons.bold.ArrowLeft
 import com.adamglin.phosphoricons.bold.CaretDown
 import com.adamglin.phosphoricons.bold.CaretUp
@@ -66,7 +67,9 @@ import com.adamglin.phosphoricons.bold.X
 import com.adamglin.phosphoricons.fill.Phone
 import com.adamglin.phosphoricons.fill.PushPin
 import com.adamglin.phosphoricons.fill.VideoCamera
+import com.adamglin.phosphoricons.regular.Copy
 import com.adamglin.phosphoricons.regular.MagnifyingGlass
+import com.adamglin.phosphoricons.regular.Trash
 import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.FocusLiftWell
 import dev.chat.core.design.components.SyncStatusBanner
@@ -88,6 +91,8 @@ import dev.chat.core.rust.model.SyncStatusUi
 
 internal val TimelinePinnedBannerHeight = 52.dp
 
+private enum class TimelineHeaderMode { Normal, Search, Selection }
+
 @Composable
 internal fun TimelineTopBar(
     room: RoomSummaryUi,
@@ -97,6 +102,14 @@ internal fun TimelineTopBar(
     showBackButton: Boolean,
     typingNames: List<String>,
     syncStatus: SyncStatusUi,
+    selectedCount: Int = 0,
+    canCopySelected: Boolean = false,
+    canForwardSelected: Boolean = false,
+    canDeleteSelected: Boolean = false,
+    onClearSelection: () -> Unit = {},
+    onCopySelected: () -> Unit = {},
+    onForwardSelected: () -> Unit = {},
+    onDeleteSelected: () -> Unit = {},
     isSearchOpen: Boolean,
     inChatQuery: String,
     matchCount: Int,
@@ -120,8 +133,13 @@ internal fun TimelineTopBar(
 ) {
     val palette = LocalChatPalette.current
     val reduced = rememberReducedMotion()
+    val headerMode = when {
+        selectedCount > 0 -> TimelineHeaderMode.Selection
+        isSearchOpen -> TimelineHeaderMode.Search
+        else -> TimelineHeaderMode.Normal
+    }
     val dividerAlpha by animateFloatAsState(
-        targetValue = if (headerElevated || isSearchOpen) 0.72f else 0f,
+        targetValue = if (headerElevated || headerMode != TimelineHeaderMode.Normal) 0.72f else 0f,
         animationSpec = chatMotionSpec(ChatMotion.ease(180)),
         label = "timeline_header_divider_alpha",
     )
@@ -132,7 +150,7 @@ internal fun TimelineTopBar(
     ) {
         Column(modifier = Modifier.statusBarsPadding()) {
             AnimatedContent(
-                targetState = isSearchOpen,
+                targetState = headerMode,
                 transitionSpec = {
                     if (reduced) {
                         fadeIn(tween(1)) togetherWith fadeOut(tween(1))
@@ -140,102 +158,155 @@ internal fun TimelineTopBar(
                         fadeIn(tween(180)) togetherWith fadeOut(tween(140))
                     }
                 },
-                label = "timeline_header_search_mode",
-            ) { searching ->
-                if (searching) {
-                    TimelineSearchHeaderRow(
-                        headerHeight = headerHeight,
-                        query = inChatQuery,
-                        matchCount = matchCount,
-                        activeMatchCursor = activeMatchCursor,
-                        onQueryChange = onQueryChange,
-                        onCloseSearch = onCloseSearch,
-                        onOlderMatch = onOlderMatch,
-                        onNewerMatch = onNewerMatch,
-                    )
-                } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = headerHeight)
-                            .padding(horizontal = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (showBackButton) {
-                            TopBarActionIcon(
-                                icon = PhosphorIcons.Bold.ArrowLeft,
-                                contentDescription = "Back",
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                onClick = onBack,
-                                iconModifier = Modifier.mirrorInRtl(),
-                            )
-                        } else {
-                            Spacer(Modifier.width(12.dp))
-                        }
-
-                        val roomAvatarModel = remember(room.avatarMxc) { matrixAvatarRequest(room.avatarMxc) }
+                label = "timeline_header_mode",
+            ) { mode ->
+                when (mode) {
+                    TimelineHeaderMode.Selection -> {
                         Row(
                             modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(14.dp))
-                                .tactileClickable(
-                                    onClick = onOpenRoomInfo,
-                                    pressedScale = 0.97f,
-                                )
-                                .padding(vertical = 4.dp, horizontal = 4.dp),
+                                .fillMaxWidth()
+                                .heightIn(min = headerHeight)
+                                .padding(horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            TactileAvatar(
-                                seedKey = room.roomId,
-                                displayName = room.displayName,
-                                avatarModel = roomAvatarModel,
-                                size = 40.dp,
-                                modifier = Modifier.chatSharedElement("room_avatar_${room.roomId}"),
+                            TopBarActionIcon(
+                                icon = PhosphorIcons.Bold.X,
+                                contentDescription = "Cancel selection",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                onClick = onClearSelection,
                             )
-                            Spacer(Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = room.displayName,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.chatSharedBounds("room_name_${room.roomId}"),
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "$selectedCount selected",
+                                style = MaterialTheme.typography.titleMedium.tabular(),
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (canCopySelected) {
+                                TopBarActionIcon(
+                                    icon = PhosphorIcons.Regular.Copy,
+                                    contentDescription = "Copy selected",
+                                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.86f),
+                                    onClick = onCopySelected,
                                 )
-                                if (typingNames.isNotEmpty()) {
-                                    TypingIndicatorLabel(
-                                        typingNames = typingNames,
-                                        isDirect = room.isDirect,
-                                    )
-                                } else {
-                                    Text(
-                                        text = if (room.isDirect) "Direct chat" else "Group chat",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = palette.secondaryText,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                            }
+                            if (canForwardSelected) {
+                                TopBarActionIcon(
+                                    icon = PhosphorIcons.Bold.ArrowBendUpRight,
+                                    contentDescription = "Forward selected",
+                                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.86f),
+                                    onClick = onForwardSelected,
+                                )
+                            }
+                            if (canDeleteSelected) {
+                                TopBarActionIcon(
+                                    icon = PhosphorIcons.Regular.Trash,
+                                    contentDescription = "Delete selected",
+                                    tint = palette.destructive,
+                                    onClick = onDeleteSelected,
+                                )
                             }
                         }
-                        TopBarActionIcon(
-                            icon = PhosphorIcons.Regular.MagnifyingGlass,
-                            contentDescription = "Search in chat",
-                            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.86f),
-                            onClick = onOpenSearch,
+                    }
+
+                    TimelineHeaderMode.Search -> {
+                        TimelineSearchHeaderRow(
+                            headerHeight = headerHeight,
+                            query = inChatQuery,
+                            matchCount = matchCount,
+                            activeMatchCursor = activeMatchCursor,
+                            onQueryChange = onQueryChange,
+                            onCloseSearch = onCloseSearch,
+                            onOlderMatch = onOlderMatch,
+                            onNewerMatch = onNewerMatch,
                         )
-                        TopBarActionIcon(
-                            icon = PhosphorIcons.Fill.Phone,
-                            contentDescription = "Voice call",
-                            tint = palette.onlineGreen,
-                            onClick = onStartVoiceCall,
-                        )
-                        TopBarActionIcon(
-                            icon = PhosphorIcons.Fill.VideoCamera,
-                            contentDescription = "Video call",
-                            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.86f),
-                            onClick = onStartVideoCall,
-                        )
+                    }
+
+                    TimelineHeaderMode.Normal -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = headerHeight)
+                                .padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (showBackButton) {
+                                TopBarActionIcon(
+                                    icon = PhosphorIcons.Bold.ArrowLeft,
+                                    contentDescription = "Back",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    onClick = onBack,
+                                    iconModifier = Modifier.mirrorInRtl(),
+                                )
+                            } else {
+                                Spacer(Modifier.width(12.dp))
+                            }
+
+                            val roomAvatarModel = remember(room.avatarMxc) { matrixAvatarRequest(room.avatarMxc) }
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .tactileClickable(
+                                        onClick = onOpenRoomInfo,
+                                        pressedScale = 0.97f,
+                                    )
+                                    .padding(vertical = 4.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TactileAvatar(
+                                    seedKey = room.roomId,
+                                    displayName = room.displayName,
+                                    avatarModel = roomAvatarModel,
+                                    size = 40.dp,
+                                    modifier = Modifier.chatSharedElement("room_avatar_${room.roomId}"),
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = room.displayName,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.chatSharedBounds("room_name_${room.roomId}"),
+                                    )
+                                    if (typingNames.isNotEmpty()) {
+                                        TypingIndicatorLabel(
+                                            typingNames = typingNames,
+                                            isDirect = room.isDirect,
+                                        )
+                                    } else {
+                                        Text(
+                                            text = if (room.isDirect) "Direct chat" else "Group chat",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.secondaryText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                            TopBarActionIcon(
+                                icon = PhosphorIcons.Regular.MagnifyingGlass,
+                                contentDescription = "Search in chat",
+                                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.86f),
+                                onClick = onOpenSearch,
+                            )
+                            TopBarActionIcon(
+                                icon = PhosphorIcons.Fill.Phone,
+                                contentDescription = "Voice call",
+                                tint = palette.onlineGreen,
+                                onClick = onStartVoiceCall,
+                            )
+                            TopBarActionIcon(
+                                icon = PhosphorIcons.Fill.VideoCamera,
+                                contentDescription = "Video call",
+                                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.86f),
+                                onClick = onStartVideoCall,
+                            )
+                        }
                     }
                 }
             }
@@ -246,7 +317,7 @@ internal fun TimelineTopBar(
         }
 
         AnimatedVisibility(
-            visible = pinnedCount > 0 && !isSearchOpen,
+            visible = pinnedCount > 0 && headerMode == TimelineHeaderMode.Normal,
             enter = if (reduced) {
                 fadeIn(tween(1))
             } else {

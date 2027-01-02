@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -101,6 +102,7 @@ import dev.chat.core.rust.repo.ChatRepository
 import dev.chat.core.rust.repo.PaginateResult
 import dev.chat.feature.timeline.audio.VoicePlaybackController
 import dev.chat.feature.timeline.audio.VoiceRecorderController
+import dev.chat.feature.timeline.components.CreatePollSheet
 import dev.chat.feature.timeline.components.ExpressionPreviewItem
 import dev.chat.feature.timeline.components.ExpressionPreviewOverlay
 import dev.chat.feature.timeline.components.ExpressionTray
@@ -114,6 +116,7 @@ import dev.chat.feature.timeline.components.MentionAutocompleteLogic
 import dev.chat.feature.timeline.components.MessageActionSheet
 import dev.chat.feature.timeline.components.MessageComposer
 import dev.chat.feature.timeline.components.RoomInfoScreen
+import dev.chat.feature.timeline.components.ThreadScreen
 import dev.chat.feature.timeline.components.TimelineBubbleRow
 import dev.chat.feature.timeline.components.TimelineJumpToLatestPill
 import dev.chat.feature.timeline.components.TimelinePinnedBannerHeight
@@ -121,7 +124,12 @@ import dev.chat.feature.timeline.components.TimelineTopBar
 import dev.chat.feature.timeline.components.VideoNoteRecorderOverlay
 import dev.chat.feature.timeline.components.previewSnippet
 import java.io.File
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableSet
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -494,7 +502,53 @@ fun TimelineScreen(
         }
     }
     var actionMenuRow by remember(room.roomId) { mutableStateOf<TimelineRowUi?>(null) }
-    var forwardTargetRow by remember(room.roomId) { mutableStateOf<TimelineRowUi?>(null) }
+    var forwardTargetRows by remember(room.roomId) { mutableStateOf<ImmutableList<TimelineRowUi>?>(null) }
+    var activeThreadRootId by rememberSaveable(room.roomId) { mutableStateOf<String?>(null) }
+    var showCreatePoll by remember(room.roomId) { mutableStateOf(false) }
+    var selectedStableIds by remember(room.roomId) { mutableStateOf<ImmutableSet<String>>(persistentSetOf()) }
+    var showDeleteSelectedDialog by remember(room.roomId) { mutableStateOf(false) }
+    val isSelectionMode = selectedStableIds.isNotEmpty()
+    LaunchedEffect(rows) {
+        if (selectedStableIds.isNotEmpty()) {
+            val presentIds = rows.map { it.stableId }.toSet()
+            val pruned = selectedStableIds.filter { it in presentIds }.toImmutableSet()
+            if (pruned.size != selectedStableIds.size) {
+                selectedStableIds = pruned
+            }
+        }
+    }
+    val selectedRowsChronological = remember(rows, selectedStableIds) {
+        if (selectedStableIds.isEmpty()) emptyList()
+        else rows.filter { it.stableId in selectedStableIds }.asReversed()
+    }
+    val copyableSelectedRows = remember(selectedRowsChronological) {
+        selectedRowsChronological.filter { row ->
+            when (val c = row.content) {
+                is MessageContentUi.Text -> c.plainBody.isNotBlank() &&
+                    c.plainBody != "Message deleted" &&
+                    !c.plainBody.startsWith("Unable to decrypt") &&
+                    c.plainBody != "Unencrypted media blocked in this private chat"
+                is MessageContentUi.Poll -> c.question.isNotBlank()
+                else -> false
+            }
+        }
+    }
+    val forwardableSelectedRows = remember(selectedRowsChronological) {
+        selectedRowsChronological.filter { row ->
+            val t = row.content as? MessageContentUi.Text
+            t == null || (t.plainBody.isNotBlank() &&
+                t.plainBody != "Message deleted" &&
+                !t.plainBody.startsWith("Unable to decrypt") &&
+                t.plainBody != "Unencrypted media blocked in this private chat")
+        }
+    }
+    val deletableSelectedEventIds = remember(selectedRowsChronological) {
+        selectedRowsChronological
+            .filter { row ->
+                row.isOwn && (row.content as? MessageContentUi.Text)?.plainBody != "Message deleted"
+            }
+            .mapNotNull { it.eventId?.takeIf { id -> id.startsWith("$") || id.startsWith("local") } }
+    }
     var activeHeroGallery by remember(room.roomId) {
         mutableStateOf<Pair<List<HeroPhotoPayload>, Int>?>(null)
     }
@@ -648,8 +702,9 @@ fun TimelineScreen(
         }
     }
 
-    BackHandler(enabled = isSearchOpen || expressionTrayExpanded || stickerDrawerOpen) {
+    BackHandler(enabled = isSelectionMode || isSearchOpen || expressionTrayExpanded || stickerDrawerOpen) {
         when {
+            isSelectionMode -> selectedStableIds = persistentSetOf()
             isSearchOpen -> {
                 isSearchOpen = false
                 inChatQuery = ""
@@ -667,7 +722,11 @@ fun TimelineScreen(
         } else {
             val needle = q.lowercase()
             rows.mapIndexedNotNull { idx, row ->
-                val text = (row.content as? MessageContentUi.Text)?.plainBody.orEmpty()
+                val text = when (val c = row.content) {
+                    is MessageContentUi.Text -> c.plainBody
+                    is MessageContentUi.Poll -> "${c.question} ${c.options.joinToString(" ") { it.text }}"
+                    else -> ""
+                }
                 if (text.lowercase().contains(needle) || row.senderName.lowercase().contains(needle)) {
                     idx
                 } else {
@@ -806,7 +865,8 @@ fun TimelineScreen(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .then(if (isSelectionMode) Modifier.navigationBarsPadding() else Modifier),
             ) {
                 if (rows.isEmpty()) {
                     androidx.compose.animation.AnimatedVisibility(
@@ -942,6 +1002,15 @@ fun TimelineScreen(
                                 groupedWithNext = groupedWithNext,
                                 highlighted = activeHighlightKey != null &&
                                     row.matchesTargetEventId(activeHighlightKey),
+                                selectionMode = isSelectionMode,
+                                isSelected = row.stableId in selectedStableIds,
+                                onToggleSelect = {
+                                    selectedStableIds = if (row.stableId in selectedStableIds) {
+                                        (selectedStableIds - row.stableId).toImmutableSet()
+                                    } else {
+                                        (selectedStableIds + row.stableId).toImmutableSet()
+                                    }
+                                },
                                 playbackStateFlow = playbackController.state,
                                 onToggleVoicePlay = { stableId, mxcUri, encryptedFileJson ->
                                     playbackController.togglePlay(
@@ -994,6 +1063,24 @@ fun TimelineScreen(
                                 linkPreviewsEnabled = linkPreviewsEnabled,
                                 linkPreviewsByUrl = linkPreviewsByUrl,
                                 onRequestLinkPreview = repository::requestLinkPreview,
+                                onOpenThread = { rootId ->
+                                    stickerDrawerOpen = false
+                                    expressionTrayExpanded = false
+                                    activeThreadRootId = rootId
+                                },
+                                onVotePoll = { optionIds ->
+                                    repository.votePoll(
+                                        roomId = room.roomId,
+                                        pollEventId = row.eventId ?: row.stableId,
+                                        selectedOptionIds = optionIds,
+                                    )
+                                },
+                                onEndPoll = {
+                                    repository.endPoll(
+                                        roomId = room.roomId,
+                                        pollEventId = row.eventId ?: row.stableId,
+                                    )
+                                },
                                 onReply = {
                                     if (editTarget != null) {
                                         editTarget = null
@@ -1048,6 +1135,48 @@ fun TimelineScreen(
                     showBackButton = showBackButton,
                     typingNames = typingNames,
                     syncStatus = syncStatus,
+                    selectedCount = selectedStableIds.size,
+                    canCopySelected = copyableSelectedRows.isNotEmpty(),
+                    canForwardSelected = forwardableSelectedRows.isNotEmpty(),
+                    canDeleteSelected = deletableSelectedEventIds.isNotEmpty(),
+                    onClearSelection = { selectedStableIds = persistentSetOf() },
+                    onCopySelected = {
+                        val combined = if (copyableSelectedRows.size == 1) {
+                            when (val c = copyableSelectedRows.first().content) {
+                                is MessageContentUi.Text -> c.plainBody
+                                is MessageContentUi.Poll -> c.question
+                                else -> ""
+                            }
+                        } else {
+                            copyableSelectedRows.joinToString("\n") { sel ->
+                                val body = when (val c = sel.content) {
+                                    is MessageContentUi.Text -> c.plainBody
+                                    is MessageContentUi.Poll -> "Poll: ${c.question}"
+                                    else -> ""
+                                }
+                                "${sel.senderName}: $body"
+                            }
+                        }
+                        if (combined.isNotEmpty()) {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Messages", combined))
+                            repository.emitNoticeMessage(
+                                if (copyableSelectedRows.size == 1) "Copied"
+                                else "Copied ${copyableSelectedRows.size} messages",
+                            )
+                        }
+                        selectedStableIds = persistentSetOf()
+                    },
+                    onForwardSelected = {
+                        if (forwardableSelectedRows.isNotEmpty()) {
+                            forwardTargetRows = forwardableSelectedRows.toImmutableList()
+                        }
+                    },
+                    onDeleteSelected = {
+                        if (deletableSelectedEventIds.isNotEmpty()) {
+                            showDeleteSelectedDialog = true
+                        }
+                    },
                     isSearchOpen = isSearchOpen,
                     inChatQuery = inChatQuery,
                     matchCount = searchMatchIndices.size,
@@ -1142,152 +1271,159 @@ fun TimelineScreen(
                 }
             }
 
-            key(room.roomId) {
-            MessageComposer(
-                draft = draft,
-                onDraftChange = { next ->
-                    val wasBlank = draft.isBlank()
-                    draft = next
-                    hasEditedDraftInRoom = true
-                    if (editTarget == null) {
-                        repository.updateRoomDraft(room.roomId, next)
-                    }
-                    if (wasBlank && next.isNotBlank()) {
-                        repository.setTyping(room.roomId, true)
-                    } else if (!wasBlank && next.isBlank()) {
-                        repository.setTyping(room.roomId, false)
-                    }
-                },
-                replyTarget = replyTarget,
-                onClearReply = { replyTarget = null },
-                editingPreview = editTarget?.second,
-                onCancelEdit = {
-                    editTarget = null
-                    draft = stashedUnsentDraft.orEmpty()
-                    stashedUnsentDraft = null
-                },
-                mentionSuggestions = mentionSuggestions,
-                onSelectMention = { member ->
-                    val match = activeMentionMatch
-                    if (match != null) {
-                        val updated = MentionAutocompleteLogic.applyReplacement(draft, match, member)
-                        draft = updated
-                        hasEditedDraftInRoom = true
-                        if (editTarget == null) {
-                            repository.updateRoomDraft(room.roomId, updated)
-                        }
-                    }
-                },
-                suggestedStickers = suggestedStickers,
-                onSelectSuggestedSticker = { sticker ->
-                    unreadDividerTargetId = null
-                    repository.sendStickerOptimistic(room.roomId, sticker, "Suggested")
-                    draft = ""
-                    if (editTarget == null) {
-                        repository.clearRoomDraft(room.roomId)
-                    }
-                    pendingAutoScroll++
-                },
-                stickerDrawerOpen = stickerDrawerOpen,
-                onToggleStickerDrawer = {
-                    if (stickerDrawerOpen) {
-                        expressionTrayExpanded = false
-                        stickerDrawerOpen = false
-                        composerFocusRequester.requestFocus()
-                        keyboardController?.show()
-                    } else {
-                        focusManager.clearFocus(force = true)
-                        keyboardController?.hide()
-                        expressionTrayOpenNonce++
-                        stickerDrawerOpen = true
-                    }
-                },
-                onComposerFocused = {
-                    if (stickerDrawerOpen) {
-                        expressionTrayExpanded = false
-                        stickerDrawerOpen = false
-                    }
-                },
-                focusRequester = composerFocusRequester,
-                hasAudioPermission = hasAudioPermission,
-                isRecording = isRecording,
-                isRecordingLocked = isRecordingLocked,
-                recordingSeconds = recordingSeconds,
-                recordingAmplitude = recordingAmplitude,
-                onRequestAudioPermission = {
-                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                },
-                onStartRecording = {
-                    val granted = ContextCompat.checkSelfPermission(
-                        context,
-                        Manifest.permission.RECORD_AUDIO,
-                    ) == PackageManager.PERMISSION_GRANTED
-                    hasAudioPermission = granted
-                    if (granted) {
-                        recorderController.start()
-                    } else {
-                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        false
-                    }
-                },
-                onLockRecording = recorderController::lock,
-                onCancelRecording = { recorderController.finish(send = false) },
-                onSendHoldRecording = {
-                    recorderController.finish(
-                        send = true,
-                        minDurationMs = 450L,
-                        onTooShort = {
-                            repository.emitNoticeMessage("Hold to record a voice note")
+            if (!isSelectionMode) {
+                key(room.roomId) {
+                    MessageComposer(
+                        draft = draft,
+                        onDraftChange = { next ->
+                            val wasBlank = draft.isBlank()
+                            draft = next
+                            hasEditedDraftInRoom = true
+                            if (editTarget == null) {
+                                repository.updateRoomDraft(room.roomId, next)
+                            }
+                            if (wasBlank && next.isNotBlank()) {
+                                repository.setTyping(room.roomId, true)
+                            } else if (!wasBlank && next.isBlank()) {
+                                repository.setTyping(room.roomId, false)
+                            }
                         },
-                    ) { file, elapsedMs, samples ->
-                        unreadDividerTargetId = null
-                        repository.sendVoiceNote(room.roomId, file, elapsedMs, samples)
-                        pendingAutoScroll++
-                    }
-                },
-                onSendRecording = {
-                    recorderController.finish(send = true) { file, elapsedMs, samples ->
-                        unreadDividerTargetId = null
-                        repository.sendVoiceNote(room.roomId, file, elapsedMs, samples)
-                        pendingAutoScroll++
-                    }
-                },
-                onSendText = {
-                    val textToSend = draft.trim()
-                    val editing = editTarget
-                    if (editing != null) {
-                        repository.editMessage(room.roomId, editing.first, draft)
-                        editTarget = null
-                        draft = stashedUnsentDraft.orEmpty()
-                        stashedUnsentDraft = null
-                    } else if (textToSend.isNotEmpty()) {
-                        unreadDividerTargetId = null
-                        repository.sendTextOptimistic(room.roomId, draft, replyTarget)
-                        replyTarget = null
-                        pendingAutoScroll++
-                        draft = ""
-                        repository.clearRoomDraft(room.roomId)
-                    } else {
-                        draft = ""
-                        repository.clearRoomDraft(room.roomId)
-                    }
-                },
-                onPickMedia = {
-                    mediaPickerLauncher.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                        replyTarget = replyTarget,
+                        onClearReply = { replyTarget = null },
+                        editingPreview = editTarget?.second,
+                        onCancelEdit = {
+                            editTarget = null
+                            draft = stashedUnsentDraft.orEmpty()
+                            stashedUnsentDraft = null
+                        },
+                        mentionSuggestions = mentionSuggestions,
+                        onSelectMention = { member ->
+                            val match = activeMentionMatch
+                            if (match != null) {
+                                val updated = MentionAutocompleteLogic.applyReplacement(draft, match, member)
+                                draft = updated
+                                hasEditedDraftInRoom = true
+                                if (editTarget == null) {
+                                    repository.updateRoomDraft(room.roomId, updated)
+                                }
+                            }
+                        },
+                        suggestedStickers = suggestedStickers,
+                        onSelectSuggestedSticker = { sticker ->
+                            unreadDividerTargetId = null
+                            repository.sendStickerOptimistic(room.roomId, sticker, "Suggested")
+                            draft = ""
+                            if (editTarget == null) {
+                                repository.clearRoomDraft(room.roomId)
+                            }
+                            pendingAutoScroll++
+                        },
+                        stickerDrawerOpen = stickerDrawerOpen,
+                        onToggleStickerDrawer = {
+                            if (stickerDrawerOpen) {
+                                expressionTrayExpanded = false
+                                stickerDrawerOpen = false
+                                composerFocusRequester.requestFocus()
+                                keyboardController?.show()
+                            } else {
+                                focusManager.clearFocus(force = true)
+                                keyboardController?.hide()
+                                expressionTrayOpenNonce++
+                                stickerDrawerOpen = true
+                            }
+                        },
+                        onComposerFocused = {
+                            if (stickerDrawerOpen) {
+                                expressionTrayExpanded = false
+                                stickerDrawerOpen = false
+                            }
+                        },
+                        focusRequester = composerFocusRequester,
+                        hasAudioPermission = hasAudioPermission,
+                        isRecording = isRecording,
+                        isRecordingLocked = isRecordingLocked,
+                        recordingSeconds = recordingSeconds,
+                        recordingAmplitude = recordingAmplitude,
+                        onRequestAudioPermission = {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                        onStartRecording = {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO,
+                            ) == PackageManager.PERMISSION_GRANTED
+                            hasAudioPermission = granted
+                            if (granted) {
+                                recorderController.start()
+                            } else {
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                false
+                            }
+                        },
+                        onLockRecording = recorderController::lock,
+                        onCancelRecording = { recorderController.finish(send = false) },
+                        onSendHoldRecording = {
+                            recorderController.finish(
+                                send = true,
+                                minDurationMs = 450L,
+                                onTooShort = {
+                                    repository.emitNoticeMessage("Hold to record a voice note")
+                                },
+                            ) { file, elapsedMs, samples ->
+                                unreadDividerTargetId = null
+                                repository.sendVoiceNote(room.roomId, file, elapsedMs, samples)
+                                pendingAutoScroll++
+                            }
+                        },
+                        onSendRecording = {
+                            recorderController.finish(send = true) { file, elapsedMs, samples ->
+                                unreadDividerTargetId = null
+                                repository.sendVoiceNote(room.roomId, file, elapsedMs, samples)
+                                pendingAutoScroll++
+                            }
+                        },
+                        onSendText = {
+                            val textToSend = draft.trim()
+                            val editing = editTarget
+                            if (editing != null) {
+                                repository.editMessage(room.roomId, editing.first, draft)
+                                editTarget = null
+                                draft = stashedUnsentDraft.orEmpty()
+                                stashedUnsentDraft = null
+                            } else if (textToSend.isNotEmpty()) {
+                                unreadDividerTargetId = null
+                                repository.sendTextOptimistic(room.roomId, draft, replyTarget)
+                                replyTarget = null
+                                pendingAutoScroll++
+                                draft = ""
+                                repository.clearRoomDraft(room.roomId)
+                            } else {
+                                draft = ""
+                                repository.clearRoomDraft(room.roomId)
+                            }
+                        },
+                        onPickMedia = {
+                            mediaPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                            )
+                        },
+                        onTakePhoto = { requestCameraAndCapture(isVideo = false) },
+                        onRecordVideo = { requestCameraAndCapture(isVideo = true) },
+                        onRecordVideoNote = { requestVideoNoteRecorder() },
+                        onPickFile = {
+                            filePickerLauncher.launch(arrayOf("*/*"))
+                        },
+                        onCreatePoll = {
+                            stickerDrawerOpen = false
+                            expressionTrayExpanded = false
+                            showCreatePoll = true
+                        },
                     )
-                },
-                onTakePhoto = { requestCameraAndCapture(isVideo = false) },
-                onRecordVideo = { requestCameraAndCapture(isVideo = true) },
-                onRecordVideoNote = { requestVideoNoteRecorder() },
-                onPickFile = {
-                    filePickerLauncher.launch(arrayOf("*/*"))
-                },
-            )
+                }
             }
 
             AnimatedVisibility(
-                visible = stickerDrawerOpen,
+                visible = stickerDrawerOpen && !isSelectionMode,
                 enter = if (reduced) {
                     fadeIn(tween(1))
                 } else {
@@ -1401,6 +1537,50 @@ fun TimelineScreen(
                     onBack()
                 },
             )
+        }
+
+        AnimatedVisibility(
+            visible = activeThreadRootId != null,
+            enter = if (reduced) {
+                fadeIn(tween(1))
+            } else {
+                slideInHorizontally(
+                    animationSpec = tween(240, easing = ChatMotion.EaseOutQuint),
+                    initialOffsetX = { rtlSign * (it / 5) },
+                ) + fadeIn(tween(200))
+            },
+            exit = if (reduced) {
+                fadeOut(tween(1))
+            } else {
+                slideOutHorizontally(
+                    animationSpec = tween(180, easing = ChatMotion.EaseOutQuint),
+                    targetOffsetX = { rtlSign * (it / 5) },
+                ) + fadeOut(tween(150))
+            },
+        ) {
+            activeThreadRootId?.let { rootId ->
+                ThreadScreen(
+                    room = room,
+                    threadRootEventId = rootId,
+                    repository = repository,
+                    playbackStateFlow = playbackController.state,
+                    onToggleVoicePlay = { stableId, mxcUri, encryptedFileJson ->
+                        playbackController.togglePlay(
+                            stableId = stableId,
+                            mxcUri = mxcUri,
+                            encryptedFileJson = encryptedFileJson,
+                            resolver = repository::resolveMediaFile,
+                        )
+                    },
+                    onSeekVoice = playbackController::seekTo,
+                    onCycleVoiceSpeed = playbackController::cycleSpeed,
+                    onOpenPhoto = ::openPhotoInGallery,
+                    onOpenVideo = { activeHeroVideo = it },
+                    linkPreviewsEnabled = linkPreviewsEnabled,
+                    linkPreviewsByUrl = linkPreviewsByUrl,
+                    onBack = { activeThreadRootId = null },
+                )
+            }
         }
 
         activeHeroGallery?.let { (photos, initialIdx) ->
@@ -1528,8 +1708,30 @@ fun TimelineScreen(
                         snippet = selectedRow.previewSnippet(),
                     )
                 },
+                onReplyInThread = {
+                    stickerDrawerOpen = false
+                    expressionTrayExpanded = false
+                    activeThreadRootId = selectedRow.eventId ?: selectedRow.stableId
+                },
                 onForward = {
-                    forwardTargetRow = selectedRow
+                    forwardTargetRows = persistentListOf(selectedRow)
+                },
+                onSelect = {
+                    if (isRecording) {
+                        recorderController.finish(send = false)
+                    }
+                    if (editTarget != null) {
+                        editTarget = null
+                        draft = stashedUnsentDraft.orEmpty()
+                        stashedUnsentDraft = null
+                    }
+                    replyTarget = null
+                    stickerDrawerOpen = false
+                    expressionTrayExpanded = false
+                    isSearchOpen = false
+                    inChatQuery = ""
+                    activeMatchCursor = 0
+                    selectedStableIds = persistentSetOf(selectedRow.stableId)
                 },
                 onTogglePin = { eventId, currentlyPinned ->
                     if (currentlyPinned) {
@@ -1562,17 +1764,99 @@ fun TimelineScreen(
             )
         }
 
-        forwardTargetRow?.let { rowToForward ->
+        forwardTargetRows?.let { rowsToForward ->
             val allRooms by repository.rooms.collectAsStateWithLifecycle()
             ForwardTargetBottomSheet(
-                row = rowToForward,
+                rows = rowsToForward,
                 currentRoomId = room.roomId,
                 rooms = allRooms,
                 onSelectRoom = { targetRoom ->
-                    forwardTargetRow = null
-                    repository.forwardMessage(targetRoom.roomId, rowToForward)
+                    forwardTargetRows = null
+                    selectedStableIds = persistentSetOf()
+                    repository.forwardMessages(targetRoom.roomId, rowsToForward)
                 },
-                onDismiss = { forwardTargetRow = null },
+                onDismiss = { forwardTargetRows = null },
+            )
+        }
+
+        if (showCreatePoll) {
+            CreatePollSheet(
+                onCreatePoll = { question, options, maxSelections, isDisclosed ->
+                    unreadDividerTargetId = null
+                    repository.createPoll(
+                        roomId = room.roomId,
+                        question = question,
+                        options = options,
+                        maxSelections = maxSelections,
+                        isDisclosed = isDisclosed,
+                    )
+                    pendingAutoScroll++
+                },
+                onDismiss = { showCreatePoll = false },
+            )
+        }
+
+        if (showDeleteSelectedDialog) {
+            val count = deletableSelectedEventIds.size
+            val hasOthersSelected = count < selectedStableIds.size
+            AlertDialog(
+                onDismissRequest = { showDeleteSelectedDialog = false },
+                containerColor = palette.cardSurface,
+                shape = RoundedCornerShape(26.dp),
+                title = {
+                    BlurBehindWindow()
+                    Text(
+                        text = if (count == 1) "Delete message?" else "Delete $count messages?",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                },
+                text = {
+                    Text(
+                        text = when {
+                            hasOthersSelected && count == 1 ->
+                                "Only your 1 selected message will be deleted for everyone in this chat."
+                            hasOthersSelected ->
+                                "Only your $count selected messages will be deleted for everyone in this chat."
+                            count == 1 ->
+                                "This message will be removed for everyone in this chat."
+                            else ->
+                                "Your $count selected messages will be removed for everyone in this chat."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.secondaryText,
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            val ids = deletableSelectedEventIds.toList()
+                            showDeleteSelectedDialog = false
+                            selectedStableIds = persistentSetOf()
+                            repository.deleteMessages(room.roomId, ids)
+                        },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.destructiveFill,
+                            contentColor = androidx.compose.ui.graphics.Color.White,
+                        ),
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text("Delete", style = MaterialTheme.typography.labelLarge)
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { showDeleteSelectedDialog = false },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = "Cancel",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.secondaryText,
+                        )
+                    }
+                },
             )
         }
 

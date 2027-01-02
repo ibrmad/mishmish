@@ -49,7 +49,7 @@ import kotlinx.collections.immutable.ImmutableList
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ForwardTargetBottomSheet(
-    row: TimelineRowUi,
+    rows: ImmutableList<TimelineRowUi>,
     currentRoomId: String,
     rooms: ImmutableList<RoomSummaryUi>,
     onSelectRoom: (RoomSummaryUi) -> Unit,
@@ -67,7 +67,16 @@ internal fun ForwardTargetBottomSheet(
         // Surface other chats first while still allowing forwarding to the same chat
         matching.sortedBy { it.roomId == currentRoomId }
     }
-    val snippet = remember(row) { row.previewSnippet().take(90) }
+    val title = if (rows.size <= 1) "Forward message" else "Forward ${rows.size} messages"
+    val snippet = remember(rows) {
+        if (rows.size == 1) {
+            rows.first().previewSnippet().take(90)
+        } else {
+            val firstPreview = rows.firstOrNull()?.previewSnippet()?.take(56).orEmpty()
+            if (firstPreview.isNotEmpty()) "$firstPreview + ${rows.size - 1} more"
+            else "${rows.size} selected messages"
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -84,7 +93,7 @@ internal fun ForwardTargetBottomSheet(
                 .padding(horizontal = 20.dp),
         ) {
             Text(
-                text = "Forward message",
+                text = title,
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.onSurface,
             )
@@ -147,10 +156,11 @@ internal fun ForwardTargetBottomSheet(
                                 .padding(horizontal = 4.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            val avatarModel = remember(target.avatarMxc) { matrixAvatarRequest(target.avatarMxc) }
                             TactileAvatar(
                                 seedKey = target.roomId,
                                 displayName = target.displayName,
-                                avatarModel = matrixAvatarRequest(target.avatarMxc),
+                                avatarModel = avatarModel,
                                 size = 44.dp,
                             )
                             Spacer(Modifier.width(12.dp))

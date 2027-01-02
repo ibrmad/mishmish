@@ -5,17 +5,23 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -37,12 +43,17 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.adamglin.PhosphorIcons
+import com.adamglin.phosphoricons.Bold
 import com.adamglin.phosphoricons.Fill
+import com.adamglin.phosphoricons.bold.Check
 import com.adamglin.phosphoricons.fill.Heart
 import dev.chat.core.design.components.ChatHaptics
 import dev.chat.core.design.components.ChatMotion
@@ -70,6 +81,10 @@ fun TimelineBubbleRow(
     groupedWithPrevious: Boolean = false,
     groupedWithNext: Boolean = false,
     highlighted: Boolean = false,
+    inThreadView: Boolean = false,
+    selectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: () -> Unit = {},
     playbackStateFlow: StateFlow<VoicePlaybackState>,
     onToggleVoicePlay: (stableId: String, mxcUri: String, encryptedFileJson: String?) -> Unit,
     onSeekVoice: (stableId: String, fraction: Float) -> Unit,
@@ -82,6 +97,9 @@ fun TimelineBubbleRow(
     linkPreviewsEnabled: Boolean = false,
     linkPreviewsByUrl: ImmutableMap<String, LinkPreviewUi> = persistentMapOf(),
     onRequestLinkPreview: (String) -> Unit = {},
+    onOpenThread: (threadRootEventId: String) -> Unit = {},
+    onVotePoll: (List<String>) -> Unit = {},
+    onEndPoll: () -> Unit = {},
     onReply: () -> Unit,
     onReplyQuoteClick: (eventId: String) -> Unit = {},
     onDoubleTapReact: () -> Unit,
@@ -142,56 +160,31 @@ fun TimelineBubbleRow(
     var heartBurstSeq by remember { mutableIntStateOf(0) }
 
     val triggerDoubleTap = {
-        ChatHaptics.confirm(view)
-        if (!reduced) heartBurstSeq++
-        onDoubleTapReact()
+        if (selectionMode) {
+            ChatHaptics.tap(view)
+            onToggleSelect()
+        } else {
+            ChatHaptics.confirm(view)
+            if (!reduced) heartBurstSeq++
+            onDoubleTapReact()
+        }
     }
 
     val triggerLongPress = {
-        ChatHaptics.grip(view)
-        onLongPress()
+        if (selectionMode) {
+            ChatHaptics.tap(view)
+            onToggleSelect()
+        } else {
+            ChatHaptics.grip(view)
+            onLongPress()
+        }
     }
 
-    SwipeToReplyBox(
-        onTriggerReply = onReply,
-        contentAlignment = alignment,
-        modifier = modifier
-            .semantics {
-                customActions = listOf(
-                    CustomAccessibilityAction("Reply") {
-                        onReply()
-                        true
-                    },
-                    CustomAccessibilityAction("Message actions") {
-                        onLongPress()
-                        true
-                    },
-                )
-            }
-            .then(
-                if (popProgress != null) {
-                    Modifier.graphicsLayer {
-                        val p = popProgress.value
-                        val s = 0.95f + 0.05f * p
-                        scaleX = s
-                        scaleY = s
-                        alpha = p.coerceIn(0f, 1f)
-                        translationY = (1f - p) * 16.dp.toPx()
-                        transformOrigin = if (row.isOwn) {
-                            TransformOrigin(0.95f, 0.92f)
-                        } else {
-                            TransformOrigin(0.05f, 0.92f)
-                        }
-                    }
-                } else {
-                    Modifier
-                },
-            ),
-    ) {
+    val bubbleBody: @Composable () -> Unit = {
         Box(contentAlignment = Alignment.Center) {
             Column(
                 horizontalAlignment = if (row.isOwn) Alignment.End else Alignment.Start,
-                modifier = Modifier.widthIn(max = 312.dp),
+                modifier = Modifier.widthIn(max = if (selectionMode) 280.dp else 312.dp),
             ) {
                 when (val content = row.content) {
                     is MessageContentUi.Sticker -> {
@@ -212,7 +205,14 @@ fun TimelineBubbleRow(
                             timeLabel = row.timeLabel,
                             sendState = row.sendState,
                             resolveVideoThumbnailFile = resolveVideoThumbnailFile,
-                            onClick = { onVideoNoteClick(content.mxcUri, content.encryptedFileJson) },
+                            onClick = {
+                                if (selectionMode) {
+                                    ChatHaptics.tap(view)
+                                    onToggleSelect()
+                                } else {
+                                    onVideoNoteClick(content.mxcUri, content.encryptedFileJson)
+                                }
+                            },
                             onDoubleTapReact = triggerDoubleTap,
                             onLongPress = triggerLongPress,
                         )
@@ -229,7 +229,14 @@ fun TimelineBubbleRow(
                         ) {
                             Column(
                                 modifier = Modifier.combinedClickable(
-                                    onClick = { content.items.firstOrNull()?.let(onPhotoClick) },
+                                    onClick = {
+                                        if (selectionMode) {
+                                            ChatHaptics.tap(view)
+                                            onToggleSelect()
+                                        } else {
+                                            content.items.firstOrNull()?.let(onPhotoClick)
+                                        }
+                                    },
                                     onDoubleClick = triggerDoubleTap,
                                     onLongClick = triggerLongPress,
                                 ),
@@ -238,7 +245,14 @@ fun TimelineBubbleRow(
                                     MediaAlbumMosaic(
                                         items = content.items,
                                         aspectRatio = content.aspectRatio,
-                                        onItemClick = onPhotoClick,
+                                        onItemClick = { item ->
+                                            if (selectionMode) {
+                                                ChatHaptics.tap(view)
+                                                onToggleSelect()
+                                            } else {
+                                                onPhotoClick(item)
+                                            }
+                                        },
                                         resolveVideoThumbnailFile = resolveVideoThumbnailFile,
                                     )
                                     if (singleCaption == null) {
@@ -312,7 +326,12 @@ fun TimelineBubbleRow(
                                 Row(
                                     modifier = Modifier
                                         .combinedClickable(
-                                            onClick = {},
+                                            onClick = {
+                                                if (selectionMode) {
+                                                    ChatHaptics.tap(view)
+                                                    onToggleSelect()
+                                                }
+                                            },
                                             onDoubleClick = triggerDoubleTap,
                                             onLongClick = triggerLongPress,
                                         )
@@ -339,7 +358,12 @@ fun TimelineBubbleRow(
                                 Column(
                                     modifier = Modifier
                                         .combinedClickable(
-                                            onClick = {},
+                                            onClick = {
+                                                if (selectionMode) {
+                                                    ChatHaptics.tap(view)
+                                                    onToggleSelect()
+                                                }
+                                            },
                                             onDoubleClick = triggerDoubleTap,
                                             onLongClick = triggerLongPress,
                                         )
@@ -360,7 +384,14 @@ fun TimelineBubbleRow(
                                             reply = reply,
                                             isOwn = row.isOwn,
                                             textColor = textColor,
-                                            onClick = { onReplyQuoteClick(reply.eventId) },
+                                            onClick = {
+                                                if (selectionMode) {
+                                                    ChatHaptics.tap(view)
+                                                    onToggleSelect()
+                                                } else {
+                                                    onReplyQuoteClick(reply.eventId)
+                                                }
+                                            },
                                         )
                                         Spacer(Modifier.height(6.dp))
                                     }
@@ -392,10 +423,15 @@ fun TimelineBubbleRow(
                                                         textColor = textColor,
                                                         metaColor = metaColor,
                                                         onClick = {
-                                                            try {
-                                                                uriHandler.openUri(openUrl)
-                                                            } catch (_: Exception) {
-                                                                // Ignore devices with no browser handler
+                                                            if (selectionMode) {
+                                                                ChatHaptics.tap(view)
+                                                                onToggleSelect()
+                                                            } else {
+                                                                try {
+                                                                    uriHandler.openUri(openUrl)
+                                                                } catch (_: Exception) {
+                                                                    // Ignore devices with no browser handler
+                                                                }
                                                             }
                                                         },
                                                     )
@@ -409,7 +445,14 @@ fun TimelineBubbleRow(
                                                 isOwn = row.isOwn,
                                                 textColor = textColor,
                                                 metaColor = metaColor,
-                                                onClick = { onFileClick(content) },
+                                                onClick = {
+                                                    if (selectionMode) {
+                                                        ChatHaptics.tap(view)
+                                                        onToggleSelect()
+                                                    } else {
+                                                        onFileClick(content)
+                                                    }
+                                                },
                                             )
                                         }
 
@@ -420,14 +463,32 @@ fun TimelineBubbleRow(
                                                 isOwn = row.isOwn,
                                                 playbackStateFlow = playbackStateFlow,
                                                 onTogglePlay = {
-                                                    onToggleVoicePlay(
-                                                        row.stableId,
-                                                        content.mxcUri,
-                                                        content.encryptedFileJson,
-                                                    )
+                                                    if (selectionMode) {
+                                                        ChatHaptics.tap(view)
+                                                        onToggleSelect()
+                                                    } else {
+                                                        onToggleVoicePlay(
+                                                            row.stableId,
+                                                            content.mxcUri,
+                                                            content.encryptedFileJson,
+                                                        )
+                                                    }
                                                 },
                                                 onSeek = { pct -> onSeekVoice(row.stableId, pct) },
                                                 onCycleSpeed = onCycleVoiceSpeed,
+                                            )
+                                        }
+
+                                        is MessageContentUi.Poll -> {
+                                            PollBubbleContent(
+                                                content = content,
+                                                isOwn = row.isOwn,
+                                                canEndPoll = row.isOwn && (row.eventId?.startsWith("$") == true || row.stableId.startsWith("local_poll:")),
+                                                selectionMode = selectionMode,
+                                                textColor = textColor,
+                                                metaColor = metaColor,
+                                                onVote = onVotePoll,
+                                                onEndPoll = onEndPoll,
                                             )
                                         }
 
@@ -437,7 +498,9 @@ fun TimelineBubbleRow(
                                         -> Unit
                                     }
 
-                                    val editedPrefix = if (textContent?.isEdited == true) {
+                                    val editedPrefix = if (textContent?.isEdited == true ||
+                                        (content as? MessageContentUi.Poll)?.isEdited == true
+                                    ) {
                                         "edited · "
                                     } else {
                                         ""
@@ -458,7 +521,17 @@ fun TimelineBubbleRow(
                     }
                 }
 
-                if (row.reactions.isNotEmpty()) {
+                val threadSummary = row.threadSummary
+                val threadEventId = row.eventId ?: row.stableId
+                if (!inThreadView && !selectionMode && threadSummary != null && threadSummary.replyCount > 0) {
+                    ThreadSummaryPill(
+                        summary = threadSummary,
+                        isOwn = row.isOwn,
+                        onClick = { onOpenThread(threadEventId) },
+                    )
+                }
+
+                if (row.reactions.isNotEmpty() && !selectionMode) {
                     ReactionPillsRow(
                         reactions = row.reactions,
                         onReactionClick = onReactionClick,
@@ -473,6 +546,113 @@ fun TimelineBubbleRow(
                     onFinished = { heartBurstSeq = 0 },
                 )
             }
+        }
+    }
+
+    if (selectionMode) {
+        val rowA11yLabel = remember(row.senderName, row.content) {
+            "${row.senderName}: ${row.previewSnippet()}"
+        }
+        val overlayInteraction = remember { MutableInteractionSource() }
+        Row(
+            modifier = modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (isSelected) palette.accentSoft.copy(alpha = 0.55f) else Color.Transparent)
+                .toggleable(
+                    value = isSelected,
+                    role = Role.Checkbox,
+                    onValueChange = {
+                        ChatHaptics.tap(view)
+                        onToggleSelect()
+                    },
+                )
+                .semantics { contentDescription = rowA11yLabel }
+                .padding(horizontal = 4.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(if (isSelected) palette.accent else Color.Transparent)
+                    .border(
+                        width = 1.75.dp,
+                        color = if (isSelected) palette.accent else palette.secondaryText.copy(alpha = 0.65f),
+                        shape = CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isSelected) {
+                    Icon(
+                        imageVector = PhosphorIcons.Bold.Check,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clearAndSetSemantics {},
+                contentAlignment = alignment,
+            ) {
+                bubbleBody()
+                // Intercept all bubble child taps (stickers, voice waveform, links, spoilers) cleanly
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .clickable(
+                            interactionSource = overlayInteraction,
+                            indication = null,
+                            onClick = {
+                                ChatHaptics.tap(view)
+                                onToggleSelect()
+                            },
+                        ),
+                )
+            }
+        }
+    } else {
+        SwipeToReplyBox(
+            onTriggerReply = onReply,
+            contentAlignment = alignment,
+            modifier = modifier
+                .semantics {
+                    customActions = listOf(
+                        CustomAccessibilityAction("Reply") {
+                            onReply()
+                            true
+                        },
+                        CustomAccessibilityAction("Message actions") {
+                            onLongPress()
+                            true
+                        },
+                    )
+                }
+                .then(
+                    if (popProgress != null) {
+                        Modifier.graphicsLayer {
+                            val p = popProgress.value
+                            val s = 0.95f + 0.05f * p
+                            scaleX = s
+                            scaleY = s
+                            alpha = p.coerceIn(0f, 1f)
+                            translationY = (1f - p) * 16.dp.toPx()
+                            transformOrigin = if (row.isOwn) {
+                                TransformOrigin(0.95f, 0.92f)
+                            } else {
+                                TransformOrigin(0.05f, 0.92f)
+                            }
+                        }
+                    } else {
+                        Modifier
+                    },
+                ),
+        ) {
+            bubbleBody()
         }
     }
 }

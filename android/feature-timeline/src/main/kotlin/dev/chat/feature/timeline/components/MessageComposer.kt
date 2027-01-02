@@ -61,6 +61,7 @@ import com.adamglin.phosphoricons.fill.Lock
 import com.adamglin.phosphoricons.fill.Microphone
 import com.adamglin.phosphoricons.fill.PaperPlaneTilt
 import com.adamglin.phosphoricons.regular.Camera
+import com.adamglin.phosphoricons.regular.ChartBar
 import com.adamglin.phosphoricons.regular.FileText
 import com.adamglin.phosphoricons.regular.Image
 import com.adamglin.phosphoricons.regular.Keyboard
@@ -162,6 +163,11 @@ fun MessageComposer(
     onRecordVideo: () -> Unit = {},
     onRecordVideoNote: () -> Unit = {},
     onPickFile: () -> Unit = {},
+    onCreatePoll: (() -> Unit)? = null,
+    showStickerToggle: Boolean = true,
+    showVoiceAction: Boolean = true,
+    placeholderText: String = "Message",
+    pollOnlyAttach: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalChatPalette.current
@@ -539,33 +545,37 @@ fun MessageComposer(
                             }
                         }
                     } else {
-                        IconButton(
-                            onClick = onToggleStickerDrawer,
-                            modifier = Modifier.size(48.dp),
-                        ) {
-                            AnimatedContent(
-                                targetState = stickerDrawerOpen,
-                                transitionSpec = {
-                                    if (reduced) {
-                                        fadeIn(tween(1)) togetherWith fadeOut(tween(1))
-                                    } else {
-                                        (scaleIn(initialScale = 0.78f, animationSpec = tween(160, easing = ChatMotion.EaseOutQuint)) + fadeIn(tween(150)))
-                                            .togetherWith(scaleOut(targetScale = 0.78f, animationSpec = tween(110)) + fadeOut(tween(110)))
-                                    }
-                                },
-                                label = "composer_sticker_toggle_icon",
-                            ) { drawerOpen ->
-                                Icon(
-                                    imageVector = if (drawerOpen) {
-                                        PhosphorIcons.Regular.Keyboard
-                                    } else {
-                                        PhosphorIcons.Regular.Smiley
+                        if (showStickerToggle) {
+                            IconButton(
+                                onClick = onToggleStickerDrawer,
+                                modifier = Modifier.size(48.dp),
+                            ) {
+                                AnimatedContent(
+                                    targetState = stickerDrawerOpen,
+                                    transitionSpec = {
+                                        if (reduced) {
+                                            fadeIn(tween(1)) togetherWith fadeOut(tween(1))
+                                        } else {
+                                            (scaleIn(initialScale = 0.78f, animationSpec = tween(160, easing = ChatMotion.EaseOutQuint)) + fadeIn(tween(150)))
+                                                .togetherWith(scaleOut(targetScale = 0.78f, animationSpec = tween(110)) + fadeOut(tween(110)))
+                                        }
                                     },
-                                    contentDescription = if (drawerOpen) "Show keyboard" else "Stickers and GIFs",
-                                    tint = if (drawerOpen) palette.accentContent else palette.secondaryText,
-                                    modifier = Modifier.size(22.dp),
-                                )
+                                    label = "composer_sticker_toggle_icon",
+                                ) { drawerOpen ->
+                                    Icon(
+                                        imageVector = if (drawerOpen) {
+                                            PhosphorIcons.Regular.Keyboard
+                                        } else {
+                                            PhosphorIcons.Regular.Smiley
+                                        },
+                                        contentDescription = if (drawerOpen) "Show keyboard" else "Stickers and GIFs",
+                                        tint = if (drawerOpen) palette.accentContent else palette.secondaryText,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
                             }
+                        } else {
+                            Spacer(Modifier.width(14.dp))
                         }
 
                         BasicTextField(
@@ -588,7 +598,7 @@ fun MessageComposer(
                                 ) {
                                     if (draft.isEmpty()) {
                                         Text(
-                                            text = "Message",
+                                            text = placeholderText,
                                             style = MaterialTheme.typography.bodyLarge,
                                             color = palette.secondaryText,
                                         )
@@ -599,102 +609,133 @@ fun MessageComposer(
                         )
 
                         AnimatedVisibility(
-                            visible = !hasDraft,
+                            visible = !hasDraft && (!pollOnlyAttach || onCreatePoll != null),
                             enter = if (reduced) fadeIn(tween(1)) else fadeIn() + scaleIn(initialScale = 0.75f),
                             exit = if (reduced) fadeOut(tween(1)) else fadeOut() + scaleOut(targetScale = 0.75f),
                         ) {
-                            Box {
+                            if (pollOnlyAttach && onCreatePoll != null) {
                                 IconButton(
-                                    onClick = { showAttachMenu = true },
+                                    onClick = onCreatePoll,
                                     modifier = Modifier.size(48.dp),
                                 ) {
                                     Icon(
-                                        imageVector = PhosphorIcons.Regular.Paperclip,
-                                        contentDescription = "Attach photo, video, or file",
+                                        imageVector = PhosphorIcons.Regular.ChartBar,
+                                        contentDescription = "Create poll",
                                         tint = palette.secondaryText,
-                                        modifier = Modifier.size(21.dp),
+                                        modifier = Modifier.size(20.dp),
                                     )
                                 }
-                                DropdownMenu(
-                                    expanded = showAttachMenu,
-                                    onDismissRequest = { showAttachMenu = false },
-                                    containerColor = palette.cardSurface,
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("Take photo") },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = PhosphorIcons.Regular.Camera,
-                                                contentDescription = null,
-                                                tint = palette.accentContent,
-                                                modifier = Modifier.size(19.dp),
+                            } else {
+                                Box {
+                                    IconButton(
+                                        onClick = { showAttachMenu = true },
+                                        modifier = Modifier.size(48.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = PhosphorIcons.Regular.Paperclip,
+                                            contentDescription = "Attach photo, video, file, or poll",
+                                            tint = palette.secondaryText,
+                                            modifier = Modifier.size(21.dp),
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = showAttachMenu,
+                                        onDismissRequest = { showAttachMenu = false },
+                                        containerColor = palette.cardSurface,
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("Take photo") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = PhosphorIcons.Regular.Camera,
+                                                    contentDescription = null,
+                                                    tint = palette.accentContent,
+                                                    modifier = Modifier.size(19.dp),
+                                                )
+                                            },
+                                            onClick = {
+                                                showAttachMenu = false
+                                                onTakePhoto()
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Record video") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = PhosphorIcons.Regular.VideoCamera,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onSurface,
+                                                    modifier = Modifier.size(19.dp),
+                                                )
+                                            },
+                                            onClick = {
+                                                showAttachMenu = false
+                                                onRecordVideo()
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Video note") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = PhosphorIcons.Regular.VideoCamera,
+                                                    contentDescription = null,
+                                                    tint = palette.accentContent,
+                                                    modifier = Modifier.size(19.dp),
+                                                )
+                                            },
+                                            onClick = {
+                                                showAttachMenu = false
+                                                onRecordVideoNote()
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Photos & videos") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = PhosphorIcons.Regular.Image,
+                                                    contentDescription = null,
+                                                    tint = palette.accentContent,
+                                                    modifier = Modifier.size(19.dp),
+                                                )
+                                            },
+                                            onClick = {
+                                                showAttachMenu = false
+                                                onPickMedia()
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Document or file") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = PhosphorIcons.Regular.FileText,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onSurface,
+                                                    modifier = Modifier.size(19.dp),
+                                                )
+                                            },
+                                            onClick = {
+                                                showAttachMenu = false
+                                                onPickFile()
+                                            },
+                                        )
+                                        if (onCreatePoll != null) {
+                                            DropdownMenuItem(
+                                                text = { Text("Poll") },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = PhosphorIcons.Regular.ChartBar,
+                                                        contentDescription = null,
+                                                        tint = palette.accentContent,
+                                                        modifier = Modifier.size(19.dp),
+                                                    )
+                                                },
+                                                onClick = {
+                                                    showAttachMenu = false
+                                                    onCreatePoll()
+                                                },
                                             )
-                                        },
-                                        onClick = {
-                                            showAttachMenu = false
-                                            onTakePhoto()
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Record video") },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = PhosphorIcons.Regular.VideoCamera,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.onSurface,
-                                                modifier = Modifier.size(19.dp),
-                                            )
-                                        },
-                                        onClick = {
-                                            showAttachMenu = false
-                                            onRecordVideo()
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Video note") },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = PhosphorIcons.Regular.VideoCamera,
-                                                contentDescription = null,
-                                                tint = palette.accentContent,
-                                                modifier = Modifier.size(19.dp),
-                                            )
-                                        },
-                                        onClick = {
-                                            showAttachMenu = false
-                                            onRecordVideoNote()
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Photos & videos") },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = PhosphorIcons.Regular.Image,
-                                                contentDescription = null,
-                                                tint = palette.accentContent,
-                                                modifier = Modifier.size(19.dp),
-                                            )
-                                        },
-                                        onClick = {
-                                            showAttachMenu = false
-                                            onPickMedia()
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Document or file") },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = PhosphorIcons.Regular.FileText,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.onSurface,
-                                                modifier = Modifier.size(19.dp),
-                                            )
-                                        },
-                                        onClick = {
-                                            showAttachMenu = false
-                                            onPickFile()
-                                        },
-                                    )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -702,14 +743,16 @@ fun MessageComposer(
 
                     // Persistent right action slot: keeps Hold-to-Record pointerInput mounted across
                     // idle -> recording transitions so slide-to-cancel & slide-up-to-lock never break.
-                    val showSendButton = (isRecording && isRecordingLocked) || (hasDraft && !isRecording)
+                    val showSendButton = (isRecording && isRecordingLocked) || (hasDraft && !isRecording) || !showVoiceAction
                     if (showSendButton) {
                         val isVoiceSend = isRecording && isRecordingLocked
+                        val sendEnabled = isVoiceSend || hasDraft
                         Box(
                             modifier = Modifier
                                 .size(48.dp)
                                 .clip(CircleShape)
                                 .tactileClickable(
+                                    enabled = sendEnabled,
                                     onClick = if (isVoiceSend) onSendRecording else onSendText,
                                     feedback = TactileFeedback.Confirm,
                                     pressedScale = 0.88f,
@@ -719,15 +762,21 @@ fun MessageComposer(
                             Box(
                                 modifier = Modifier
                                     .size(42.dp)
-                                    .coralGlow(CircleShape, strength = 0.78f, radius = 12.dp)
+                                    .then(
+                                        if (sendEnabled) {
+                                            Modifier.coralGlow(CircleShape, strength = 0.78f, radius = 12.dp)
+                                        } else {
+                                            Modifier
+                                        },
+                                    )
                                     .clip(CircleShape)
-                                    .background(palette.accent),
+                                    .background(if (sendEnabled) palette.accent else palette.subtleSurface),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
                                     imageVector = PhosphorIcons.Fill.PaperPlaneTilt,
                                     contentDescription = if (isVoiceSend) "Send voice note" else "Send",
-                                    tint = Color.White,
+                                    tint = if (sendEnabled) Color.White else palette.secondaryText.copy(alpha = 0.55f),
                                     modifier = Modifier.size(19.dp),
                                 )
                             }

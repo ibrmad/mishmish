@@ -5,6 +5,7 @@ import dev.chat.core.rust.model.AlbumSlotUi
 import dev.chat.core.rust.model.DeleteDeviceOutcomeUi
 import dev.chat.core.rust.model.MediaAlbumItemUi
 import dev.chat.core.rust.model.MessageContentUi
+import dev.chat.core.rust.model.PollOptionUi
 import dev.chat.core.rust.model.ReactionUi
 import dev.chat.core.rust.model.ReadReceiptUserUi
 import dev.chat.core.rust.model.RemoteGifUi
@@ -16,6 +17,7 @@ import dev.chat.core.rust.model.SpanKindUi
 import dev.chat.core.rust.model.StickerPackUi
 import dev.chat.core.rust.model.StickerUi
 import dev.chat.core.rust.model.StyledSpanUi
+import dev.chat.core.rust.model.ThreadSummaryUi
 import dev.chat.core.rust.model.TimelineRowUi
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
@@ -157,6 +159,22 @@ internal fun FfiTimelineRow.toUi(): TimelineRowUi {
             mimeType = c.media.mimeType,
             sizeBytes = c.media.sizeBytes?.toLong(),
         )
+        is FfiMessageContent.Poll -> MessageContentUi.Poll(
+            question = c.question,
+            isDisclosed = c.isDisclosed,
+            maxSelections = c.maxSelections.toInt().coerceAtLeast(1),
+            options = c.answers.map {
+                PollOptionUi(
+                    id = it.id,
+                    text = it.text,
+                    voteCount = it.voteCount.toInt(),
+                    selectedByMe = it.selectedByMe,
+                )
+            }.toImmutableList(),
+            totalVotes = c.totalVotes.toInt(),
+            isEnded = c.isEnded,
+            isEdited = c.isEdited,
+        )
         FfiMessageContent.Redacted -> MessageContentUi.Text(
             plainBody = "Message deleted",
             spans = persistentListOf(StyledSpanUi("Message deleted", SpanKindUi.Italic)),
@@ -185,6 +203,14 @@ internal fun FfiTimelineRow.toUi(): TimelineRowUi {
         },
         showSenderHeader = showSenderHeader,
         replyTo = replyTo?.let { ReplyPreviewUi(it.eventId, it.senderName, it.bodyPreview) },
+        threadRootId = threadRootId,
+        threadSummary = threadSummary?.let {
+            ThreadSummaryUi(
+                replyCount = it.replyCount.toInt(),
+                latestSenderName = it.latestSenderName,
+                latestSnippet = it.latestBodyPreview,
+            )
+        },
         reactions = reactions.map { ReactionUi(it.key, it.count.toInt(), it.includesMe) }.toImmutableList(),
         readBy = readBy.map {
             ReadReceiptUserUi(
