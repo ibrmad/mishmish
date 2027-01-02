@@ -4,14 +4,22 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -32,6 +40,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -59,21 +68,21 @@ import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import com.adamglin.PhosphorIcons
 import com.adamglin.phosphoricons.Bold
@@ -98,8 +107,7 @@ import dev.chat.core.design.components.SyncStatusBanner
 import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.TypingIndicatorLabel
-import dev.chat.core.design.components.chatSharedBounds
-import dev.chat.core.design.components.chatSharedElement
+import dev.chat.core.design.components.chatMotionSpec
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
@@ -154,8 +162,25 @@ internal fun ChatsDestinationContent(
     val capsuleOptions = remember(folders) {
         folders.map { CapsuleTabOption(it.title, it.unreadCount, id = it.id.toString()) }
     }
-    val totalUnread = remember(allRooms) { allRooms.sumOf { if (it.isMuted) 0 else it.unreadCount } }
-    val headerAddBg = if (palette.isDark) Color(0xFFFAF7F2) else Color(0xFF241F1C)
+    var settledEmpty by remember { mutableStateOf(allRooms.isNotEmpty()) }
+    LaunchedEffect(allRooms.isEmpty(), syncStatus) {
+        if (allRooms.isNotEmpty()) {
+            settledEmpty = true
+        } else if (syncStatus is SyncStatusUi.Idle) {
+            settledEmpty = false
+            kotlinx.coroutines.delay(450L)
+            settledEmpty = true
+        } else {
+            settledEmpty = true
+        }
+    }
+    var activePageScrolled by remember { mutableStateOf(false) }
+    val headerDividerAlpha = animateFloatAsState(
+        targetValue = if (activePageScrolled) 0.72f else 0f,
+        animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+        label = "chats_header_divider_alpha",
+    )
+    val headerAddBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
     val headerAddInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
 
     Column(
@@ -163,42 +188,19 @@ internal fun ChatsDestinationContent(
             .fillMaxSize()
             .statusBarsPadding(),
     ) {
-        // Clean, Playful Header with top-right + compose action button aligned to the 16dp grid
+        // Editorial header cleanly locked to the 16dp horizontal grid
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 20.dp, end = 13.dp, top = 14.dp, bottom = 6.dp),
+                .padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    text = "Chats",
-                    style = MaterialTheme.typography.headlineLarge,
-                    color = MaterialTheme.colorScheme.onBackground,
-                )
-                if (totalUnread > 0) {
-                    Box(
-                        modifier = Modifier
-                            .widthIn(min = 26.dp)
-                            .heightIn(min = 24.dp)
-                            .clip(CircleShape)
-                            .background(palette.accent)
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = totalUnread.toString(),
-                            style = MaterialTheme.typography.labelMedium.tabular(),
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White,
-                        )
-                    }
-                }
-            }
+            Text(
+                text = "Chats",
+                style = MaterialTheme.typography.headlineLarge,
+                color = MaterialTheme.colorScheme.onBackground,
+            )
 
             if (showHeaderComposeButton) {
                 Box(
@@ -214,19 +216,7 @@ internal fun ChatsDestinationContent(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(42.dp)
-                            .dropShadow(
-                                CircleShape,
-                                Shadow(
-                                    radius = 10.dp,
-                                    color = if (palette.isDark) {
-                                        Color.Black.copy(alpha = 0.40f)
-                                    } else {
-                                        Color(0xFF241F1C).copy(alpha = 0.18f)
-                                    },
-                                    offset = DpOffset(0.dp, 4.dp),
-                                ),
-                            )
+                            .size(40.dp)
                             .clip(CircleShape)
                             .background(headerAddBg),
                         contentAlignment = Alignment.Center,
@@ -235,7 +225,7 @@ internal fun ChatsDestinationContent(
                             imageVector = PhosphorIcons.Bold.Plus,
                             contentDescription = "New chat",
                             tint = headerAddInk,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(19.dp),
                         )
                     }
                 }
@@ -279,7 +269,13 @@ internal fun ChatsDestinationContent(
                 }
             },
             contentPadding = PaddingValues(horizontal = 16.dp),
-            modifier = Modifier.padding(vertical = 2.dp),
+            modifier = Modifier.padding(top = 2.dp),
+        )
+
+        HorizontalDivider(
+            color = palette.divider,
+            thickness = 0.5.dp,
+            modifier = Modifier.graphicsLayer { alpha = headerDividerAlpha.value },
         )
 
         // Full-Bleed Folder Pages (tabs switch smoothly via LiquidCapsuleTabs; rows own horizontal swipe actions)
@@ -293,10 +289,22 @@ internal fun ChatsDestinationContent(
             val filteredRooms = remember(allRooms, folder.id, searchQuery) {
                 roomsForFolder(folder.id, searchQuery)
             }
+            val listState = rememberLazyListState()
+            val isScrolled by remember(listState) {
+                derivedStateOf {
+                    listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 6
+                }
+            }
+            LaunchedEffect(isScrolled, pagerState.currentPage, page) {
+                if (pagerState.currentPage == page) {
+                    activePageScrolled = isScrolled
+                }
+            }
 
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = 4.dp, bottom = 116.dp),
+                contentPadding = PaddingValues(top = 4.dp, bottom = 112.dp),
             ) {
                 if (activeCallRooms.isNotEmpty() && searchQuery.isBlank()) {
                     item(key = "active_call_banner", contentType = "active_call_banner") {
@@ -310,13 +318,19 @@ internal fun ChatsDestinationContent(
                 }
 
                 if (filteredRooms.isEmpty() && globalSearchHits.isEmpty()) {
-                    item(key = "empty_folder_${folder.id}", contentType = "empty_folder") {
-                        EmptyChatsState(
-                            isSearching = searchQuery.isNotBlank(),
-                            isUnreadFolder = folder.id == FolderId.Unread,
-                            onNewChat = onNewChat,
-                            onClearSearch = { onSearchQueryChange("") },
-                        )
+                    if (!settledEmpty && searchQuery.isBlank() && folder.id == FolderId.All) {
+                        item(key = "loading_skeletons", contentType = "loading_skeletons") {
+                            ChatListSkeletonRows(reducedMotion = reduced)
+                        }
+                    } else {
+                        item(key = "empty_folder_${folder.id}", contentType = "empty_folder") {
+                            EmptyChatsState(
+                                isSearching = searchQuery.isNotBlank(),
+                                isUnreadFolder = folder.id == FolderId.Unread,
+                                onNewChat = onNewChat,
+                                onClearSearch = { onSearchQueryChange("") },
+                            )
+                        }
                     }
                 } else {
                     itemsIndexed(
@@ -382,7 +396,7 @@ internal fun ChatsDestinationContent(
                                 HorizontalDivider(
                                     color = palette.divider.copy(alpha = 0.72f),
                                     thickness = 0.5.dp,
-                                    modifier = Modifier.padding(start = 86.dp, end = 18.dp),
+                                    modifier = Modifier.padding(start = 84.dp, end = 16.dp),
                                 )
                             }
                         }
@@ -394,7 +408,7 @@ internal fun ChatsDestinationContent(
                                 text = "Messages (${globalSearchHits.size})",
                                 style = MaterialTheme.typography.labelLarge.tabular(),
                                 color = palette.secondaryText,
-                                modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 4.dp),
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = 4.dp),
                             )
                         }
                         itemsIndexed(
@@ -411,7 +425,7 @@ internal fun ChatsDestinationContent(
                                     HorizontalDivider(
                                         color = palette.divider.copy(alpha = 0.72f),
                                         thickness = 0.5.dp,
-                                        modifier = Modifier.padding(horizontal = 18.dp),
+                                        modifier = Modifier.padding(horizontal = 16.dp),
                                     )
                                 }
                             }
@@ -591,14 +605,20 @@ private fun ActiveCallHighlightBanner(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = "${room.activeCallParticipants} active · Live call",
-                        style = MaterialTheme.typography.bodySmall.tabular(),
-                        color = palette.onlineGreen,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        LivePulseDot(color = palette.onlineGreen)
+                        Text(
+                            text = "${room.activeCallParticipants} active · Live call",
+                            style = MaterialTheme.typography.bodySmall.tabular(),
+                            color = palette.onlineGreen,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
             Spacer(Modifier.width(12.dp))
@@ -845,7 +865,7 @@ private fun RoomRowItem(
                 pressedScale = 0.985f,
                 onLongClick = if (!room.isInvited) onLongPress else null,
             )
-            .padding(horizontal = 18.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         TactileAvatar(
@@ -853,7 +873,6 @@ private fun RoomRowItem(
             displayName = room.displayName,
             avatarModel = avatarModel,
             size = 54.dp,
-            modifier = Modifier.chatSharedElement("room_avatar_${room.roomId}"),
         )
 
         Spacer(Modifier.width(14.dp))
@@ -870,9 +889,7 @@ private fun RoomRowItem(
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .weight(1f)
-                        .chatSharedBounds("room_name_${room.roomId}"),
+                    modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
@@ -1011,31 +1028,37 @@ private fun RoomRowItem(
 
                 if (room.unreadCount > 0) {
                     val badgeReduced = rememberReducedMotion()
+                    val clampedTarget = room.unreadCount.coerceAtMost(100)
                     AnimatedContent(
-                        targetState = room.unreadCount,
+                        targetState = clampedTarget,
                         transitionSpec = {
                             if (badgeReduced) {
                                 fadeIn(tween(1)) togetherWith fadeOut(tween(1))
                             } else {
-                                (scaleIn(
-                                    initialScale = 0.78f,
-                                    animationSpec = spring(dampingRatio = 0.80f, stiffness = 560f),
-                                ) + fadeIn()) togetherWith (scaleOut(targetScale = 0.78f) + fadeOut())
+                                val up = targetState > initialState
+                                val dir = if (up) 1 else -1
+                                (slideInVertically(tween(180, easing = ChatMotion.EaseOutQuint)) { dir * (it / 2) } +
+                                    scaleIn(initialScale = 0.84f, animationSpec = tween(180, easing = ChatMotion.EaseOutQuint)) +
+                                    fadeIn(tween(150))) togetherWith
+                                    (slideOutVertically(tween(130, easing = ChatMotion.EaseOutQuint)) { -dir * (it / 2) } +
+                                        fadeOut(tween(110)))
                             }
                         },
                         label = "unread_badge_count",
                     ) { count ->
+                        val countText = if (count > 99) "99+" else count.toString()
                         Box(
                             modifier = Modifier
                                 .widthIn(min = 24.dp)
-                                .height(22.dp)
+                                .heightIn(min = 22.dp)
                                 .clip(CircleShape)
                                 .background(if (room.isMuted) palette.mutedBadge else palette.unreadBadge)
-                                .padding(horizontal = 7.dp),
+                                .clearAndSetSemantics { contentDescription = "$countText unread" }
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = count.toString(),
+                                text = countText,
                                 style = MaterialTheme.typography.labelSmall.tabular(),
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
@@ -1043,6 +1066,123 @@ private fun RoomRowItem(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LivePulseDot(
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    val reduced = rememberReducedMotion()
+    val pulseState = if (reduced) {
+        null
+    } else {
+        val transition = rememberInfiniteTransition(label = "live_call_pulse")
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1400, easing = ChatMotion.EaseOutQuint),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "live_call_pulse_progress",
+        )
+    }
+    Box(
+        modifier = modifier.size(10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (pulseState != null) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .graphicsLayer {
+                        val p = pulseState.value
+                        val s = 1f + p * 0.9f
+                        scaleX = s
+                        scaleY = s
+                        alpha = ((1f - p) * 0.55f).coerceIn(0f, 1f)
+                    }
+                    .clip(CircleShape)
+                    .background(color),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(color),
+        )
+    }
+}
+
+@Composable
+private fun ChatListSkeletonRows(reducedMotion: Boolean) {
+    val palette = LocalChatPalette.current
+    val pulseAlphaState = if (reducedMotion) {
+        null
+    } else {
+        val transition = rememberInfiniteTransition(label = "chats_skeleton_pulse")
+        transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 0.85f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(900),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "chats_skeleton_alpha",
+        )
+    }
+    val widths = remember { listOf(0.46f to 0.72f, 0.38f to 0.62f, 0.52f to 0.54f, 0.42f to 0.68f) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics { contentDescription = "Loading conversations" }
+            .graphicsLayer { alpha = pulseAlphaState?.value ?: 0.65f },
+    ) {
+        widths.forEachIndexed { idx, (titleFrac, previewFrac) ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(54.dp)
+                        .clip(CircleShape)
+                        .background(palette.subtleSurface),
+                )
+                Spacer(Modifier.width(14.dp))
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(titleFrac)
+                            .height(14.dp)
+                            .clip(CircleShape)
+                            .background(palette.subtleSurface),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(previewFrac)
+                            .height(11.dp)
+                            .clip(CircleShape)
+                            .background(palette.subtleSurface.copy(alpha = 0.75f)),
+                    )
+                }
+            }
+            if (idx < widths.lastIndex) {
+                HorizontalDivider(
+                    color = palette.divider.copy(alpha = 0.55f),
+                    thickness = 0.5.dp,
+                    modifier = Modifier.padding(start = 84.dp, end = 16.dp),
+                )
             }
         }
     }

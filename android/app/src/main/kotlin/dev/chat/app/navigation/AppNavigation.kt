@@ -12,8 +12,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.ExperimentalSharedTransitionApi
-import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -26,13 +24,10 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.runtime.CompositionLocalProvider
 import dev.chat.app.BuildConfig
 import dev.chat.app.notifications.MishmishNotificationManager
 import dev.chat.app.notifications.UnifiedPushController
 import dev.chat.core.design.components.ChatMotion
-import dev.chat.core.design.components.LocalAnimatedVisibilityScope
-import dev.chat.core.design.components.LocalSharedTransitionScope
 import dev.chat.core.design.components.rememberReducedMotion
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -585,6 +580,7 @@ fun ChatAppNavigation(
                 errorMessage = authError,
                 defaultHomeserver = if (BuildConfig.DEBUG) "http://127.0.0.1:8008" else "https://mishmi.sh",
                 onDiscoverServer = repository::discoverHomeserver,
+                onClearError = repository::clearAuthError,
                 onLogin = { url, user, pass ->
                     repository.loginWithPassword(url, user, pass)
                 },
@@ -703,78 +699,71 @@ fun ChatAppNavigation(
                         }
                     }
                 } else {
-                    val reduced = rememberReducedMotion()
                     val rtlSign = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
-                    @OptIn(ExperimentalSharedTransitionApi::class)
-                    SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
-                        CompositionLocalProvider(LocalSharedTransitionScope provides this) {
-                            AnimatedContent(
-                                targetState = activeRoomId,
-                                transitionSpec = {
-                                    if (reduced) {
-                                        fadeIn(tween(1)) togetherWith fadeOut(tween(1))
-                                    } else if (targetState != null) {
-                                        // Crisp directional push with subtle parallax recoil + hero avatar flight
-                                        (slideInHorizontally(
-                                            animationSpec = tween(280, easing = ChatMotion.EaseOutQuint),
-                                        ) { rtlSign * (it / 4) } + fadeIn(tween(220, easing = ChatMotion.EaseOutQuint)))
-                                            .togetherWith(
-                                                slideOutHorizontally(
-                                                    animationSpec = tween(260, easing = ChatMotion.EaseOutQuint),
-                                                ) { -rtlSign * (it / 10) } + fadeOut(tween(180)),
-                                            )
-                                    } else {
-                                        (slideInHorizontally(
-                                            animationSpec = tween(260, easing = ChatMotion.EaseOutQuint),
-                                        ) { -rtlSign * (it / 10) } + fadeIn(tween(200, easing = ChatMotion.EaseOutQuint)))
-                                            .togetherWith(
-                                                slideOutHorizontally(
-                                                    animationSpec = tween(240, easing = ChatMotion.EaseOutQuint),
-                                                ) { rtlSign * (it / 4) } + fadeOut(tween(160)),
-                                            )
-                                    }
-                                },
-                                label = "room_timeline_transition",
-                            ) { targetRoomId ->
-                                CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
-                                    val compactRoom = remember(targetRoomId, rooms, fallbackActiveRoom) {
-                                        targetRoomId?.let { id ->
-                                            rooms.find { it.roomId == id }
-                                                ?: fallbackActiveRoom?.takeIf { it.roomId == id }
-                                        }
-                                    }
-
-                                    if (compactRoom == null) {
-                                        RoomListScreen(
-                                            repository = repository,
-                                            onRoomClick = ::handleRoomSelection,
-                                            onSearchHitClick = { selected, eventId ->
-                                                fallbackActiveRoom = selected
-                                                onHighlightEventIdChange(eventId)
-                                                onActiveRoomIdChange(selected.roomId)
-                                            },
-                                            onJoinActiveCall = { launchOutgoingCall(it, isVideo = false) },
-                                            onStartVideoCall = { launchOutgoingCall(it, isVideo = true) },
-                                            hasNotificationPermission = notifPermissionGranted,
-                                            onConfigureNotifications = ::requestNotificationPermissionOrSync,
-                                            onSendTestNotification = ::sendTestNotificationWithPermission,
-                                            onToggleAppLock = onToggleAppLock,
-                                        )
-                                    } else {
-                                        TimelineScreen(
-                                            room = compactRoom,
-                                            repository = repository,
-                                            onBack = {
-                                                onActiveRoomIdChange(null)
-                                                onHighlightEventIdChange(null)
-                                            },
-                                            onStartVoiceCall = { launchOutgoingCall(compactRoom, isVideo = false) },
-                                            onStartVideoCall = { launchOutgoingCall(compactRoom, isVideo = true) },
-                                            initialHighlightEventId = highlightEventId,
-                                        )
-                                    }
-                                }
+                    AnimatedContent(
+                        targetState = activeRoomId,
+                        transitionSpec = {
+                            if (reducedMotion) {
+                                fadeIn(tween(1)) togetherWith fadeOut(tween(1))
+                            } else if (targetState != null) {
+                                // Clean, restrained horizontal push without flying shared elements
+                                (slideInHorizontally(
+                                    animationSpec = tween(220, easing = ChatMotion.EaseOutQuint),
+                                ) { rtlSign * (it / 6) } + fadeIn(tween(190, easing = ChatMotion.EaseOutQuint)))
+                                    .togetherWith(
+                                        slideOutHorizontally(
+                                            animationSpec = tween(210, easing = ChatMotion.EaseOutQuint),
+                                        ) { -rtlSign * (it / 14) } + fadeOut(tween(150)),
+                                    )
+                            } else {
+                                (slideInHorizontally(
+                                    animationSpec = tween(210, easing = ChatMotion.EaseOutQuint),
+                                ) { -rtlSign * (it / 14) } + fadeIn(tween(180, easing = ChatMotion.EaseOutQuint)))
+                                    .togetherWith(
+                                        slideOutHorizontally(
+                                            animationSpec = tween(200, easing = ChatMotion.EaseOutQuint),
+                                        ) { rtlSign * (it / 6) } + fadeOut(tween(140)),
+                                    )
                             }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                        label = "room_timeline_transition",
+                    ) { targetRoomId ->
+                        val compactRoom = remember(targetRoomId, rooms, fallbackActiveRoom) {
+                            targetRoomId?.let { id ->
+                                rooms.find { it.roomId == id }
+                                    ?: fallbackActiveRoom?.takeIf { it.roomId == id }
+                            }
+                        }
+
+                        if (compactRoom == null) {
+                            RoomListScreen(
+                                repository = repository,
+                                onRoomClick = ::handleRoomSelection,
+                                onSearchHitClick = { selected, eventId ->
+                                    fallbackActiveRoom = selected
+                                    onHighlightEventIdChange(eventId)
+                                    onActiveRoomIdChange(selected.roomId)
+                                },
+                                onJoinActiveCall = { launchOutgoingCall(it, isVideo = false) },
+                                onStartVideoCall = { launchOutgoingCall(it, isVideo = true) },
+                                hasNotificationPermission = notifPermissionGranted,
+                                onConfigureNotifications = ::requestNotificationPermissionOrSync,
+                                onSendTestNotification = ::sendTestNotificationWithPermission,
+                                onToggleAppLock = onToggleAppLock,
+                            )
+                        } else {
+                            TimelineScreen(
+                                room = compactRoom,
+                                repository = repository,
+                                onBack = {
+                                    onActiveRoomIdChange(null)
+                                    onHighlightEventIdChange(null)
+                                },
+                                onStartVoiceCall = { launchOutgoingCall(compactRoom, isVideo = false) },
+                                onStartVideoCall = { launchOutgoingCall(compactRoom, isVideo = true) },
+                                initialHighlightEventId = highlightEventId,
+                            )
                         }
                     }
                 }
