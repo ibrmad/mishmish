@@ -1,5 +1,17 @@
 package dev.chat.feature.timeline.components
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -29,6 +41,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -37,6 +50,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
@@ -71,9 +85,11 @@ import com.adamglin.phosphoricons.regular.ChatCircleText
 import com.adamglin.phosphoricons.regular.Clock
 import com.adamglin.phosphoricons.regular.FileText
 import com.adamglin.phosphoricons.regular.WarningCircle
+import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.SpoilerSpanPill
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.VoiceWaveformCanvas
+import dev.chat.core.design.components.chatMotionSpec
 import dev.chat.core.design.components.coralGlow
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
@@ -100,6 +116,8 @@ internal fun StickerBubbleContent(
     content: MessageContentUi.Sticker,
     isOwn: Boolean,
     timeLabel: String,
+    sendState: SendStateUi = SendStateUi.Sent,
+    groupReadCount: Int = 0,
     resolveLottieStickerJson: (suspend (MatrixMediaRequest) -> String?)? = null,
     onDoubleTapReact: () -> Unit,
     onLongPress: () -> Unit,
@@ -151,13 +169,15 @@ internal fun StickerBubbleContent(
         Spacer(Modifier.height(4.dp))
         Surface(
             shape = CircleShape,
-            color = palette.subtleSurface,
-            border = BorderStroke(1.dp, palette.cardBorder.copy(alpha = 0.7f)),
+            color = palette.subtleSurface.copy(alpha = 0.85f),
         ) {
-            Text(
-                text = timeLabel,
-                style = MaterialTheme.typography.labelSmall.tabular(),
-                color = palette.secondaryText,
+            DeliveryStatusRow(
+                timeLabel = timeLabel,
+                isOwn = isOwn,
+                sendState = sendState,
+                metaColor = palette.secondaryText,
+                groupReadCount = groupReadCount,
+                onDarkSurface = false,
                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 2.dp),
             )
         }
@@ -171,6 +191,7 @@ internal fun VideoNoteBubbleContent(
     isOwn: Boolean = false,
     timeLabel: String = "",
     sendState: SendStateUi = SendStateUi.Sent,
+    groupReadCount: Int = 0,
     resolveVideoThumbnailFile: (suspend (MatrixMediaRequest) -> java.io.File?)? = null,
     onClick: () -> Unit,
     onDoubleTapReact: () -> Unit,
@@ -256,14 +277,15 @@ internal fun VideoNoteBubbleContent(
             Spacer(Modifier.height(4.dp))
             Surface(
                 shape = CircleShape,
-                color = palette.subtleSurface,
-                border = BorderStroke(1.dp, palette.cardBorder.copy(alpha = 0.7f)),
+                color = palette.subtleSurface.copy(alpha = 0.85f),
             ) {
                 DeliveryStatusRow(
                     timeLabel = timeLabel,
                     isOwn = isOwn,
                     sendState = sendState,
                     metaColor = palette.secondaryText,
+                    groupReadCount = groupReadCount,
+                    onDarkSurface = false,
                     modifier = Modifier.padding(horizontal = 9.dp, vertical = 2.dp),
                 )
             }
@@ -973,9 +995,13 @@ internal fun DeliveryStatusRow(
     sendState: SendStateUi,
     metaColor: Color,
     groupReadCount: Int = 0,
+    onDarkSurface: Boolean = isOwn,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalChatPalette.current
+    val reduced = rememberReducedMotion()
+    val readTint = if (onDarkSurface) Color(0xFFFA8864) else palette.accentContent
+    val failedTint = if (onDarkSurface) Color(0xFFF07260) else palette.destructive
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
@@ -987,24 +1013,37 @@ internal fun DeliveryStatusRow(
             color = metaColor,
         )
         if (isOwn) {
-            val (icon, tint) = when (sendState) {
-                SendStateUi.Sending -> PhosphorIcons.Regular.Clock to metaColor
-                SendStateUi.Sent -> PhosphorIcons.Bold.Check to metaColor
-                SendStateUi.Read -> PhosphorIcons.Bold.Checks to Color(0xFFFA8864)
-                SendStateUi.Failed -> PhosphorIcons.Regular.WarningCircle to palette.destructive
+            AnimatedContent(
+                targetState = sendState,
+                transitionSpec = {
+                    if (reduced) {
+                        fadeIn(tween(1)) togetherWith fadeOut(tween(1))
+                    } else {
+                        (scaleIn(initialScale = 0.78f, animationSpec = tween(160, easing = ChatMotion.EaseOutQuint)) + fadeIn(tween(140)))
+                            .togetherWith(scaleOut(targetScale = 0.82f, animationSpec = tween(110)) + fadeOut(tween(110)))
+                    }
+                },
+                label = "delivery_status_morph",
+            ) { state ->
+                val (icon, tint) = when (state) {
+                    SendStateUi.Sending -> PhosphorIcons.Regular.Clock to metaColor
+                    SendStateUi.Sent -> PhosphorIcons.Bold.Check to metaColor
+                    SendStateUi.Read -> PhosphorIcons.Bold.Checks to readTint
+                    SendStateUi.Failed -> PhosphorIcons.Regular.WarningCircle to failedTint
+                }
+                Icon(
+                    imageVector = icon,
+                    contentDescription = state.name,
+                    tint = tint,
+                    modifier = Modifier.size(14.dp),
+                )
             }
-            Icon(
-                imageVector = icon,
-                contentDescription = sendState.name,
-                tint = tint,
-                modifier = Modifier.size(14.dp),
-            )
             if (sendState == SendStateUi.Read && groupReadCount > 0) {
                 Text(
                     text = groupReadCount.toString(),
                     style = MaterialTheme.typography.labelSmall.tabular(),
                     fontWeight = FontWeight.SemiBold,
-                    color = Color(0xFFFA8864),
+                    color = readTint,
                 )
             }
         }
@@ -1018,56 +1057,108 @@ internal fun ReactionPillsRow(
     onReactionClick: (String) -> Unit,
 ) {
     val palette = LocalChatPalette.current
+    val reduced = rememberReducedMotion()
     FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalArrangement = Arrangement.spacedBy(0.dp),
-        modifier = Modifier.padding(top = 2.dp),
     ) {
         reactions.forEach { reaction ->
-            val a11yLabel = "Reaction ${reaction.emoji}, ${reaction.count}"
-            Box(
-                modifier = Modifier
-                    .widthIn(min = 48.dp)
-                    .heightIn(min = 48.dp)
-                    .tactileClickable(
-                        onClick = { onReactionClick(reaction.emoji) },
-                        role = Role.Button,
-                        feedback = TactileFeedback.Tap,
-                        pressedScale = 0.88f,
-                    )
-                    .semantics(mergeDescendants = true) {
-                        selected = reaction.includesMe
-                        contentDescription = a11yLabel
+            key(reaction.emoji) {
+                val a11yLabel = "Reaction ${reaction.emoji}, ${reaction.count}"
+                val pillBg by animateColorAsState(
+                    targetValue = if (reaction.includesMe) palette.accentSoft else palette.cardSurface,
+                    animationSpec = chatMotionSpec(ChatMotion.ease(160)),
+                    label = "reaction_pill_bg",
+                )
+                val pillBorder by animateColorAsState(
+                    targetValue = if (reaction.includesMe) {
+                        palette.accent.copy(alpha = 0.58f)
+                    } else {
+                        palette.cardBorder.copy(alpha = 0.85f)
                     },
-                contentAlignment = Alignment.Center,
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = if (reaction.includesMe) palette.accentSoft else palette.cardSurface,
-                    border = BorderStroke(
-                        width = 1.dp,
-                        color = if (reaction.includesMe) palette.accent else palette.cardBorder,
-                    ),
-                    modifier = Modifier.clearAndSetSemantics {},
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .heightIn(min = 32.dp)
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(text = reaction.emoji, fontSize = 13.sp)
-                        Text(
-                            text = reaction.count.toString(),
-                            style = MaterialTheme.typography.labelSmall.tabular(),
-                            fontWeight = FontWeight.Bold,
-                            color = if (reaction.includesMe) {
-                                palette.accentContent
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            },
+                    animationSpec = chatMotionSpec(ChatMotion.ease(160)),
+                    label = "reaction_pill_border",
+                )
+                val countTint by animateColorAsState(
+                    targetValue = if (reaction.includesMe) {
+                        palette.accentContent
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    animationSpec = chatMotionSpec(ChatMotion.ease(160)),
+                    label = "reaction_pill_count_tint",
+                )
+                var wasMine by remember(reaction.emoji) { mutableStateOf(reaction.includesMe) }
+                val popScale = remember(reaction.emoji) { Animatable(1f) }
+                LaunchedEffect(reaction.emoji, reaction.includesMe, reduced) {
+                    if (reaction.includesMe && !wasMine && !reduced) {
+                        popScale.snapTo(0.88f)
+                        popScale.animateTo(
+                            targetValue = 1f,
+                            animationSpec = spring(dampingRatio = 0.70f, stiffness = 560f),
                         )
+                    } else {
+                        popScale.snapTo(1f)
+                    }
+                    wasMine = reaction.includesMe
+                }
+                Box(
+                    modifier = Modifier
+                        .widthIn(min = 48.dp)
+                        .heightIn(min = 48.dp)
+                        .tactileClickable(
+                            onClick = { onReactionClick(reaction.emoji) },
+                            role = Role.Button,
+                            feedback = TactileFeedback.Tap,
+                            pressedScale = 0.88f,
+                        )
+                        .semantics(mergeDescendants = true) {
+                            selected = reaction.includesMe
+                            contentDescription = a11yLabel
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = pillBg,
+                        border = BorderStroke(width = 0.75.dp, color = pillBorder),
+                        modifier = Modifier
+                            .graphicsLayer {
+                                val s = popScale.value
+                                scaleX = s
+                                scaleY = s
+                            }
+                            .clearAndSetSemantics {},
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .heightIn(min = 30.dp)
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(text = reaction.emoji, fontSize = 13.sp)
+                            AnimatedContent(
+                                targetState = reaction.count.coerceAtMost(999),
+                                transitionSpec = {
+                                    if (reduced) {
+                                        fadeIn(tween(1)) togetherWith fadeOut(tween(1))
+                                    } else {
+                                        val dir = if (targetState > initialState) 1 else -1
+                                        (slideInVertically(tween(150, easing = ChatMotion.EaseOutQuint)) { dir * it / 2 } + fadeIn(tween(130)))
+                                            .togetherWith(slideOutVertically(tween(110)) { -dir * it / 2 } + fadeOut(tween(100)))
+                                    }
+                                },
+                                label = "reaction_count_roll",
+                            ) { count ->
+                                Text(
+                                    text = count.toString(),
+                                    style = MaterialTheme.typography.labelSmall.tabular(),
+                                    fontWeight = FontWeight.Bold,
+                                    color = countTint,
+                                )
+                            }
+                        }
                     }
                 }
             }

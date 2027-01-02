@@ -2,6 +2,7 @@ package dev.chat.feature.timeline.components
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -51,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -77,8 +79,6 @@ import dev.chat.core.design.components.TactileAvatar
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.TypingIndicatorLabel
 import dev.chat.core.design.components.chatMotionSpec
-import dev.chat.core.design.components.chatSharedBounds
-import dev.chat.core.design.components.chatSharedElement
 import dev.chat.core.design.components.coralGlow
 import dev.chat.core.design.components.mirrorInRtl
 import dev.chat.core.design.components.rememberReducedMotion
@@ -138,7 +138,7 @@ internal fun TimelineTopBar(
         isSearchOpen -> TimelineHeaderMode.Search
         else -> TimelineHeaderMode.Normal
     }
-    val dividerAlpha by animateFloatAsState(
+    val dividerAlpha = animateFloatAsState(
         targetValue = if (headerElevated || headerMode != TimelineHeaderMode.Normal) 0.72f else 0f,
         animationSpec = chatMotionSpec(ChatMotion.ease(180)),
         label = "timeline_header_divider_alpha",
@@ -260,7 +260,6 @@ internal fun TimelineTopBar(
                                     displayName = room.displayName,
                                     avatarModel = roomAvatarModel,
                                     size = 40.dp,
-                                    modifier = Modifier.chatSharedElement("room_avatar_${room.roomId}"),
                                 )
                                 Spacer(Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
@@ -270,21 +269,34 @@ internal fun TimelineTopBar(
                                         color = MaterialTheme.colorScheme.onSurface,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.chatSharedBounds("room_name_${room.roomId}"),
                                     )
-                                    if (typingNames.isNotEmpty()) {
-                                        TypingIndicatorLabel(
-                                            typingNames = typingNames,
-                                            isDirect = room.isDirect,
-                                        )
-                                    } else {
-                                        Text(
-                                            text = if (room.isDirect) "Direct chat" else "Group chat",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = palette.secondaryText,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                    AnimatedContent(
+                                        targetState = typingNames.takeIf { it.isNotEmpty() },
+                                        contentKey = { it != null },
+                                        transitionSpec = {
+                                            if (reduced) {
+                                                fadeIn(tween(1)) togetherWith fadeOut(tween(1))
+                                            } else {
+                                                fadeIn(tween(180, easing = ChatMotion.EaseOutQuint))
+                                                    .togetherWith(fadeOut(tween(130)))
+                                            }
+                                        },
+                                        label = "timeline_subtitle_typing",
+                                    ) { activeTypingNames ->
+                                        if (activeTypingNames != null) {
+                                            TypingIndicatorLabel(
+                                                typingNames = activeTypingNames,
+                                                isDirect = room.isDirect,
+                                            )
+                                        } else {
+                                            Text(
+                                                text = if (room.isDirect) "Direct chat" else "Group chat",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.secondaryText,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -311,8 +323,9 @@ internal fun TimelineTopBar(
                 }
             }
             HorizontalDivider(
-                color = palette.divider.copy(alpha = dividerAlpha),
+                color = palette.divider,
                 thickness = 0.5.dp,
+                modifier = Modifier.graphicsLayer { alpha = dividerAlpha.value },
             )
         }
 
@@ -575,6 +588,7 @@ private fun TimelineSearchHeaderRow(
             icon = PhosphorIcons.Bold.ArrowLeft,
             contentDescription = "Close search",
             tint = MaterialTheme.colorScheme.onSurface,
+            iconModifier = Modifier.mirrorInRtl(),
             onClick = onCloseSearch,
         )
         FocusLiftWell(
@@ -684,8 +698,8 @@ internal fun TimelineJumpToLatestPill(
             Surface(
                 shape = CircleShape,
                 color = palette.cardSurface,
-                border = BorderStroke(1.dp, palette.cardBorder),
-                shadowElevation = 4.dp,
+                border = if (palette.isDark) BorderStroke(0.75.dp, palette.cardBorder) else null,
+                shadowElevation = if (palette.isDark) 2.dp else 4.dp,
                 modifier = Modifier
                     .padding(top = if (unseenNewCount > 0) 10.dp else 0.dp)
                     .size(48.dp)
@@ -706,23 +720,38 @@ internal fun TimelineJumpToLatestPill(
             }
 
             if (unseenNewCount > 0) {
-                Box(
-                    modifier = Modifier
-                        .offset(y = (-2).dp)
-                        .widthIn(min = 22.dp)
-                        .height(22.dp)
-                        .coralGlow(CircleShape, strength = 0.7f, radius = 8.dp)
-                        .clip(CircleShape)
-                        .background(palette.accent)
-                        .padding(horizontal = 6.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = if (unseenNewCount > 99) "99+" else unseenNewCount.toString(),
-                        style = MaterialTheme.typography.labelSmall.tabular(),
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White,
-                    )
+                val badgeText = if (unseenNewCount > 99) "99+" else unseenNewCount.toString()
+                AnimatedContent(
+                    targetState = badgeText,
+                    transitionSpec = {
+                        val transform = if (reduced) {
+                            fadeIn(tween(1)) togetherWith fadeOut(tween(1))
+                        } else {
+                            (scaleIn(initialScale = 0.78f, animationSpec = tween(160, easing = ChatMotion.EaseOutQuint)) + fadeIn(tween(140)))
+                                .togetherWith(scaleOut(targetScale = 0.78f, animationSpec = tween(110)) + fadeOut(tween(110)))
+                        }
+                        transform using SizeTransform(clip = false)
+                    },
+                    label = "jump_latest_badge",
+                    modifier = Modifier.offset(y = (-2).dp),
+                ) { displayCount ->
+                    Box(
+                        modifier = Modifier
+                            .widthIn(min = 22.dp)
+                            .heightIn(min = 22.dp)
+                            .coralGlow(CircleShape, strength = 0.65f, radius = 8.dp)
+                            .clip(CircleShape)
+                            .background(palette.accent)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = displayCount,
+                            style = MaterialTheme.typography.labelSmall.tabular(),
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                        )
+                    }
                 }
             }
         }

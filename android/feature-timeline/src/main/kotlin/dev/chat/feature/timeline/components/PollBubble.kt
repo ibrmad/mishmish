@@ -1,6 +1,12 @@
 package dev.chat.feature.timeline.components
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -58,6 +64,7 @@ import dev.chat.core.design.components.BlurBehindWindow
 import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.chatMotionSpec
+import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -316,17 +323,32 @@ private fun PollOptionRow(
     accentContentColor: Color,
     onClick: () -> Unit,
 ) {
+    val reduced = rememberReducedMotion()
     val animatedFraction = animateFloatAsState(
         targetValue = fraction,
         animationSpec = chatMotionSpec(ChatMotion.ease(260)),
         label = "poll_option_bar",
     )
     val shape = RoundedCornerShape(12.dp)
-    val activeBorder = if (isChecked || isWinner) {
-        accentColor.copy(alpha = 0.65f)
-    } else {
-        borderColor
-    }
+    val activeBorder by animateColorAsState(
+        targetValue = if (isChecked || isWinner) {
+            accentColor.copy(alpha = 0.65f)
+        } else {
+            borderColor
+        },
+        animationSpec = chatMotionSpec(ChatMotion.ease(160)),
+        label = "poll_option_border",
+    )
+    val indicatorFill by animateColorAsState(
+        targetValue = if (isChecked) accentColor else Color.Transparent,
+        animationSpec = chatMotionSpec(ChatMotion.ease(160)),
+        label = "poll_indicator_fill",
+    )
+    val indicatorBorder by animateColorAsState(
+        targetValue = if (isChecked) accentColor else metaColor.copy(alpha = 0.65f),
+        animationSpec = chatMotionSpec(ChatMotion.ease(160)),
+        label = "poll_indicator_border",
+    )
 
     Row(
         modifier = Modifier
@@ -386,15 +408,27 @@ private fun PollOptionRow(
             modifier = Modifier
                 .size(20.dp)
                 .clip(indicatorShape)
-                .background(if (isChecked) accentColor else Color.Transparent)
+                .background(indicatorFill)
                 .border(
                     width = 1.5.dp,
-                    color = if (isChecked) accentColor else metaColor.copy(alpha = 0.65f),
+                    color = indicatorBorder,
                     shape = indicatorShape,
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            if (isChecked) {
+            androidx.compose.animation.AnimatedVisibility(
+                visible = isChecked,
+                enter = if (reduced) {
+                    fadeIn(tween(1))
+                } else {
+                    scaleIn(initialScale = 0.65f, animationSpec = tween(150, easing = ChatMotion.EaseOutQuint)) + fadeIn(tween(130))
+                },
+                exit = if (reduced) {
+                    fadeOut(tween(1))
+                } else {
+                    scaleOut(targetScale = 0.65f, animationSpec = tween(110)) + fadeOut(tween(100))
+                },
+            ) {
                 Icon(
                     imageVector = PhosphorIcons.Bold.Check,
                     contentDescription = null,

@@ -192,6 +192,8 @@ fun TimelineBubbleRow(
                             content = content,
                             isOwn = row.isOwn,
                             timeLabel = row.timeLabel,
+                            sendState = row.sendState,
+                            groupReadCount = if (!isDirectChat) row.readBy.size else 0,
                             resolveLottieStickerJson = resolveLottieStickerJson,
                             onDoubleTapReact = triggerDoubleTap,
                             onLongPress = triggerLongPress,
@@ -204,6 +206,7 @@ fun TimelineBubbleRow(
                             isOwn = row.isOwn,
                             timeLabel = row.timeLabel,
                             sendState = row.sendState,
+                            groupReadCount = if (!isDirectChat) row.readBy.size else 0,
                             resolveVideoThumbnailFile = resolveVideoThumbnailFile,
                             onClick = {
                                 if (selectionMode) {
@@ -258,7 +261,7 @@ fun TimelineBubbleRow(
                                     if (singleCaption == null) {
                                         Surface(
                                             shape = CircleShape,
-                                            color = Color(0xFF1A1613).copy(alpha = 0.68f),
+                                            color = Color(0xFF1A1613).copy(alpha = 0.84f),
                                             modifier = Modifier
                                                 .align(Alignment.BottomEnd)
                                                 .padding(8.dp),

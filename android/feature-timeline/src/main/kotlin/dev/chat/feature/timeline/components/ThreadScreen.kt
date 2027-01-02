@@ -4,6 +4,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -43,6 +47,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,6 +59,8 @@ import com.adamglin.phosphoricons.Bold
 import com.adamglin.phosphoricons.Regular
 import com.adamglin.phosphoricons.bold.ArrowLeft
 import com.adamglin.phosphoricons.regular.ChartBar
+import dev.chat.core.design.components.ChatMotion
+import dev.chat.core.design.components.chatMotionSpec
 import dev.chat.core.design.components.mirrorInRtl
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
@@ -151,6 +158,14 @@ internal fun ThreadScreen(
     }
 
     val replyCount = (rows.size - 1).coerceAtLeast(0)
+    val threadScrolled by remember {
+        derivedStateOf { listState.canScrollForward || listState.firstVisibleItemIndex > 0 }
+    }
+    val headerDividerAlpha = animateFloatAsState(
+        targetValue = if (threadScrolled) 0.72f else 0f,
+        animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+        label = "thread_header_divider_alpha",
+    )
 
     Box(
         modifier = modifier
@@ -228,8 +243,9 @@ internal fun ThreadScreen(
                     }
                 }
                 HorizontalDivider(
-                    color = palette.divider.copy(alpha = 0.72f),
+                    color = palette.divider,
                     thickness = 0.5.dp,
+                    modifier = Modifier.graphicsLayer { alpha = headerDividerAlpha.value },
                 )
             }
 
@@ -263,8 +279,8 @@ internal fun ThreadScreen(
                             state = listState,
                             reverseLayout = true,
                             contentPadding = PaddingValues(
-                                start = 12.dp,
-                                end = 12.dp,
+                                start = 16.dp,
+                                end = 16.dp,
                                 top = 14.dp,
                                 bottom = dynamicComposerBottom,
                             ),
@@ -291,6 +307,17 @@ internal fun ThreadScreen(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .then(
+                                        if (reduced) {
+                                            Modifier
+                                        } else {
+                                            Modifier.animateItem(
+                                                fadeInSpec = tween(180, easing = ChatMotion.EaseOutQuint),
+                                                placementSpec = spring(dampingRatio = 0.88f, stiffness = 540f),
+                                                fadeOutSpec = tween(140),
+                                            )
+                                        },
+                                    )
                                     .padding(top = topSpacing),
                             ) {
                                 TimelineBubbleRow(
