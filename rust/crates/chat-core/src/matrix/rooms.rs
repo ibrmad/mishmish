@@ -651,8 +651,12 @@ impl LiveMatrixSession {
         room.leave()
             .await
             .map_err(|e| ChatError::Protocol(e.to_string()))?;
-        // Purge local derived state (cached Timeline + live unread + RAM FTS index)
+        // Purge local derived state (cached Timeline + thread timelines + live unread + RAM FTS index)
         self.timelines.lock().await.remove(room_id_str);
+        self.thread_timelines
+            .lock()
+            .await
+            .retain(|(rid, _), _| rid != room_id_str);
         if let Ok(mut counts) = self.live_unread_counts.lock() {
             counts.remove(room_id_str);
         }
@@ -1081,6 +1085,7 @@ fn preview_for_timeline_content(content: &TimelineItemContent) -> Option<String>
         TimelineItemContent::MsgLike(msg_like) => match &msg_like.kind {
             MsgLikeKind::Message(m) => Some(preview_for_msgtype(m.msgtype())),
             MsgLikeKind::Sticker(s) => Some(format!("Sticker {}", s.content().body)),
+            MsgLikeKind::Poll(p) => Some(format!("Poll: {}", p.results().question)),
             MsgLikeKind::Redacted => Some("Message deleted".to_string()),
             MsgLikeKind::UnableToDecrypt(_) => Some("Encrypted message".to_string()),
             _ => None,

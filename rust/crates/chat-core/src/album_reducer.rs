@@ -18,7 +18,10 @@ pub fn reduce_timeline(messages: &[RawTimelineMessage]) -> Vec<TimelineRow> {
     while i < messages.len() {
         let current = &messages[i];
 
-        if let Some((first_media, first_is_video, first_caption)) = extract_albumable(&current.content) {
+        if current.thread_summary.is_none()
+            && let Some((first_media, first_is_video, first_caption)) =
+                extract_albumable(&current.content)
+        {
             let mut batch: Vec<(&RawTimelineMessage, MediaInfo, bool, Option<String>)> =
                 vec![(current, first_media, first_is_video, first_caption)];
 
@@ -66,6 +69,8 @@ pub fn reduce_timeline(messages: &[RawTimelineMessage]) -> Vec<TimelineRow> {
                     timestamp_ms: last_msg.timestamp_ms,
                     send_state: last_msg.send_state,
                     reply_to: current.reply_to.clone(),
+                    thread_root_id: current.thread_root_id.clone(),
+                    thread_summary: None,
                     reactions: last_msg.reactions.clone(),
                     read_by: last_msg.read_by.clone(),
                     show_sender_header: show_header,
@@ -90,6 +95,8 @@ pub fn reduce_timeline(messages: &[RawTimelineMessage]) -> Vec<TimelineRow> {
             timestamp_ms: current.timestamp_ms,
             send_state: current.send_state,
             reply_to: current.reply_to.clone(),
+            thread_root_id: current.thread_root_id.clone(),
+            thread_summary: current.thread_summary.clone(),
             reactions: current.reactions.clone(),
             read_by: current.read_by.clone(),
             show_sender_header: show_header,
@@ -126,7 +133,11 @@ fn can_join_album(prev: &RawTimelineMessage, next: &RawTimelineMessage) -> bool 
     if prev.sender_id != next.sender_id {
         return false;
     }
-    if next.reply_to.is_some() {
+    if next.reply_to.is_some()
+        || prev.thread_summary.is_some()
+        || next.thread_summary.is_some()
+        || prev.thread_root_id != next.thread_root_id
+    {
         return false;
     }
     if let (Some(a), Some(b)) = (&prev.album_group_id, &next.album_group_id) {
@@ -225,6 +236,8 @@ mod tests {
             timestamp_ms: ts,
             send_state: SendState::Sent,
             reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
             reactions: vec![],
             read_by: vec![],
             album_group_id: None,
@@ -273,6 +286,33 @@ mod tests {
             img_msg("2", "@alice:ex", 25_000),
         ];
         let rows = reduce_timeline(&msgs);
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows[0].content, MessageContent::Image { .. }));
+        assert!(matches!(rows[1].content, MessageContent::Image { .. }));
+    }
+
+    #[test]
+    fn does_not_group_image_with_thread_summary_into_album() {
+        let mut first = img_msg("1", "@alice:ex", 10_000);
+        first.thread_summary = Some(crate::models::ThreadSummaryInfo {
+            reply_count: 2,
+            latest_sender_name: "Bob".to_string(),
+            latest_body_preview: "Nice shot!".to_string(),
+        });
+        let second = img_msg("2", "@alice:ex", 11_000);
+        let rows = reduce_timeline(&[first, second]);
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows[0].content, MessageContent::Image { .. }));
+        assert!(rows[0].thread_summary.is_some());
+        assert!(matches!(rows[1].content, MessageContent::Image { .. }));
+    }
+
+    #[test]
+    fn does_not_group_thread_root_image_with_thread_reply_image() {
+        let root = img_msg("1", "@alice:ex", 10_000);
+        let mut reply = img_msg("2", "@alice:ex", 11_000);
+        reply.thread_root_id = Some("$1".to_string());
+        let rows = reduce_timeline(&[root, reply]);
         assert_eq!(rows.len(), 2);
         assert!(matches!(rows[0].content, MessageContent::Image { .. }));
         assert!(matches!(rows[1].content, MessageContent::Image { .. }));

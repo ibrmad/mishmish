@@ -6,10 +6,9 @@ use chat_core::matrix::{
 };
 use chat_core::models::{
     AlbumLayoutSlot, DirectoryUser, FolderId, FolderSummary, HomeserverInfo, LinkPreview,
-    MediaAlbumItem, MediaInfo, MessageContent, OwnProfile, ReactionBadge, ReadReceiptUser,
-    ReplyPreview,
-    RoomDetails, RoomMemberInfo, RoomSummary, SearchHit, SendState, SpaceSummary, SpanKind,
-    StickerFormat, StickerPack, StyledSpan, TimelineRow,
+    MediaAlbumItem, MediaInfo, MessageContent, OwnProfile, PollOption, ReactionBadge,
+    ReadReceiptUser, ReplyPreview, RoomDetails, RoomMemberInfo, RoomSummary, SearchHit, SendState,
+    SpaceSummary, SpanKind, StickerFormat, StickerPack, StyledSpan, ThreadSummaryInfo, TimelineRow,
 };
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -276,6 +275,42 @@ impl From<StickerFormat> for FfiStickerFormat {
     }
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiThreadSummary {
+    pub reply_count: u32,
+    pub latest_sender_name: String,
+    pub latest_body_preview: String,
+}
+
+impl From<ThreadSummaryInfo> for FfiThreadSummary {
+    fn from(v: ThreadSummaryInfo) -> Self {
+        Self {
+            reply_count: v.reply_count,
+            latest_sender_name: v.latest_sender_name,
+            latest_body_preview: v.latest_body_preview,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPollOption {
+    pub id: String,
+    pub text: String,
+    pub vote_count: u32,
+    pub selected_by_me: bool,
+}
+
+impl From<PollOption> for FfiPollOption {
+    fn from(v: PollOption) -> Self {
+        Self {
+            id: v.id,
+            text: v.text,
+            vote_count: v.vote_count,
+            selected_by_me: v.selected_by_me,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiMessageContent {
     Text {
@@ -311,6 +346,15 @@ pub enum FfiMessageContent {
     File {
         filename: String,
         media: FfiMediaInfo,
+    },
+    Poll {
+        question: String,
+        is_disclosed: bool,
+        max_selections: u32,
+        answers: Vec<FfiPollOption>,
+        total_votes: u32,
+        is_ended: bool,
+        is_edited: bool,
     },
     Redacted,
     UnableToDecrypt,
@@ -365,6 +409,23 @@ impl From<MessageContent> for FfiMessageContent {
                 filename,
                 media: media.into(),
             },
+            MessageContent::Poll {
+                question,
+                is_disclosed,
+                max_selections,
+                answers,
+                total_votes,
+                is_ended,
+                is_edited,
+            } => Self::Poll {
+                question,
+                is_disclosed,
+                max_selections,
+                answers: answers.into_iter().map(Into::into).collect(),
+                total_votes,
+                is_ended,
+                is_edited,
+            },
             MessageContent::Redacted => Self::Redacted,
             MessageContent::UnableToDecrypt => Self::UnableToDecrypt,
         }
@@ -401,6 +462,8 @@ pub struct FfiTimelineRow {
     pub timestamp_ms: i64,
     pub send_state: FfiSendState,
     pub reply_to: Option<FfiReplyPreview>,
+    pub thread_root_id: Option<String>,
+    pub thread_summary: Option<FfiThreadSummary>,
     pub reactions: Vec<FfiReactionBadge>,
     pub read_by: Vec<FfiReadReceiptUser>,
     pub show_sender_header: bool,
@@ -419,6 +482,8 @@ impl From<TimelineRow> for FfiTimelineRow {
             timestamp_ms: v.timestamp_ms,
             send_state: v.send_state.into(),
             reply_to: v.reply_to.map(Into::into),
+            thread_root_id: v.thread_root_id,
+            thread_summary: v.thread_summary.map(Into::into),
             reactions: v.reactions.into_iter().map(Into::into).collect(),
             read_by: v.read_by.into_iter().map(Into::into).collect(),
             show_sender_header: v.show_sender_header,

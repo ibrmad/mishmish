@@ -50,6 +50,7 @@ pub use verification::{VerificationEmoji, VerificationStage, VerificationUpdate}
 
 pub(super) const MAX_JSON_RESPONSE_BYTES: usize = 256 * 1024; // 256 KiB cap for discovery & RTC JSON
 const SEARCH_WRITER_QUEUE_CAPACITY: usize = 256;
+type ThreadTimelineMap = HashMap<(String, String), Arc<Timeline>>;
 
 /// Serializable session payload persisted securely by the native OS (Android Keystore / iOS Keychain).
 /// Supports both legacy Matrix password/token sessions and OAuth 2.0 / OIDC (`MSC3861`) sessions
@@ -75,6 +76,7 @@ pub struct LiveMatrixSession {
     search_index: Arc<Mutex<LocalSearchIndex>>,
     search_writer_tx: mpsc::Sender<SearchCommand>,
     timelines: tokio::sync::Mutex<HashMap<String, Arc<Timeline>>>,
+    thread_timelines: tokio::sync::Mutex<ThreadTimelineMap>,
     active_room_id: Arc<Mutex<Option<(String, u64)>>>,
     active_room_gen: AtomicU64,
     live_unread_counts: Arc<Mutex<HashMap<String, u32>>>,
@@ -351,6 +353,7 @@ impl LiveMatrixSession {
             search_index,
             search_writer_tx,
             timelines: tokio::sync::Mutex::new(HashMap::new()),
+            thread_timelines: tokio::sync::Mutex::new(HashMap::new()),
             active_room_id,
             active_room_gen: AtomicU64::new(0),
             live_unread_counts,

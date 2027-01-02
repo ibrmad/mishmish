@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -7,13 +8,20 @@ use futures_util::StreamExt;
 use matrix_sdk::RoomMemberships;
 use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
+use matrix_sdk::ruma::events::poll::start::PollKind;
+use matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent;
+use matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent;
+use matrix_sdk::ruma::events::poll::unstable_start::{
+    NewUnstablePollStartEventContent, UnstablePollAnswer, UnstablePollAnswers,
+    UnstablePollStartContentBlock, UnstablePollStartEventContent,
+};
 use matrix_sdk::ruma::events::room::message::{
     MessageType, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
 };
-use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId};
+use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, UInt};
 use matrix_sdk_ui::timeline::{
     EventSendState, MsgLikeKind, RoomExt, Timeline, TimelineDetails, TimelineEventItemId,
-    TimelineItem, TimelineItemContent, TimelineReadReceiptTracking,
+    TimelineFocus, TimelineItem, TimelineItemContent, TimelineReadReceiptTracking,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -25,8 +33,8 @@ use crate::markup::{
 };
 use crate::matrix::media::VIDEO_NOTE_FILENAME;
 use crate::models::{
-    MediaInfo, MessageContent, RawTimelineMessage, ReactionBadge, ReadReceiptUser, ReplyPreview,
-    SendState, SpanKind, StyledSpan, TimelineRow,
+    MediaInfo, MessageContent, PollOption, RawTimelineMessage, ReactionBadge, ReadReceiptUser,
+    ReplyPreview, SendState, SpanKind, StyledSpan, ThreadSummaryInfo, TimelineRow,
 };
 use crate::search::{IndexUpsert, SearchCommand};
 use crate::stickers::classify_sticker_format;
@@ -38,6 +46,10 @@ const MAX_TIMELINE_PAGE_LIMIT: u16 = 200;
 const DIFF_COALESCE_WINDOW: Duration = Duration::from_millis(16);
 const MAX_COALESCED_DIFF_BATCHES: usize = 8;
 const MAX_READ_RECEIPT_USERS_PER_MESSAGE: usize = 50;
+const MAX_CACHED_THREAD_TIMELINES: usize = 16;
+const MAX_POLL_QUESTION_CHARS: usize = 300;
+const MAX_POLL_OPTION_CHARS: usize = 200;
+const MAX_POLL_OPTIONS: usize = 20;
 
 type MemberProfileMap = HashMap<String, (String, Option<String>)>;
 type ItemReceiptList = Vec<(String, Option<i64>)>;
@@ -260,6 +272,9 @@ impl LiveMatrixSession {
         let room = self.get_joined_room(room_id_str)?;
         let timeline = Arc::new(
             room.timeline_builder()
+                .with_focus(TimelineFocus::Live {
+                    hide_threaded_events: true,
+                })
                 .track_read_marker_and_receipts(TimelineReadReceiptTracking::AllEvents)
                 .build()
                 .await
@@ -269,6 +284,358 @@ impl LiveMatrixSession {
         let mut guard = self.timelines.lock().await;
         guard.insert(room_id_str.to_string(), Arc::clone(&timeline));
         Ok(timeline)
+    }
+
+    pub(super) async fn get_or_create_thread_timeline(
+        &self,
+        room_id_str: &str,
+        thread_root_id_str: &str,
+    ) -> ChatResult<Arc<Timeline>> {
+        let key = (room_id_str.to_string(), thread_root_id_str.to_string());
+        {
+            let guard = self.thread_timelines.lock().await;
+            if let Some(existing) = guard.get(&key) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+
+        let thread_id: OwnedEventId = thread_root_id_str
+            .parse()
+            .map_err(|_| ChatError::Protocol(format!("invalid thread_root_id: {thread_root_id_str}")))?;
+        let room = self.get_joined_room(room_id_str)?;
+        let timeline = Arc::new(
+            room.timeline_builder()
+                .with_focus(TimelineFocus::Thread { thread_id })
+                .track_read_marker_and_receipts(TimelineReadReceiptTracking::AllEvents)
+                .build()
+                .await
+                .map_err(|e| ChatError::Protocol(e.to_string()))?,
+        );
+
+        let mut guard = self.thread_timelines.lock().await;
+        if guard.len() >= MAX_CACHED_THREAD_TIMELINES
+            && let Some(evict_key) = guard.keys().find(|k| *k != &key).cloned()
+        {
+            guard.remove(&evict_key);
+        }
+        guard.insert(key, Arc::clone(&timeline));
+        Ok(timeline)
+    }
+
+    /// Subscribes to a specific thread's live `Timeline` stream (root message + threaded replies).
+    pub async fn subscribe_thread_timeline<F>(
+        &self,
+        room_id_str: &str,
+        thread_root_id_str: &str,
+        on_update: F,
+    ) -> ChatResult<JoinHandle<()>>
+    where
+        F: Fn(Vec<TimelineRow>) + Send + Sync + 'static,
+    {
+        let room = self.get_joined_room(room_id_str)?;
+        let timeline = self
+            .get_or_create_thread_timeline(room_id_str, thread_root_id_str)
+            .await?;
+        let (mut items, mut diff_stream) = timeline.subscribe().await;
+
+        let own_user_id = self.client.user_id().map(ToString::to_string);
+        let search_writer_tx = self.search_writer_tx.clone();
+        let room_id_owned = room_id_str.to_string();
+        let mut indexed_bodies: HashMap<String, String> = HashMap::new();
+        let mut emitted_removals: HashSet<String> = HashSet::new();
+        let mut proj_cache = TimelineProjectionCache::new(room.encryption_state().is_encrypted());
+
+        let mut member_profiles = collect_room_member_profiles(&room).await;
+        let (initial_rows, upserts, removals) = project_timeline_items(
+            &items,
+            own_user_id.as_deref(),
+            &room_id_owned,
+            room.encryption_state().is_encrypted(),
+            &member_profiles,
+            &mut indexed_bodies,
+            &mut emitted_removals,
+            &mut proj_cache,
+        );
+        flush_search_deltas(&search_writer_tx, upserts, removals).await;
+        on_update(initial_rows);
+
+        if items.len() < 20 {
+            let tl_clone = Arc::clone(&timeline);
+            self.rt_handle.spawn(async move {
+                let _ = tl_clone.paginate_backwards(30).await;
+            });
+        }
+
+        let handle = self.rt_handle.spawn(async move {
+            while let Some(diffs) = diff_stream.next().await {
+                for diff in diffs {
+                    diff.apply(&mut items);
+                }
+                for _ in 0..MAX_COALESCED_DIFF_BATCHES {
+                    match tokio::time::timeout(DIFF_COALESCE_WINDOW, diff_stream.next()).await {
+                        Ok(Some(more_diffs)) => {
+                            for diff in more_diffs {
+                                diff.apply(&mut items);
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+                if has_unknown_receipt_reader(&items, own_user_id.as_deref(), &member_profiles) {
+                    member_profiles = collect_room_member_profiles(&room).await;
+                }
+                let (rows, upserts, removals) = project_timeline_items(
+                    &items,
+                    own_user_id.as_deref(),
+                    &room_id_owned,
+                    room.encryption_state().is_encrypted(),
+                    &member_profiles,
+                    &mut indexed_bodies,
+                    &mut emitted_removals,
+                    &mut proj_cache,
+                );
+                flush_search_deltas(&search_writer_tx, upserts, removals).await;
+                on_update(rows);
+            }
+        });
+
+        Ok(handle)
+    }
+
+    /// Requests older messages inside a thread.
+    pub async fn paginate_thread_backwards(
+        &self,
+        room_id_str: &str,
+        thread_root_id_str: &str,
+        limit: u16,
+    ) -> ChatResult<bool> {
+        let clamped_limit = limit.clamp(1, MAX_TIMELINE_PAGE_LIMIT);
+        let timeline = self
+            .get_or_create_thread_timeline(room_id_str, thread_root_id_str)
+            .await?;
+        timeline
+            .paginate_backwards(clamped_limit)
+            .await
+            .map_err(|e| ChatError::Network(e.to_string()))
+    }
+
+    /// Sends a text message inside a thread (`m.thread` relation handled natively by `matrix-sdk-ui`).
+    pub async fn send_thread_text_message(
+        &self,
+        room_id_str: &str,
+        thread_root_id_str: &str,
+        body: &str,
+        reply_to_event_id: Option<&str>,
+    ) -> ChatResult<()> {
+        let timeline = self
+            .get_or_create_thread_timeline(room_id_str, thread_root_id_str)
+            .await?;
+
+        if let Some(reply_id_str) = reply_to_event_id
+            && let Ok(reply_event_id) = reply_id_str.parse::<OwnedEventId>()
+        {
+            let content = build_markdown_reply_content(body);
+            timeline
+                .send_reply(content, reply_event_id)
+                .await
+                .map_err(|e| ChatError::Protocol(e.to_string()))?;
+            return Ok(());
+        }
+
+        let content = build_markdown_message_content(body);
+        timeline
+            .send(content.into())
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Toggles an emoji reaction on an event inside a thread.
+    pub async fn toggle_thread_reaction(
+        &self,
+        room_id_str: &str,
+        thread_root_id_str: &str,
+        event_id_str: &str,
+        emoji: &str,
+    ) -> ChatResult<bool> {
+        let timeline = self
+            .get_or_create_thread_timeline(room_id_str, thread_root_id_str)
+            .await?;
+        let event_id: OwnedEventId = event_id_str
+            .parse()
+            .map_err(|_| ChatError::Protocol(format!("invalid event_id: {event_id_str}")))?;
+        let item_id = TimelineEventItemId::EventId(event_id);
+        timeline
+            .toggle_reaction(&item_id, emoji)
+            .await
+            .map_err(|e| ChatError::Protocol(e.to_string()))
+    }
+
+    /// Edits an existing text message inside a thread (`m.replace` relation).
+    pub async fn edit_thread_text_message(
+        &self,
+        room_id_str: &str,
+        thread_root_id_str: &str,
+        event_id_str: &str,
+        new_body: &str,
+    ) -> ChatResult<()> {
+        let timeline = self
+            .get_or_create_thread_timeline(room_id_str, thread_root_id_str)
+            .await?;
+        let event_id: OwnedEventId = event_id_str
+            .parse()
+            .map_err(|_| ChatError::Protocol(format!("invalid event_id: {event_id_str}")))?;
+        let item_id = TimelineEventItemId::EventId(event_id);
+        let content = build_markdown_reply_content(new_body);
+        timeline
+            .edit(&item_id, EditedContent::RoomMessage(content))
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to edit thread message: {e}")))
+    }
+
+    /// Redacts a message inside a thread.
+    pub async fn redact_thread_message(
+        &self,
+        room_id_str: &str,
+        thread_root_id_str: &str,
+        event_id_str: &str,
+        reason: Option<&str>,
+    ) -> ChatResult<()> {
+        let timeline = self
+            .get_or_create_thread_timeline(room_id_str, thread_root_id_str)
+            .await?;
+        let event_id: OwnedEventId = event_id_str
+            .parse()
+            .map_err(|_| ChatError::Protocol(format!("invalid event_id: {event_id_str}")))?;
+        let item_id = TimelineEventItemId::EventId(event_id);
+        timeline
+            .redact(&item_id, reason)
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to delete message: {e}")))
+    }
+
+    /// Sends a Matrix poll (`org.matrix.msc3381.poll.start`) to the room or inside a thread.
+    pub async fn send_poll(
+        &self,
+        room_id_str: &str,
+        question: &str,
+        options: &[String],
+        max_selections: u32,
+        is_disclosed: bool,
+        thread_root_id: Option<&str>,
+    ) -> ChatResult<()> {
+        let clean_question: String = question.trim().chars().take(MAX_POLL_QUESTION_CHARS).collect();
+        if clean_question.is_empty() {
+            return Err(ChatError::Protocol("Poll question cannot be empty".to_string()));
+        }
+        let clean_options: Vec<String> = options
+            .iter()
+            .map(|opt| opt.trim().chars().take(MAX_POLL_OPTION_CHARS).collect::<String>())
+            .filter(|opt| !opt.is_empty())
+            .take(MAX_POLL_OPTIONS)
+            .collect();
+        if clean_options.len() < 2 {
+            return Err(ChatError::Protocol(
+                "Poll needs at least two options".to_string(),
+            ));
+        }
+
+        let answers_vec: Vec<UnstablePollAnswer> = clean_options
+            .iter()
+            .enumerate()
+            .map(|(idx, text)| UnstablePollAnswer::new(format!("opt_{}", idx + 1), text.clone()))
+            .collect();
+        let answers = UnstablePollAnswers::try_from(answers_vec)
+            .map_err(|e| ChatError::Protocol(format!("invalid poll answers: {e}")))?;
+
+        let clamped_max = max_selections
+            .clamp(1, u32::try_from(clean_options.len()).unwrap_or(1));
+        let mut block = UnstablePollStartContentBlock::new(clean_question.clone(), answers);
+        block.kind = if is_disclosed {
+            PollKind::Disclosed
+        } else {
+            PollKind::Undisclosed
+        };
+        block.max_selections = UInt::from(clamped_max);
+
+        let mut fallback = clean_question;
+        for (idx, opt) in clean_options.iter().enumerate() {
+            let _ = write!(fallback, "\n{}. {opt}", idx + 1);
+        }
+
+        let content = UnstablePollStartEventContent::New(
+            NewUnstablePollStartEventContent::plain_text(fallback, block),
+        );
+
+        let timeline = if let Some(root_id) = thread_root_id {
+            self.get_or_create_thread_timeline(room_id_str, root_id).await?
+        } else {
+            self.get_or_create_timeline(room_id_str).await?
+        };
+        timeline
+            .send(content.into())
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to send poll: {e}")))?;
+        Ok(())
+    }
+
+    /// Sends a poll vote response (`org.matrix.msc3381.poll.response`), replacing any previous vote.
+    pub async fn vote_poll(
+        &self,
+        room_id_str: &str,
+        poll_start_event_id: &str,
+        selected_option_ids: &[String],
+        thread_root_id: Option<&str>,
+    ) -> ChatResult<()> {
+        let poll_event_id: OwnedEventId = poll_start_event_id.parse().map_err(|_| {
+            ChatError::Protocol(format!("invalid poll event id: {poll_start_event_id}"))
+        })?;
+        let clean_ids: Vec<String> = selected_option_ids
+            .iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .take(MAX_POLL_OPTIONS)
+            .collect();
+        let content = UnstablePollResponseEventContent::new(clean_ids, poll_event_id);
+        let timeline = if let Some(root_id) = thread_root_id {
+            self.get_or_create_thread_timeline(room_id_str, root_id).await?
+        } else {
+            self.get_or_create_timeline(room_id_str).await?
+        };
+        timeline
+            .send(content.into())
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to vote in poll: {e}")))?;
+        Ok(())
+    }
+
+    /// Ends a poll (`org.matrix.msc3381.poll.end`) so no further votes are counted and undisclosed results reveal.
+    pub async fn end_poll(
+        &self,
+        room_id_str: &str,
+        poll_start_event_id: &str,
+        summary_text: &str,
+        thread_root_id: Option<&str>,
+    ) -> ChatResult<()> {
+        let poll_event_id: OwnedEventId = poll_start_event_id.parse().map_err(|_| {
+            ChatError::Protocol(format!("invalid poll event id: {poll_start_event_id}"))
+        })?;
+        let fallback = if summary_text.trim().is_empty() {
+            "The poll has ended.".to_string()
+        } else {
+            summary_text.trim().chars().take(500).collect()
+        };
+        let content = UnstablePollEndEventContent::new(fallback, poll_event_id);
+        let timeline = if let Some(root_id) = thread_root_id {
+            self.get_or_create_thread_timeline(room_id_str, root_id).await?
+        } else {
+            self.get_or_create_timeline(room_id_str).await?
+        };
+        timeline
+            .send(content.into())
+            .await
+            .map_err(|e| ChatError::Protocol(format!("failed to end poll: {e}")))?;
+        Ok(())
     }
 
     /// Sends a Markdown/spoiler/plain text message via `Timeline::send` / `Timeline::send_reply`
@@ -651,6 +1018,29 @@ fn record_search_delta(
                 });
             }
         }
+        MessageContent::Poll {
+            question, answers, ..
+        } => {
+            emitted_removals.remove(event_id);
+            let mut searchable = question.clone();
+            for ans in answers {
+                searchable.push(' ');
+                searchable.push_str(&ans.text);
+            }
+            let needs_upsert = indexed_bodies
+                .get(event_id)
+                .is_none_or(|prev| prev != &searchable);
+            if needs_upsert {
+                indexed_bodies.insert(event_id.clone(), searchable.clone());
+                upserts.push(IndexUpsert {
+                    room_id: room_id.to_string(),
+                    event_id: event_id.clone(),
+                    sender_name: raw.sender_name.clone(),
+                    timestamp_ms: raw.timestamp_ms,
+                    body: searchable,
+                });
+            }
+        }
         MessageContent::Redacted => {
             // Always emit a removal on first sight per subscription so redactions arriving after
             // unsubscribe/resubscribe still purge rows indexed by an earlier subscription.
@@ -695,7 +1085,7 @@ fn map_timeline_item(
         })
         .collect();
 
-    let (content, reply_to) = match event.content() {
+    let (content, reply_to, thread_root_id, thread_summary) = match event.content() {
         TimelineItemContent::MsgLike(msg_like) => {
             let reply_preview = msg_like.in_reply_to.as_ref().map(|reply| {
                 let (replied_sender, snippet) = match &reply.event {
@@ -707,16 +1097,7 @@ fn map_timeline_item(
                                 .unwrap_or_else(|| embedded.sender.to_string()),
                             _ => embedded.sender.to_string(),
                         };
-                        let r_body = match &embedded.content {
-                            TimelineItemContent::MsgLike(m) => match &m.kind {
-                                MsgLikeKind::Message(inner) => inner.body().to_string(),
-                                MsgLikeKind::Sticker(s) => s.content().body.clone(),
-                                MsgLikeKind::Redacted => "Deleted message".to_string(),
-                                MsgLikeKind::UnableToDecrypt(_) => "Encrypted message".to_string(),
-                                _ => "Message".to_string(),
-                            },
-                            _ => "Message".to_string(),
-                        };
+                        let r_body = preview_for_embedded_content(&embedded.content);
                         (r_sender, r_body)
                     }
                     _ => ("Reply".to_string(), "Original message".to_string()),
@@ -726,6 +1107,31 @@ fn map_timeline_item(
                     sender_name: replied_sender,
                     body_preview: snippet,
                 }
+            });
+
+            let thread_root = msg_like.thread_root.as_ref().map(ToString::to_string);
+            let thread_summary = msg_like.thread_summary.as_ref().and_then(|summary| {
+                if summary.num_replies == 0 {
+                    return None;
+                }
+                let (latest_sender_name, latest_body_preview) = match &summary.latest_event {
+                    TimelineDetails::Ready(embedded) => {
+                        let s_name = match &embedded.sender_profile {
+                            TimelineDetails::Ready(p) => p
+                                .display_name
+                                .clone()
+                                .unwrap_or_else(|| embedded.sender.to_string()),
+                            _ => embedded.sender.to_string(),
+                        };
+                        (s_name, preview_for_embedded_content(&embedded.content))
+                    }
+                    _ => (String::new(), String::new()),
+                };
+                Some(ThreadSummaryInfo {
+                    reply_count: summary.num_replies,
+                    latest_sender_name,
+                    latest_body_preview,
+                })
             });
 
             let require_encrypted_media = is_encrypted_room && event.event_id().is_some();
@@ -763,11 +1169,60 @@ fn map_timeline_item(
                         }
                     }
                 }
+                MsgLikeKind::Poll(poll_state) => {
+                    let res = poll_state.results();
+                    let is_disclosed = matches!(res.kind, PollKind::Disclosed);
+                    let is_ended = res.end_time.is_some();
+                    let show_counts = is_disclosed || is_ended;
+                    let mut unique_voters: HashSet<&str> = HashSet::new();
+                    let answers: Vec<PollOption> = res
+                        .answers
+                        .iter()
+                        .map(|ans| {
+                            let voters = res.votes.get(&ans.id);
+                            let selected_by_me = own_user_id.is_some_and(|me| {
+                                voters.is_some_and(|vs| vs.iter().any(|u| u.as_str() == me))
+                            });
+                            if show_counts
+                                && let Some(vs) = voters
+                            {
+                                for u in vs {
+                                    unique_voters.insert(u.as_str());
+                                }
+                            }
+                            let vote_count = if show_counts {
+                                voters.map_or(0, |vs| u32::try_from(vs.len()).unwrap_or(u32::MAX))
+                            } else {
+                                0
+                            };
+                            PollOption {
+                                id: ans.id.clone(),
+                                text: ans.text.clone(),
+                                vote_count,
+                                selected_by_me,
+                            }
+                        })
+                        .collect();
+                    let total_votes = if show_counts {
+                        u32::try_from(unique_voters.len()).unwrap_or(u32::MAX)
+                    } else {
+                        0
+                    };
+                    MessageContent::Poll {
+                        question: res.question,
+                        is_disclosed,
+                        max_selections: u32::try_from(res.max_selections).unwrap_or(1).max(1),
+                        answers,
+                        total_votes,
+                        is_ended,
+                        is_edited: res.has_been_edited,
+                    }
+                }
                 MsgLikeKind::Redacted => MessageContent::Redacted,
                 MsgLikeKind::UnableToDecrypt(_) => MessageContent::UnableToDecrypt,
                 _ => return None,
             };
-            (mapped, reply_preview)
+            (mapped, reply_preview, thread_root, thread_summary)
         }
         _ => return None,
     };
@@ -790,11 +1245,27 @@ fn map_timeline_item(
         timestamp_ms: ts_ms,
         send_state,
         reply_to,
+        thread_root_id,
+        thread_summary,
         reactions,
         read_by: Vec::new(),
         album_group_id: None,
         content,
     })
+}
+
+fn preview_for_embedded_content(content: &TimelineItemContent) -> String {
+    match content {
+        TimelineItemContent::MsgLike(m) => match &m.kind {
+            MsgLikeKind::Message(inner) => inner.body().to_string(),
+            MsgLikeKind::Sticker(s) => s.content().body.clone(),
+            MsgLikeKind::Poll(p) => format!("Poll: {}", p.results().question),
+            MsgLikeKind::Redacted => "Deleted message".to_string(),
+            MsgLikeKind::UnableToDecrypt(_) => "Encrypted message".to_string(),
+            _ => "Message".to_string(),
+        },
+        _ => "Message".to_string(),
+    }
 }
 
 fn blocked_unencrypted_media_placeholder() -> MessageContent {
@@ -1029,6 +1500,8 @@ mod tests {
             timestamp_ms: 1_000,
             send_state: SendState::Sent,
             reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
             reactions: vec![],
             read_by: vec![],
             album_group_id: None,
@@ -1185,5 +1658,65 @@ mod tests {
         assert!(msgs[2].1.read_by.is_empty());
         assert_eq!(msgs[3].1.read_by.len(), 1);
         assert_eq!(msgs[3].1.read_by[0].display_name, "Carol");
+    }
+
+    #[test]
+    fn poll_content_is_indexed_for_search_and_removed_on_redaction() {
+        let mut idx = LocalSearchIndex::open_in_memory().unwrap();
+        let mut bodies = HashMap::new();
+        let mut removed = HashSet::new();
+        let mut upserts = Vec::new();
+        let mut removals = Vec::new();
+
+        let poll = sample_raw(
+            "$poll1",
+            MessageContent::Poll {
+                question: "Dinner tonight?".to_string(),
+                is_disclosed: true,
+                max_selections: 1,
+                answers: vec![
+                    PollOption {
+                        id: "opt_1".to_string(),
+                        text: "Falafel".to_string(),
+                        vote_count: 2,
+                        selected_by_me: true,
+                    },
+                    PollOption {
+                        id: "opt_2".to_string(),
+                        text: "Ramen".to_string(),
+                        vote_count: 1,
+                        selected_by_me: false,
+                    },
+                ],
+                total_votes: 3,
+                is_ended: false,
+                is_edited: false,
+            },
+        );
+        record_search_delta(
+            &poll,
+            "!room:mishmi.sh",
+            &mut bodies,
+            &mut removed,
+            &mut upserts,
+            &mut removals,
+        );
+        idx.apply_batch(&upserts, &removals).unwrap();
+        assert_eq!(idx.search("Falafel", None, 10).unwrap().len(), 1);
+        assert_eq!(idx.search("Dinner", None, 10).unwrap().len(), 1);
+
+        let mut upserts2 = Vec::new();
+        let mut removals2 = Vec::new();
+        let redacted = sample_raw("$poll1", MessageContent::Redacted);
+        record_search_delta(
+            &redacted,
+            "!room:mishmi.sh",
+            &mut bodies,
+            &mut removed,
+            &mut upserts2,
+            &mut removals2,
+        );
+        idx.apply_batch(&upserts2, &removals2).unwrap();
+        assert!(idx.search("Falafel", None, 10).unwrap().is_empty());
     }
 }

@@ -475,6 +475,149 @@ impl FfiMatrixSession {
             .map_err(Into::into)
     }
 
+    pub async fn subscribe_thread_timeline(
+        &self,
+        room_id: String,
+        thread_root_id: String,
+        listener: Arc<dyn FfiTimelineListener>,
+    ) -> Result<Arc<FfiSubscription>, FfiChatError> {
+        let handle = self
+            .inner
+            .subscribe_thread_timeline(&room_id, &thread_root_id, move |rows| {
+                let mapped: Vec<FfiTimelineRow> = rows.into_iter().map(Into::into).collect();
+                listener.on_timeline_updated(mapped);
+            })
+            .await?;
+        Ok(FfiSubscription::new(handle))
+    }
+
+    pub async fn paginate_thread_backwards(
+        &self,
+        room_id: String,
+        thread_root_id: String,
+        limit: u16,
+    ) -> Result<bool, FfiChatError> {
+        self.inner
+            .paginate_thread_backwards(&room_id, &thread_root_id, limit)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn send_thread_text(
+        &self,
+        room_id: String,
+        thread_root_id: String,
+        body: String,
+        reply_to_event_id: Option<String>,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .send_thread_text_message(
+                &room_id,
+                &thread_root_id,
+                &body,
+                reply_to_event_id.as_deref(),
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn toggle_thread_reaction(
+        &self,
+        room_id: String,
+        thread_root_id: String,
+        event_id: String,
+        emoji: String,
+    ) -> Result<bool, FfiChatError> {
+        self.inner
+            .toggle_thread_reaction(&room_id, &thread_root_id, &event_id, &emoji)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn edit_thread_text(
+        &self,
+        room_id: String,
+        thread_root_id: String,
+        event_id: String,
+        new_body: String,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .edit_thread_text_message(&room_id, &thread_root_id, &event_id, &new_body)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn redact_thread_message(
+        &self,
+        room_id: String,
+        thread_root_id: String,
+        event_id: String,
+        reason: Option<String>,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .redact_thread_message(&room_id, &thread_root_id, &event_id, reason.as_deref())
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn send_poll(
+        &self,
+        room_id: String,
+        question: String,
+        options: Vec<String>,
+        max_selections: u32,
+        is_disclosed: bool,
+        thread_root_id: Option<String>,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .send_poll(
+                &room_id,
+                &question,
+                &options,
+                max_selections,
+                is_disclosed,
+                thread_root_id.as_deref(),
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn vote_poll(
+        &self,
+        room_id: String,
+        poll_start_event_id: String,
+        selected_option_ids: Vec<String>,
+        thread_root_id: Option<String>,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .vote_poll(
+                &room_id,
+                &poll_start_event_id,
+                &selected_option_ids,
+                thread_root_id.as_deref(),
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn end_poll(
+        &self,
+        room_id: String,
+        poll_start_event_id: String,
+        summary_text: String,
+        thread_root_id: Option<String>,
+    ) -> Result<(), FfiChatError> {
+        self.inner
+            .end_poll(
+                &room_id,
+                &poll_start_event_id,
+                &summary_text,
+                thread_root_id.as_deref(),
+            )
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn snapshot_rooms(&self) -> Result<Vec<FfiRoomSummary>, FfiChatError> {
         let rooms = self.inner.snapshot_rooms().await?;
         Ok(rooms.into_iter().map(Into::into).collect())

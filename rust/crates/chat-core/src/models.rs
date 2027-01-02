@@ -164,6 +164,21 @@ pub struct ReplyPreview {
     pub body_preview: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSummaryInfo {
+    pub reply_count: u32,
+    pub latest_sender_name: String,
+    pub latest_body_preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollOption {
+    pub id: String,
+    pub text: String,
+    pub vote_count: u32,
+    pub selected_by_me: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MessageContent {
     Text {
@@ -201,6 +216,15 @@ pub enum MessageContent {
         filename: String,
         media: MediaInfo,
     },
+    Poll {
+        question: String,
+        is_disclosed: bool,
+        max_selections: u32,
+        answers: Vec<PollOption>,
+        total_votes: u32,
+        is_ended: bool,
+        is_edited: bool,
+    },
     Redacted,
     UnableToDecrypt,
 }
@@ -217,6 +241,8 @@ pub struct RawTimelineMessage {
     pub timestamp_ms: i64,
     pub send_state: SendState,
     pub reply_to: Option<ReplyPreview>,
+    pub thread_root_id: Option<String>,
+    pub thread_summary: Option<ThreadSummaryInfo>,
     pub reactions: Vec<ReactionBadge>,
     pub read_by: Vec<ReadReceiptUser>,
     pub album_group_id: Option<String>,
@@ -235,6 +261,8 @@ pub struct TimelineRow {
     pub timestamp_ms: i64,
     pub send_state: SendState,
     pub reply_to: Option<ReplyPreview>,
+    pub thread_root_id: Option<String>,
+    pub thread_summary: Option<ThreadSummaryInfo>,
     pub reactions: Vec<ReactionBadge>,
     pub read_by: Vec<ReadReceiptUser>,
     pub show_sender_header: bool,
