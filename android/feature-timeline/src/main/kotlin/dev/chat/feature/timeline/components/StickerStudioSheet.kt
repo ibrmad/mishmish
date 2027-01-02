@@ -2,6 +2,8 @@ package dev.chat.feature.timeline.components
 
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -24,6 +26,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.rememberTextFieldState
@@ -50,6 +54,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,6 +74,7 @@ import dev.chat.core.design.components.MishmishSheetDragHandle
 import dev.chat.core.design.components.MishmishSheetShape
 import dev.chat.core.design.components.TactileCard
 import dev.chat.core.design.components.TactileFeedback
+import dev.chat.core.design.components.chatMotionSpec
 import dev.chat.core.design.components.coralGlow
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tactileClickable
@@ -158,12 +168,27 @@ internal fun StickerStudioSheet(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    val previewShape = when (selectedShape) {
-                        StickerShape.Original -> RoundedCornerShape(16.dp)
-                        StickerShape.RoundedDieCut -> RoundedCornerShape(26.dp)
-                        StickerShape.Circle -> CircleShape
-                    }
+                    val previewCorner by animateDpAsState(
+                        targetValue = when (selectedShape) {
+                            StickerShape.Original -> 16.dp
+                            StickerShape.RoundedDieCut -> 26.dp
+                            StickerShape.Circle -> 58.dp
+                        },
+                        animationSpec = chatMotionSpec(ChatMotion.ease(200)),
+                        label = "sticker_preview_corner",
+                    )
                     val hasDieCut = selectedShape != StickerShape.Original
+                    val cutoutPadding by animateDpAsState(
+                        targetValue = if (hasDieCut) 4.dp else 0.dp,
+                        animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+                        label = "sticker_cutout_padding",
+                    )
+                    val cutoutFill by animateColorAsState(
+                        targetValue = if (hasDieCut) Color.White else Color.Transparent,
+                        animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+                        label = "sticker_cutout_fill",
+                    )
+                    val previewShape = RoundedCornerShape(previewCorner)
                     Box(
                         modifier = Modifier
                             .size(136.dp)
@@ -173,7 +198,7 @@ internal fun StickerStudioSheet(
                     ) {
                         Surface(
                             shape = previewShape,
-                            color = if (hasDieCut) Color.White else Color.Transparent,
+                            color = cutoutFill,
                             modifier = Modifier.size(116.dp),
                         ) {
                             AsyncImage(
@@ -181,7 +206,7 @@ internal fun StickerStudioSheet(
                                 contentDescription = "Sticker preview",
                                 contentScale = if (hasDieCut) ContentScale.Crop else ContentScale.Fit,
                                 modifier = Modifier
-                                    .padding(if (hasDieCut) 4.dp else 0.dp)
+                                    .padding(cutoutPadding)
                                     .clip(previewShape),
                             )
                         }
@@ -191,36 +216,48 @@ internal fun StickerStudioSheet(
                     Surface(
                         shape = CircleShape,
                         color = palette.subtleSurface,
-                        border = BorderStroke(1.dp, palette.cardBorder.copy(alpha = 0.65f)),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .selectableGroup()
                                 .padding(4.dp),
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             StickerShape.entries.forEach { shapeOption ->
-                                val selected = shapeOption == selectedShape
+                                val isSelected = shapeOption == selectedShape
                                 val activeBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
                                 val activeInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
+                                val segBg by animateColorAsState(
+                                    targetValue = if (isSelected) activeBg else Color.Transparent,
+                                    animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+                                    label = "studio_shape_bg",
+                                )
+                                val segInk by animateColorAsState(
+                                    targetValue = if (isSelected) activeInk else palette.secondaryText,
+                                    animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+                                    label = "studio_shape_ink",
+                                )
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = 48.dp)
                                         .clip(CircleShape)
-                                        .background(if (selected) activeBg else Color.Transparent)
+                                        .background(segBg)
                                         .tactileClickable(
                                             onClick = { selectedShape = shapeOption },
+                                            role = Role.Tab,
                                             pressedScale = 0.95f,
-                                        ),
+                                        )
+                                        .semantics { selected = isSelected },
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
                                         text = shapeOption.label,
                                         style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                        color = if (selected) activeInk else palette.secondaryText,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = segInk,
                                     )
                                 }
                             }
@@ -240,33 +277,53 @@ internal fun StickerStudioSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
+                        .horizontalScroll(rememberScrollState())
+                        .selectableGroup(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     QuickTriggerEmojis.forEach { emoji ->
-                        val selected = selectedEmoji == emoji
+                        val isSelected = selectedEmoji == emoji
+                        val emojiBg by animateColorAsState(
+                            targetValue = if (isSelected) palette.accentSoft else palette.cardSurface,
+                            animationSpec = chatMotionSpec(ChatMotion.ease(160)),
+                            label = "studio_emoji_bg",
+                        )
+                        val emojiBorder by animateColorAsState(
+                            targetValue = if (isSelected) palette.accent else palette.cardBorder.copy(alpha = 0.7f),
+                            animationSpec = chatMotionSpec(ChatMotion.ease(160)),
+                            label = "studio_emoji_border",
+                        )
                         Box(
                             modifier = Modifier
                                 .size(48.dp)
                                 .clip(CircleShape)
-                                .background(if (selected) palette.accentSoft else palette.cardSurface)
+                                .background(emojiBg)
                                 .tactileClickable(
                                     onClick = { selectedEmoji = emoji },
+                                    role = Role.RadioButton,
                                     pressedScale = 0.88f,
-                                ),
+                                )
+                                .semantics {
+                                    selected = isSelected
+                                    contentDescription = "Trigger emoji $emoji"
+                                },
                             contentAlignment = Alignment.Center,
                         ) {
                             Surface(
                                 shape = CircleShape,
                                 color = Color.Transparent,
                                 border = BorderStroke(
-                                    width = if (selected) 1.5.dp else 1.dp,
-                                    color = if (selected) palette.accent else palette.cardBorder,
+                                    width = if (isSelected) 1.25.dp else 0.75.dp,
+                                    color = emojiBorder,
                                 ),
                                 modifier = Modifier.size(44.dp),
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
-                                    Text(text = emoji, fontSize = 20.sp)
+                                    Text(
+                                        text = emoji,
+                                        fontSize = 20.sp,
+                                        modifier = Modifier.clearAndSetSemantics {},
+                                    )
                                 }
                             }
                         }
@@ -307,34 +364,53 @@ internal fun StickerStudioSheet(
                             customPacks.map { it.packId to it.displayName }
                         }
                     }
-                    packChoices.forEach { (id, name) ->
-                        val selected = selectedPackId == id
-                        val activeBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
-                        val activeInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
-                        Box(
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .tactileClickable(
-                                    onClick = {
-                                        selectedPackId = id
-                                        selectedPackName = name
-                                    },
-                                    pressedScale = 0.94f,
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Surface(
-                                shape = CircleShape,
-                                color = if (selected) activeBg else palette.cardSurface,
-                                border = if (selected) null else BorderStroke(1.dp, palette.cardBorder),
+                    Row(
+                        modifier = Modifier.selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        packChoices.forEach { (id, name) ->
+                            val isSelected = selectedPackId == id
+                            val activeBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
+                            val activeInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
+                            val chipBg by animateColorAsState(
+                                targetValue = if (isSelected) activeBg else palette.subtleSurface.copy(alpha = 0.85f),
+                                animationSpec = chatMotionSpec(ChatMotion.ease(160)),
+                                label = "studio_pack_bg",
+                            )
+                            val chipInk by animateColorAsState(
+                                targetValue = if (isSelected) activeInk else palette.secondaryText,
+                                animationSpec = chatMotionSpec(ChatMotion.ease(160)),
+                                label = "studio_pack_ink",
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .tactileClickable(
+                                        onClick = {
+                                            selectedPackId = id
+                                            selectedPackName = name
+                                        },
+                                        role = Role.RadioButton,
+                                        pressedScale = 0.94f,
+                                    )
+                                    .semantics { selected = isSelected },
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Text(
-                                    text = name,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    color = if (selected) activeInk else palette.secondaryText,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(chipBg)
+                                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = name,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = chipInk,
+                                    )
+                                }
                             }
                         }
                     }
@@ -344,6 +420,7 @@ internal fun StickerStudioSheet(
                             .heightIn(min = 48.dp)
                             .tactileClickable(
                                 onClick = { showNewPackRow = !showNewPackRow },
+                                role = Role.Button,
                                 pressedScale = 0.94f,
                             ),
                         contentAlignment = Alignment.Center,
@@ -351,7 +428,7 @@ internal fun StickerStudioSheet(
                         Surface(
                             shape = CircleShape,
                             color = palette.accentSoft,
-                            border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.3f)),
+                            border = BorderStroke(0.75.dp, palette.accent.copy(alpha = 0.3f)),
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
@@ -360,7 +437,7 @@ internal fun StickerStudioSheet(
                             ) {
                                 Icon(
                                     imageVector = PhosphorIcons.Bold.Plus,
-                                    contentDescription = "Create new pack",
+                                    contentDescription = null,
                                     tint = palette.accentContent,
                                     modifier = Modifier.size(13.dp),
                                 )
@@ -554,6 +631,11 @@ internal fun GifSearchSetupSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .toggleable(
+                            value = enabled,
+                            role = Role.Switch,
+                            onValueChange = { enabled = it },
+                        )
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -572,7 +654,7 @@ internal fun GifSearchSetupSheet(
                     }
                     Switch(
                         checked = enabled,
-                        onCheckedChange = { enabled = it },
+                        onCheckedChange = null,
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
                             checkedTrackColor = palette.accent,
@@ -599,11 +681,13 @@ internal fun GifSearchSetupSheet(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .selectableGroup(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         presets.forEach { (label, url) ->
-                            val selected = endpointUrl.trim().equals(url, ignoreCase = true)
+                            val isSelected = endpointUrl.trim().equals(url, ignoreCase = true)
                             val activeBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
                             val activeInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
                             Box(
@@ -612,20 +696,22 @@ internal fun GifSearchSetupSheet(
                                     .heightIn(min = 48.dp)
                                     .tactileClickable(
                                         onClick = { endpointUrl = url },
+                                        role = Role.RadioButton,
                                         pressedScale = 0.94f,
-                                    ),
+                                    )
+                                    .semantics { selected = isSelected },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Surface(
                                     shape = CircleShape,
-                                    color = if (selected) activeBg else palette.cardSurface,
-                                    border = if (selected) null else BorderStroke(1.dp, palette.cardBorder),
+                                    color = if (isSelected) activeBg else palette.cardSurface,
+                                    border = if (isSelected) null else BorderStroke(1.dp, palette.cardBorder),
                                 ) {
                                     Text(
                                         text = label,
                                         style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                        color = if (selected) activeInk else palette.secondaryText,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (isSelected) activeInk else palette.secondaryText,
                                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
                                     )
                                 }

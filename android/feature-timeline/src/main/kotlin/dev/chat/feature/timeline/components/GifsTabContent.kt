@@ -2,6 +2,7 @@ package dev.chat.feature.timeline.components
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -31,6 +32,7 @@ import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
 import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -52,6 +54,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -66,6 +71,7 @@ import com.adamglin.phosphoricons.regular.MagnifyingGlass
 import dev.chat.core.design.components.ChatHaptics
 import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.TactileFeedback
+import dev.chat.core.design.components.chatMotionSpec
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -137,7 +143,12 @@ internal fun GifsTabContent(
             onSuccess = { items -> remoteResults = items },
             onFailure = { err ->
                 remoteResults = emptyList()
-                remoteError = err.message ?: "Can't reach GIF search right now"
+                val raw = err.message.orEmpty()
+                remoteError = when {
+                    raw.contains("API key", ignoreCase = true) || raw.contains("401") || raw.contains("403") ->
+                        "Check your GIF search key in settings"
+                    else -> "Check your connection and try again."
+                }
             },
         )
     }
@@ -238,32 +249,51 @@ internal fun GifsTabContent(
                                 listOf(GifFilter.Saved, GifFilter.Favorites)
                             }
                         }
-                        filters.forEach { filter ->
-                            val selected = activeFilter == filter
-                            val activeBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
-                            val activeInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
-                            Box(
-                                modifier = Modifier
-                                    .widthIn(min = 48.dp)
-                                    .heightIn(min = 48.dp)
-                                    .tactileClickable(
-                                        onClick = { activeFilter = filter },
-                                        pressedScale = 0.94f,
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = if (selected) activeBg else palette.subtleSurface.copy(alpha = 0.85f),
-                                    border = if (selected) null else BorderStroke(1.dp, palette.cardBorder.copy(alpha = 0.65f)),
+                        Row(
+                            modifier = Modifier.selectableGroup(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            filters.forEach { filter ->
+                                val isSelected = activeFilter == filter
+                                val activeBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
+                                val activeInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
+                                val chipBg by animateColorAsState(
+                                    targetValue = if (isSelected) activeBg else palette.subtleSurface.copy(alpha = 0.85f),
+                                    animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+                                    label = "gif_filter_bg",
+                                )
+                                val chipInk by animateColorAsState(
+                                    targetValue = if (isSelected) activeInk else palette.secondaryText,
+                                    animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+                                    label = "gif_filter_ink",
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .widthIn(min = 48.dp)
+                                        .heightIn(min = 48.dp)
+                                        .tactileClickable(
+                                            onClick = { activeFilter = filter },
+                                            role = Role.Tab,
+                                            pressedScale = 0.94f,
+                                        )
+                                        .semantics { selected = isSelected },
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Text(
-                                        text = filter.label,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                        color = if (selected) activeInk else palette.secondaryText,
-                                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(chipBg)
+                                            .padding(horizontal = 13.dp, vertical = 7.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = filter.label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = chipInk,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -273,6 +303,7 @@ internal fun GifsTabContent(
                                 .heightIn(min = 48.dp)
                                 .tactileClickable(
                                     onClick = onPickDeviceGif,
+                                    role = Role.Button,
                                     feedback = TactileFeedback.Confirm,
                                     pressedScale = 0.94f,
                                 ),
@@ -281,7 +312,7 @@ internal fun GifsTabContent(
                             Surface(
                                 shape = CircleShape,
                                 color = palette.accentSoft,
-                                border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.3f)),
+                                border = BorderStroke(0.75.dp, palette.accent.copy(alpha = 0.3f)),
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -290,7 +321,7 @@ internal fun GifsTabContent(
                                 ) {
                                     Icon(
                                         imageVector = PhosphorIcons.Regular.Image,
-                                        contentDescription = "Pick GIF from device",
+                                        contentDescription = null,
                                         tint = palette.accentContent,
                                         modifier = Modifier.size(14.dp),
                                     )
@@ -467,13 +498,14 @@ private fun PrivacyFirstGifEmptyCard(
                             feedback = TactileFeedback.Confirm,
                             pressedScale = 0.95f,
                         )
-                        .padding(horizontal = 14.dp),
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = "Pick GIF",
                         style = MaterialTheme.typography.labelLarge,
                         color = Color.White,
+                        textAlign = TextAlign.Center,
                     )
                 }
                 if (!liveSearchEnabled) {
@@ -487,13 +519,14 @@ private fun PrivacyFirstGifEmptyCard(
                                 onClick = onOpenGifSearchSetup,
                                 pressedScale = 0.95f,
                             )
-                            .padding(horizontal = 14.dp),
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = "Enable search",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurface,
+                            textAlign = TextAlign.Center,
                         )
                     }
                 }

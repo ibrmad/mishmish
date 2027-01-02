@@ -5,6 +5,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
@@ -12,6 +13,8 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -68,7 +71,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -310,10 +316,21 @@ internal fun ExpressionTray(
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 // Compact root-coordinate drag handle: 1:1 finger-locked, velocity-aware
+                // Exposes TalkBack custom action without creating an undersized clickable button.
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(24.dp)
+                        .semantics {
+                            val trayLabel = if (activeTab == ExpressionTab.Stickers) "sticker tray" else "GIF tray"
+                            contentDescription = if (expanded) "Expanded $trayLabel" else "Collapsed $trayLabel"
+                            customActions = listOf(
+                                CustomAccessibilityAction(if (expanded) "Collapse $trayLabel" else "Expand $trayLabel") {
+                                    onExpandedChange(!expanded)
+                                    true
+                                },
+                            )
+                        }
                         .onGloballyPositioned { coords ->
                             handleCoords = coords
                         }
@@ -529,11 +546,16 @@ internal fun ExpressionTray(
                         )
 
                         // Compact, edge-to-edge floating switcher + companion action button
-                        // Visual height is a sleek 36dp while preserving full 48dp touch targets.
+                        // Single elevation declaration: soft shadow in light, crisp hairline rim in dark.
                         val activeCapsuleBg = if (palette.isDark) Color(0xFFF5F0E9) else Color(0xFF241F1C)
                         val activeCapsuleInk = if (palette.isDark) Color(0xFF171412) else Color(0xFFFAF7F2)
-                        val dockSurfaceColor = palette.cardSurface.copy(alpha = 0.96f)
-                        val dockBorderColor = palette.cardBorder.copy(alpha = 0.80f)
+                        val dockSurfaceColor = if (palette.isDark) Color(0xFF241F1B) else Color(0xFFFFFFFF)
+                        val dockBorder = if (palette.isDark) {
+                            BorderStroke(0.75.dp, Color(0xFF3A322B))
+                        } else {
+                            null
+                        }
+                        val dockElevation = if (palette.isDark) 1.dp else 3.dp
 
                         Row(
                             modifier = Modifier
@@ -550,8 +572,8 @@ internal fun ExpressionTray(
                                 Surface(
                                     shape = CircleShape,
                                     color = dockSurfaceColor,
-                                    border = BorderStroke(0.75.dp, dockBorderColor),
-                                    shadowElevation = 2.dp,
+                                    border = dockBorder,
+                                    shadowElevation = dockElevation,
                                     modifier = Modifier
                                         .matchParentSize()
                                         .padding(vertical = 6.dp),
@@ -618,74 +640,87 @@ internal fun ExpressionTray(
                                 }
                             }
 
-                            if (activeTab == ExpressionTab.Stickers) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .tactileClickable(
-                                            onClick = {
-                                                val firstCustom = customPacks.firstOrNull()
-                                                launchStudio(
-                                                    firstCustom?.packId ?: "my_stickers",
-                                                    firstCustom?.displayName ?: "My Stickers",
-                                                )
-                                            },
-                                            role = Role.Button,
-                                            feedback = TactileFeedback.Confirm,
-                                            pressedScale = 0.90f,
-                                        ),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = dockSurfaceColor,
-                                        border = BorderStroke(0.75.dp, dockBorderColor),
-                                        shadowElevation = 2.dp,
-                                        modifier = Modifier.size(36.dp),
+                            AnimatedContent(
+                                targetState = activeTab,
+                                transitionSpec = {
+                                    val transform = if (reduced) {
+                                        fadeIn(tween(1)) togetherWith fadeOut(tween(1))
+                                    } else {
+                                        (scaleIn(initialScale = 0.80f, animationSpec = tween(160, easing = ChatMotion.EaseOutQuint)) + fadeIn(tween(140)))
+                                            .togetherWith(scaleOut(targetScale = 0.80f, animationSpec = tween(100)) + fadeOut(tween(100)))
+                                    }
+                                    transform using SizeTransform(clip = false)
+                                },
+                                label = "expression_companion_action",
+                            ) { tab ->
+                                if (tab == ExpressionTab.Stickers) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .tactileClickable(
+                                                enabled = tab == activeTab,
+                                                onClick = {
+                                                    val firstCustom = customPacks.firstOrNull()
+                                                    launchStudio(
+                                                        firstCustom?.packId ?: "my_stickers",
+                                                        firstCustom?.displayName ?: "My Stickers",
+                                                    )
+                                                },
+                                                role = Role.Button,
+                                                feedback = TactileFeedback.Confirm,
+                                                pressedScale = 0.90f,
+                                            ),
+                                        contentAlignment = Alignment.Center,
                                     ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Icon(
-                                                imageVector = PhosphorIcons.Bold.Plus,
-                                                contentDescription = "Create sticker from photo",
-                                                tint = palette.accentContent,
-                                                modifier = Modifier.size(16.dp),
-                                            )
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = dockSurfaceColor,
+                                            border = dockBorder,
+                                            shadowElevation = dockElevation,
+                                            modifier = Modifier.size(36.dp),
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = PhosphorIcons.Bold.Plus,
+                                                    contentDescription = "Create sticker from photo",
+                                                    tint = palette.accentContent,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
                                         }
                                     }
-                                }
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .tactileClickable(
-                                            onClick = { showGifSearchSetup = true },
-                                            role = Role.Button,
-                                            feedback = TactileFeedback.Tap,
-                                            pressedScale = 0.90f,
-                                        ),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = if (gifSearchConfig.enabled) palette.accentSoft else dockSurfaceColor,
-                                        border = BorderStroke(
-                                            0.75.dp,
-                                            if (gifSearchConfig.enabled) {
-                                                palette.accent.copy(alpha = 0.35f)
-                                            } else {
-                                                dockBorderColor
-                                            },
-                                        ),
-                                        shadowElevation = 2.dp,
-                                        modifier = Modifier.size(36.dp),
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .tactileClickable(
+                                                enabled = tab == activeTab,
+                                                onClick = { showGifSearchSetup = true },
+                                                role = Role.Button,
+                                                feedback = TactileFeedback.Tap,
+                                                pressedScale = 0.90f,
+                                            ),
+                                        contentAlignment = Alignment.Center,
                                     ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Icon(
-                                                imageVector = PhosphorIcons.Regular.SlidersHorizontal,
-                                                contentDescription = "GIF search settings",
-                                                tint = if (gifSearchConfig.enabled) palette.accentContent else palette.secondaryText,
-                                                modifier = Modifier.size(16.dp),
-                                            )
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = if (gifSearchConfig.enabled) palette.accentSoft else dockSurfaceColor,
+                                            border = if (gifSearchConfig.enabled) {
+                                                BorderStroke(0.75.dp, palette.accent.copy(alpha = 0.35f))
+                                            } else {
+                                                dockBorder
+                                            },
+                                            shadowElevation = dockElevation,
+                                            modifier = Modifier.size(36.dp),
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = PhosphorIcons.Regular.SlidersHorizontal,
+                                                    contentDescription = "GIF search settings",
+                                                    tint = if (gifSearchConfig.enabled) palette.accentContent else palette.secondaryText,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
                                         }
                                     }
                                 }

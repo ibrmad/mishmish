@@ -37,6 +37,7 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -68,6 +69,11 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -91,6 +97,7 @@ import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.FocusLiftWell
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.chatMotionSpec
+import dev.chat.core.design.components.mirrorInRtl
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -288,9 +295,11 @@ internal fun StickersTabContent(
                         contentPadding = PaddingValues(horizontal = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .selectableGroup(),
                     ) {
-                        itemsIndexed(railEntries, key = { idx, e -> "rail_${idx}_${e.id}" }) { _, entry ->
+                        itemsIndexed(railEntries, key = { _, e -> e.id }) { _, entry ->
                             val selected = entry.id == activeEntry?.id
                             PackRailIconButton(
                                 entry = entry,
@@ -486,11 +495,25 @@ private fun PackRailIconButton(
         }
     }
 
+    val tabDescription = when {
+        entry.isRecent -> "Recent stickers"
+        entry.isFavorites -> "Favorite stickers"
+        else -> entry.title
+    }
+
     Box(
         modifier = Modifier
             .size(48.dp)
             .clip(CircleShape)
-            .tactileClickable(onClick = onClick, pressedScale = 0.88f),
+            .tactileClickable(
+                onClick = onClick,
+                role = Role.Tab,
+                pressedScale = 0.88f,
+            )
+            .semantics(mergeDescendants = true) {
+                this.selected = selected
+                contentDescription = tabDescription
+            },
         contentAlignment = Alignment.Center,
     ) {
         Box(
@@ -503,21 +526,21 @@ private fun PackRailIconButton(
             when {
                 entry.isRecent -> Icon(
                     imageVector = if (selected) PhosphorIcons.Fill.Clock else PhosphorIcons.Regular.Clock,
-                    contentDescription = "Recent stickers",
+                    contentDescription = null,
                     tint = iconTint,
                     modifier = Modifier.size(18.dp),
                 )
 
                 entry.isFavorites -> Icon(
                     imageVector = if (selected) PhosphorIcons.Fill.Star else PhosphorIcons.Regular.Star,
-                    contentDescription = "Favorite stickers",
+                    contentDescription = null,
                     tint = iconTint,
                     modifier = Modifier.size(18.dp),
                 )
 
                 avatarReq != null -> AsyncImage(
                     model = avatarReq,
-                    contentDescription = entry.title,
+                    contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .size(26.dp)
@@ -527,6 +550,7 @@ private fun PackRailIconButton(
                 else -> Text(
                     text = entry.emoji ?: "✨",
                     fontSize = 18.sp,
+                    modifier = Modifier.clearAndSetSemantics {},
                 )
             }
         }
@@ -681,14 +705,21 @@ internal fun TraySearchField(
                         imageVector = PhosphorIcons.Bold.ArrowLeft,
                         contentDescription = "Close search",
                         tint = palette.secondaryText,
-                        modifier = Modifier.size(17.dp),
+                        modifier = Modifier
+                            .mirrorInRtl()
+                            .size(17.dp),
                     )
                 }
             } else {
+                val searchIconTint by animateColorAsState(
+                    targetValue = if (isFocused) palette.accentContent else palette.secondaryText,
+                    animationSpec = chatMotionSpec(ChatMotion.ease(160)),
+                    label = "tray_search_icon_tint",
+                )
                 Icon(
                     imageVector = PhosphorIcons.Regular.MagnifyingGlass,
                     contentDescription = null,
-                    tint = if (isFocused) palette.accentContent else palette.secondaryText,
+                    tint = searchIconTint,
                     modifier = Modifier.size(17.dp),
                 )
                 Spacer(Modifier.width(8.dp))

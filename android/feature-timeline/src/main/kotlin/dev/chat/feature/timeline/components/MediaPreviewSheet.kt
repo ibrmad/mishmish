@@ -3,6 +3,8 @@ package dev.chat.feature.timeline.components
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -23,8 +25,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -58,9 +62,14 @@ import com.adamglin.phosphoricons.bold.X
 import com.adamglin.phosphoricons.fill.PaperPlaneTilt
 import com.adamglin.phosphoricons.fill.Play
 import dev.chat.core.design.components.BlurBehindWindow
+import dev.chat.core.design.components.ChatMotion
+import dev.chat.core.design.components.IconMedallion
 import dev.chat.core.design.components.MishmishSheetDragHandle
 import dev.chat.core.design.components.MishmishSheetShape
 import dev.chat.core.design.components.TactileFeedback
+import dev.chat.core.design.components.coralGlow
+import dev.chat.core.design.components.mirrorInRtl
+import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -81,12 +90,13 @@ internal fun MediaSendPreviewSheet(
     onDismiss: () -> Unit,
 ) {
     val palette = LocalChatPalette.current
+    val reduced = rememberReducedMotion()
     var caption by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = palette.cardSurface,
+        containerColor = palette.canvasBackground,
         shape = MishmishSheetShape,
         dragHandle = { MishmishSheetDragHandle() },
         scrimColor = Color.Black.copy(alpha = 0.14f),
@@ -95,10 +105,11 @@ internal fun MediaSendPreviewSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .imePadding()
-                .padding(horizontal = 18.dp)
-                .padding(bottom = 18.dp),
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
@@ -108,16 +119,25 @@ internal fun MediaSendPreviewSheet(
             ) {
                 Text(
                     text = if (uris.size == 1) "Send media" else "Send ${uris.size} items",
-                    style = MaterialTheme.typography.titleLarge.tabular(),
+                    style = MaterialTheme.typography.headlineSmall.tabular(),
                     color = MaterialTheme.colorScheme.onSurface,
+                )
+                IconMedallion(
+                    icon = PhosphorIcons.Bold.X,
+                    contentDescription = "Close",
+                    tint = palette.secondaryText,
+                    containerColor = palette.subtleSurface,
+                    visualSize = 36.dp,
+                    iconSize = 16.dp,
+                    onClick = onDismiss,
                 )
             }
 
             if (uris.size == 1) {
                 Surface(
-                    shape = RoundedCornerShape(18.dp),
+                    shape = RoundedCornerShape(20.dp),
                     color = palette.subtleSurface,
-                    border = BorderStroke(1.dp, palette.cardBorder),
+                    border = BorderStroke(0.5.dp, palette.cardBorder.copy(alpha = 0.7f)),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(220.dp),
@@ -129,16 +149,36 @@ internal fun MediaSendPreviewSheet(
                     )
                 }
             } else {
+                val keyedUris = remember(uris) {
+                    val seen = HashMap<String, Int>()
+                    uris.map { uri ->
+                        val raw = uri.toString()
+                        val occurrence = seen.getOrDefault(raw, 0)
+                        seen[raw] = occurrence + 1
+                        "$raw#$occurrence" to uri
+                    }
+                }
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     contentPadding = PaddingValues(vertical = 2.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    itemsIndexed(uris, key = { idx, uri -> "${uri}_$idx" }) { index, uri ->
+                    itemsIndexed(keyedUris, key = { _, (stableKey, _) -> stableKey }) { index, (_, uri) ->
                         Box(
                             modifier = Modifier
+                                .then(
+                                    if (reduced) {
+                                        Modifier
+                                    } else {
+                                        Modifier.animateItem(
+                                            fadeInSpec = tween(160, easing = ChatMotion.EaseOutQuint),
+                                            placementSpec = spring(dampingRatio = 0.86f, stiffness = 520f),
+                                            fadeOutSpec = tween(120),
+                                        )
+                                    },
+                                )
                                 .size(124.dp)
-                                .clip(RoundedCornerShape(16.dp))
+                                .clip(RoundedCornerShape(18.dp))
                                 .background(palette.subtleSurface),
                         ) {
                             PreviewMediaTile(
@@ -167,7 +207,7 @@ internal fun MediaSendPreviewSheet(
                                 ) {
                                     Icon(
                                         imageVector = PhosphorIcons.Bold.X,
-                                        contentDescription = "Remove item",
+                                        contentDescription = "Remove item ${index + 1}",
                                         tint = Color.White,
                                         modifier = Modifier.size(14.dp),
                                     )
@@ -187,6 +227,9 @@ internal fun MediaSendPreviewSheet(
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = palette.accent,
                     unfocusedBorderColor = palette.cardBorder,
+                    focusedContainerColor = palette.cardSurface,
+                    unfocusedContainerColor = palette.cardSurface,
+                    cursorColor = palette.accent,
                 ),
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -205,12 +248,21 @@ internal fun MediaSendPreviewSheet(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 50.dp),
+                    .heightIn(min = 52.dp)
+                    .then(
+                        if (uris.isNotEmpty() && !sending) {
+                            Modifier.coralGlow(CircleShape, strength = 0.72f, radius = 12.dp)
+                        } else {
+                            Modifier
+                        },
+                    ),
             ) {
                 Icon(
                     imageVector = PhosphorIcons.Fill.PaperPlaneTilt,
                     contentDescription = null,
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier
+                        .mirrorInRtl()
+                        .size(18.dp),
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
@@ -290,7 +342,7 @@ private fun PreviewMediaTile(
         if (frame != null) {
             Image(
                 bitmap = frame.asImageBitmap(),
-                contentDescription = contentDescription,
+                contentDescription = "$contentDescription (video)",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -304,7 +356,7 @@ private fun PreviewMediaTile(
         ) {
             Icon(
                 imageVector = PhosphorIcons.Fill.Play,
-                contentDescription = "Video preview",
+                contentDescription = null,
                 tint = Color.White,
                 modifier = Modifier.size(20.dp),
             )

@@ -2,6 +2,7 @@ package dev.chat.feature.timeline.components
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -42,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -49,6 +51,8 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -60,6 +64,7 @@ import com.adamglin.phosphoricons.bold.X
 import com.adamglin.phosphoricons.regular.DownloadSimple
 import com.adamglin.phosphoricons.regular.ShareNetwork
 import dev.chat.core.design.components.ChatMotion
+import dev.chat.core.design.components.chatMotionSpec
 import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
@@ -67,6 +72,7 @@ import dev.chat.core.rust.media.MatrixMediaRequest
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.hypot
 
 @Immutable
 data class HeroPhotoPayload(
@@ -103,6 +109,13 @@ fun HeroMediaViewer(
     val entrance = remember { Animatable(if (reduced) 1f else 0f) }
     val dragOffsetY = remember { Animatable(0f) }
     var isCurrentPageZoomed by remember { mutableStateOf(false) }
+    var chromeVisible by remember { mutableStateOf(true) }
+    var isDismissing by remember { mutableStateOf(false) }
+    val chromeAlphaState = animateFloatAsState(
+        targetValue = if (chromeVisible) 1f else 0f,
+        animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+        label = "viewer_chrome_alpha",
+    )
 
     LaunchedEffect(Unit) {
         if (!reduced) {
@@ -124,6 +137,8 @@ fun HeroMediaViewer(
     }
 
     fun dismissSmoothly() {
+        if (isDismissing) return
+        isDismissing = true
         if (reduced) {
             onDismiss()
             return
@@ -171,21 +186,38 @@ fun HeroMediaViewer(
                         isCurrentPageZoomed = zoomed
                     }
                 },
+                onToggleChrome = { chromeVisible = !chromeVisible },
                 onDismissSmoothly = ::dismissSmoothly,
             )
         }
 
-        // Translucent header bar fading out during drag-to-dismiss
+        // Translucent header bar with protective top gradient scrim (fades on single-tap or drag)
         Row(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .then(
+                    if (!chromeVisible) {
+                        Modifier.clearAndSetSemantics { hideFromAccessibility() }
+                    } else {
+                        Modifier
+                    },
+                )
                 .graphicsLayer {
                     val dragFraction = (abs(dragOffsetY.value) / dragNormDenominator).coerceIn(0f, 1f)
-                    alpha = (entrance.value * (1f - dragFraction * 2f)).coerceIn(0f, 1f)
-                },
+                    alpha = (entrance.value * chromeAlphaState.value * (1f - dragFraction * 2f)).coerceIn(0f, 1f)
+                }
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            Color(0xFF120F0D).copy(alpha = 0.68f),
+                            Color(0xFF120F0D).copy(alpha = 0.30f),
+                            Color.Transparent,
+                        ),
+                    ),
+                )
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -218,16 +250,19 @@ fun HeroMediaViewer(
                 ViewerHeaderActionButton(
                     icon = PhosphorIcons.Regular.DownloadSimple,
                     contentDescription = "Save photo to gallery",
+                    enabled = chromeVisible,
                     onClick = { onSave(currentPhoto) },
                 )
                 ViewerHeaderActionButton(
                     icon = PhosphorIcons.Regular.ShareNetwork,
                     contentDescription = "Share photo",
+                    enabled = chromeVisible,
                     onClick = { onShare(currentPhoto) },
                 )
                 ViewerHeaderActionButton(
                     icon = PhosphorIcons.Bold.X,
                     contentDescription = "Close photo",
+                    enabled = chromeVisible,
                     onClick = ::dismissSmoothly,
                 )
             }
@@ -239,13 +274,28 @@ fun HeroMediaViewer(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 16.dp)
+                .then(
+                    if (!chromeVisible || isCurrentPageZoomed) {
+                        Modifier.clearAndSetSemantics { hideFromAccessibility() }
+                    } else {
+                        Modifier
+                    },
+                )
                 .graphicsLayer {
                     val dragFraction = (abs(dragOffsetY.value) / dragNormDenominator).coerceIn(0f, 1f)
-                    val chromeAlpha = (entrance.value * (1f - dragFraction * 2f)).coerceIn(0f, 1f)
+                    val chromeAlpha = (entrance.value * chromeAlphaState.value * (1f - dragFraction * 2f)).coerceIn(0f, 1f)
                     alpha = if (isCurrentPageZoomed) 0f else chromeAlpha
-                },
+                }
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            Color.Transparent,
+                            Color(0xFF120F0D).copy(alpha = 0.72f),
+                        ),
+                    ),
+                )
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 16.dp),
             contentAlignment = Alignment.Center,
         ) {
             if (caption.isNotEmpty()) {
@@ -270,7 +320,7 @@ fun HeroMediaViewer(
                         "Pinch or double-tap to zoom · Swipe to close"
                     },
                     style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFFC8BFB6).copy(alpha = 0.7f),
+                    color = Color(0xFFE5DDD4),
                 )
             }
         }
@@ -288,6 +338,7 @@ private fun HeroPhotoPage(
     dragOffsetY: Animatable<Float, *>,
     dismissThresholdPx: Float,
     onZoomedChange: (Boolean) -> Unit,
+    onToggleChrome: () -> Unit,
     onDismissSmoothly: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -298,6 +349,7 @@ private fun HeroPhotoPage(
     val latestIsPagerScrolling by rememberUpdatedState(isPagerScrolling)
     val latestReduced by rememberUpdatedState(reduced)
     val latestOnZoomedChange by rememberUpdatedState(onZoomedChange)
+    val latestOnToggleChrome by rememberUpdatedState(onToggleChrome)
     val latestOnDismissSmoothly by rememberUpdatedState(onDismissSmoothly)
 
     LaunchedEffect(isCurrentPage) {
@@ -336,6 +388,11 @@ private fun HeroPhotoPage(
             .onSizeChanged { containerSize = it }
             .pointerInput(pageIndex, photo.mxcUri) {
                 detectTapGestures(
+                    onTap = {
+                        if (!latestIsPagerScrolling) {
+                            latestOnToggleChrome()
+                        }
+                    },
                     onDoubleTap = {
                         if (latestIsPagerScrolling) return@detectTapGestures
                         scope.launch {
@@ -366,6 +423,7 @@ private fun HeroPhotoPage(
                     awaitFirstDown(requireUnconsumed = false)
                     var verticalDismissActive = false
                     var horizontalPassThrough = false
+                    var zoomPanActive = false
                     var totalDx = 0f
                     var totalDy = 0f
                     var usedMultiTouch = false
@@ -381,6 +439,7 @@ private fun HeroPhotoPage(
 
                             if (pressedCount >= 2 && !latestIsPagerScrolling) {
                                 usedMultiTouch = true
+                                zoomPanActive = true
                                 if (verticalDismissActive || currentDragY != 0f) {
                                     verticalDismissActive = false
                                     currentDragY = 0f
@@ -406,14 +465,23 @@ private fun HeroPhotoPage(
                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
                             } else if (currentZoom > 1.05f) {
                                 val panChange = event.calculatePan()
-                                val (clampedX, clampedY) = clampPan(
-                                    panX + panChange.x,
-                                    panY + panChange.y,
-                                    currentZoom,
-                                )
-                                panX = clampedX
-                                panY = clampedY
-                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                if (!zoomPanActive) {
+                                    totalDx += panChange.x
+                                    totalDy += panChange.y
+                                    if (hypot(totalDx, totalDy) > touchSlop) {
+                                        zoomPanActive = true
+                                    }
+                                }
+                                if (zoomPanActive || usedMultiTouch) {
+                                    val (clampedX, clampedY) = clampPan(
+                                        panX + panChange.x,
+                                        panY + panChange.y,
+                                        currentZoom,
+                                    )
+                                    panX = clampedX
+                                    panY = clampedY
+                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                }
                             } else if (!usedMultiTouch && !horizontalPassThrough && !latestIsPagerScrolling) {
                                 val panChange = event.calculatePan()
                                 totalDx += panChange.x
@@ -501,13 +569,14 @@ private fun HeroPhotoPage(
 internal fun ViewerHeaderActionButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     contentDescription: String,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Box(
         modifier = Modifier
             .size(48.dp)
             .clip(CircleShape)
-            .tactileClickable(onClick = onClick, pressedScale = 0.88f),
+            .tactileClickable(enabled = enabled, onClick = onClick, pressedScale = 0.88f),
         contentAlignment = Alignment.Center,
     ) {
         Box(
