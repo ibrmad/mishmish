@@ -1,5 +1,11 @@
 package dev.chat.feature.roomlist
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -17,9 +23,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -46,6 +54,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -59,9 +72,12 @@ import com.adamglin.phosphoricons.regular.DeviceMobile
 import com.adamglin.phosphoricons.regular.PencilSimple
 import com.adamglin.phosphoricons.regular.SignOut
 import dev.chat.core.design.components.BlurBehindWindow
+import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.MishmishSheetDragHandle
 import dev.chat.core.design.components.MishmishSheetShape
 import dev.chat.core.design.components.TactileFeedback
+import dev.chat.core.design.components.mirrorInRtl
+import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -82,12 +98,13 @@ internal fun ActiveDevicesSheet(
     onDismiss: () -> Unit,
 ) {
     val palette = LocalChatPalette.current
+    val reduced = rememberReducedMotion()
     val scope = rememberCoroutineScope()
 
     var devices by remember { mutableStateOf<ImmutableList<AccountDeviceUi>>(persistentListOf()) }
     var isLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-    var busyDeviceId by remember { mutableStateOf<String?>(null) }
+    var busyDeviceIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     var deviceToRename by remember { mutableStateOf<AccountDeviceUi?>(null) }
     var deviceToSignOut by remember { mutableStateOf<AccountDeviceUi?>(null) }
@@ -127,7 +144,7 @@ internal fun ActiveDevicesSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp),
+                .padding(horizontal = 16.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -151,6 +168,7 @@ internal fun ActiveDevicesSheet(
                         .size(48.dp)
                         .clip(CircleShape)
                         .tactileClickable(
+                            enabled = !isLoading,
                             onClick = { scope.launch { reloadDevices() } },
                             pressedScale = 0.88f,
                         ),
@@ -169,18 +187,7 @@ internal fun ActiveDevicesSheet(
 
             when {
                 isLoading && devices.isEmpty() -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 40.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(30.dp),
-                            strokeWidth = 3.dp,
-                            color = palette.accent,
-                        )
-                    }
+                    DeviceSkeletonCards(reducedMotion = reduced)
                 }
 
                 errorMessage != null && devices.isEmpty() -> {
@@ -235,9 +242,18 @@ internal fun ActiveDevicesSheet(
                             ) { device ->
                                 DeviceCardRow(
                                     device = device,
-                                    isBusy = busyDeviceId == device.deviceId,
+                                    isBusy = device.deviceId in busyDeviceIds,
                                     onRename = { deviceToRename = device },
                                     onSignOut = null,
+                                    modifier = if (reduced) {
+                                        Modifier
+                                    } else {
+                                        Modifier.animateItem(
+                                            fadeInSpec = tween(170, easing = ChatMotion.EaseOutQuint),
+                                            placementSpec = spring(dampingRatio = 0.88f, stiffness = 540f),
+                                            fadeOutSpec = tween(120),
+                                        )
+                                    },
                                 )
                             }
                         }
@@ -246,7 +262,7 @@ internal fun ActiveDevicesSheet(
                             item(key = "section_other", contentType = "section_header") {
                                 Text(
                                     text = "Other devices (${otherDevices.size})",
-                                    style = MaterialTheme.typography.labelMedium,
+                                    style = MaterialTheme.typography.labelMedium.tabular(),
                                     fontWeight = FontWeight.SemiBold,
                                     color = palette.accentContent,
                                     modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
@@ -259,9 +275,18 @@ internal fun ActiveDevicesSheet(
                             ) { device ->
                                 DeviceCardRow(
                                     device = device,
-                                    isBusy = busyDeviceId == device.deviceId,
+                                    isBusy = device.deviceId in busyDeviceIds,
                                     onRename = { deviceToRename = device },
                                     onSignOut = { deviceToSignOut = device },
+                                    modifier = if (reduced) {
+                                        Modifier
+                                    } else {
+                                        Modifier.animateItem(
+                                            fadeInSpec = tween(170, easing = ChatMotion.EaseOutQuint),
+                                            placementSpec = spring(dampingRatio = 0.88f, stiffness = 540f),
+                                            fadeOutSpec = tween(120),
+                                        )
+                                    },
                                 )
                             }
                         } else if (currentDevices.isNotEmpty()) {
@@ -325,17 +350,20 @@ internal fun ActiveDevicesSheet(
                         val trimmed = nameInput.trim()
                         if (trimmed.isNotEmpty()) {
                             deviceToRename = null
-                            busyDeviceId = renameTarget.deviceId
+                            busyDeviceIds = busyDeviceIds + renameTarget.deviceId
                             scope.launch {
-                                repository.renameAccountDevice(renameTarget.deviceId, trimmed)
-                                    .onSuccess { reloadDevices() }
-                                    .onFailure {
-                                        repository.emitNoticeMessage(
-                                            it.message?.takeIf { m -> m.isNotBlank() }
-                                                ?: "Couldn't rename device",
-                                        )
-                                    }
-                                busyDeviceId = null
+                                try {
+                                    repository.renameAccountDevice(renameTarget.deviceId, trimmed)
+                                        .onSuccess { reloadDevices() }
+                                        .onFailure {
+                                            repository.emitNoticeMessage(
+                                                it.message?.takeIf { m -> m.isNotBlank() }
+                                                    ?: "Couldn't rename device",
+                                            )
+                                        }
+                                } finally {
+                                    busyDeviceIds = busyDeviceIds - renameTarget.deviceId
+                                }
                             }
                         }
                     },
@@ -387,30 +415,33 @@ internal fun ActiveDevicesSheet(
                 Button(
                     onClick = {
                         deviceToSignOut = null
-                        busyDeviceId = signOutTarget.deviceId
+                        busyDeviceIds = busyDeviceIds + signOutTarget.deviceId
                         scope.launch {
-                            repository.deleteAccountDevice(signOutTarget.deviceId, password = null)
-                                .onSuccess { outcome ->
-                                    when (outcome) {
-                                        DeleteDeviceOutcomeUi.Deleted -> reloadDevices()
-                                        DeleteDeviceOutcomeUi.NeedsPasswordAuth -> {
-                                            passwordError = null
-                                            passwordPromptDevice = signOutTarget
+                            try {
+                                repository.deleteAccountDevice(signOutTarget.deviceId, password = null)
+                                    .onSuccess { outcome ->
+                                        when (outcome) {
+                                            DeleteDeviceOutcomeUi.Deleted -> reloadDevices()
+                                            DeleteDeviceOutcomeUi.NeedsPasswordAuth -> {
+                                                passwordError = null
+                                                passwordPromptDevice = signOutTarget
+                                            }
                                         }
                                     }
-                                }
-                                .onFailure { err ->
-                                    repository.emitNoticeMessage(
-                                        err.message?.takeIf { it.isNotBlank() }
-                                            ?: "Couldn't sign out device",
-                                    )
-                                }
-                            busyDeviceId = null
+                                    .onFailure { err ->
+                                        repository.emitNoticeMessage(
+                                            err.message?.takeIf { it.isNotBlank() }
+                                                ?: "Couldn't sign out device",
+                                        )
+                                    }
+                            } finally {
+                                busyDeviceIds = busyDeviceIds - signOutTarget.deviceId
+                            }
                         }
                     },
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.destructive,
+                        containerColor = palette.destructiveFill,
                         contentColor = Color.White,
                     ),
                     modifier = Modifier.heightIn(min = 48.dp),
@@ -451,7 +482,7 @@ internal fun ActiveDevicesSheet(
                 )
             },
             text = {
-                Column {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Text(
                         text = "Enter your account password to sign out ${pwTarget.displayName ?: pwTarget.deviceId}.",
                         style = MaterialTheme.typography.bodyMedium,
@@ -485,32 +516,35 @@ internal fun ActiveDevicesSheet(
                         if (pw.isEmpty() || submitting) return@Button
                         submitting = true
                         passwordError = null
-                        busyDeviceId = pwTarget.deviceId
+                        busyDeviceIds = busyDeviceIds + pwTarget.deviceId
                         scope.launch {
-                            repository.deleteAccountDevice(pwTarget.deviceId, password = pw)
-                                .onSuccess { outcome ->
-                                    when (outcome) {
-                                        DeleteDeviceOutcomeUi.Deleted -> {
-                                            passwordPromptDevice = null
-                                            reloadDevices()
-                                        }
-                                        DeleteDeviceOutcomeUi.NeedsPasswordAuth -> {
-                                            passwordError = "Password confirmation required"
+                            try {
+                                repository.deleteAccountDevice(pwTarget.deviceId, password = pw)
+                                    .onSuccess { outcome ->
+                                        when (outcome) {
+                                            DeleteDeviceOutcomeUi.Deleted -> {
+                                                passwordPromptDevice = null
+                                                reloadDevices()
+                                            }
+                                            DeleteDeviceOutcomeUi.NeedsPasswordAuth -> {
+                                                passwordError = "Password confirmation required"
+                                            }
                                         }
                                     }
-                                }
-                                .onFailure { err ->
-                                    passwordError = err.message?.takeIf { it.isNotBlank() }
-                                        ?: "Incorrect password"
-                                }
-                            submitting = false
-                            busyDeviceId = null
+                                    .onFailure { err ->
+                                        passwordError = err.message?.takeIf { it.isNotBlank() }
+                                            ?: "Incorrect password"
+                                    }
+                            } finally {
+                                submitting = false
+                                busyDeviceIds = busyDeviceIds - pwTarget.deviceId
+                            }
                         }
                     },
                     enabled = !submitting && passwordState.text.isNotEmpty(),
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.destructive,
+                        containerColor = palette.destructiveFill,
                         contentColor = Color.White,
                     ),
                     modifier = Modifier.heightIn(min = 48.dp),
@@ -536,11 +570,85 @@ internal fun ActiveDevicesSheet(
 }
 
 @Composable
+private fun DeviceSkeletonCards(reducedMotion: Boolean) {
+    val palette = LocalChatPalette.current
+    val pulseState = if (reducedMotion) {
+        null
+    } else {
+        val transition = rememberInfiniteTransition(label = "devices_skeleton")
+        transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 0.85f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(900),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "devices_skeleton_alpha",
+        )
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 24.dp)
+            .clearAndSetSemantics { contentDescription = "Loading signed-in devices" }
+            .graphicsLayer { alpha = pulseState?.value ?: 0.65f },
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        repeat(2) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = palette.cardSurface,
+                border = BorderStroke(
+                    width = 0.5.dp,
+                    color = palette.cardBorder.copy(alpha = if (palette.isDark) 0.72f else 0.55f),
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(palette.subtleSurface),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(0.52f)
+                                .height(14.dp)
+                                .clip(CircleShape)
+                                .background(palette.subtleSurface),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(0.36f)
+                                .height(11.dp)
+                                .clip(CircleShape)
+                                .background(palette.subtleSurface.copy(alpha = 0.72f)),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun DeviceCardRow(
     device: AccountDeviceUi,
     isBusy: Boolean,
     onRename: () -> Unit,
     onSignOut: (() -> Unit)?,
+    modifier: Modifier = Modifier,
 ) {
     val palette = LocalChatPalette.current
     val title = device.displayName ?: if (device.isCurrent) "This phone" else "Unnamed device"
@@ -551,8 +659,11 @@ private fun DeviceCardRow(
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = palette.cardSurface,
-        border = BorderStroke(1.dp, palette.cardBorder),
-        modifier = Modifier.fillMaxWidth(),
+        border = BorderStroke(
+            width = 0.5.dp,
+            color = palette.cardBorder.copy(alpha = if (palette.isDark) 0.72f else 0.55f),
+        ),
+        modifier = modifier.fillMaxWidth(),
     ) {
         Column(
             modifier = Modifier
@@ -640,6 +751,8 @@ private fun DeviceCardRow(
                         .tactileClickable(
                             onClick = onRename,
                             enabled = !isBusy,
+                            role = Role.Button,
+                            onClickLabel = "Rename $title",
                             feedback = TactileFeedback.Tap,
                             pressedScale = 0.94f,
                         )
@@ -670,6 +783,8 @@ private fun DeviceCardRow(
                             .tactileClickable(
                                 onClick = onSignOut,
                                 enabled = !isBusy,
+                                role = Role.Button,
+                                onClickLabel = "Sign out $title",
                                 feedback = TactileFeedback.Confirm,
                                 pressedScale = 0.94f,
                             )
@@ -681,7 +796,9 @@ private fun DeviceCardRow(
                             imageVector = PhosphorIcons.Regular.SignOut,
                             contentDescription = null,
                             tint = palette.destructive,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier
+                                .mirrorInRtl()
+                                .size(16.dp),
                         )
                         Text(
                             text = "Sign out",

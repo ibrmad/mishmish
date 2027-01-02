@@ -4,15 +4,27 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -40,6 +52,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -53,7 +69,11 @@ import com.adamglin.phosphoricons.Fill
 import com.adamglin.phosphoricons.fill.Check
 import com.adamglin.phosphoricons.fill.Lock
 import com.adamglin.phosphoricons.fill.X
+import dev.chat.core.design.components.BlurBehindWindow
+import dev.chat.core.design.components.ChatMotion
 import dev.chat.core.design.components.TactileFeedback
+import dev.chat.core.design.components.chatMotionSpec
+import dev.chat.core.design.components.rememberReducedMotion
 import dev.chat.core.design.components.tabular
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
@@ -83,6 +103,7 @@ internal fun VerificationDialog(
 ) {
     val palette = LocalChatPalette.current
     val context = LocalContext.current
+    val reduced = rememberReducedMotion()
     var showQrScanner by remember(state.flowId) { mutableStateOf(false) }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -108,20 +129,19 @@ internal fun VerificationDialog(
     }
 
     val isTerminal = state.stage == VerificationStageUi.Done || state.stage == VerificationStageUi.Cancelled
-    val targetTitle = if (state.isSelfVerification) {
-        "Verify this phone"
-    } else {
-        "Verify ${state.otherDisplayName}"
-    }
 
     Dialog(
         onDismissRequest = { if (isTerminal) onDismiss() else onCancel() },
         properties = DialogProperties(dismissOnBackPress = true, dismissOnClickOutside = isTerminal),
     ) {
+        BlurBehindWindow()
         Surface(
             shape = RoundedCornerShape(28.dp),
             color = palette.cardSurface,
-            border = BorderStroke(1.dp, palette.cardBorder),
+            border = BorderStroke(
+                width = 0.5.dp,
+                color = palette.cardBorder.copy(alpha = if (palette.isDark) 0.72f else 0.55f),
+            ),
             tonalElevation = 0.dp,
             modifier = Modifier.fillMaxWidth(),
         ) {
@@ -151,45 +171,92 @@ internal fun VerificationDialog(
                         palette.accentSoft,
                     )
                 }
+                val animatedBadgeBg by animateColorAsState(
+                    targetValue = badgeBg,
+                    animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+                    label = "verify_badge_bg",
+                )
+                val animatedBadgeTint by animateColorAsState(
+                    targetValue = badgeTint,
+                    animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+                    label = "verify_badge_tint",
+                )
 
                 Box(
                     modifier = Modifier
                         .size(54.dp)
                         .clip(CircleShape)
-                        .background(badgeBg),
+                        .background(animatedBadgeBg),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        imageVector = badgeIcon,
-                        contentDescription = null,
-                        tint = badgeTint,
-                        modifier = Modifier.size(26.dp),
-                    )
+                    AnimatedContent(
+                        targetState = badgeIcon,
+                        transitionSpec = {
+                            if (reduced) {
+                                EnterTransition.None togetherWith ExitTransition.None
+                            } else {
+                                (scaleIn(initialScale = 0.78f, animationSpec = tween(160, easing = ChatMotion.EaseOutQuint)) + fadeIn(tween(140)))
+                                    .togetherWith(scaleOut(targetScale = 0.78f, animationSpec = tween(110)) + fadeOut(tween(100)))
+                            }
+                        },
+                        label = "verify_badge_icon",
+                    ) { icon ->
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = animatedBadgeTint,
+                            modifier = Modifier.size(26.dp),
+                        )
+                    }
                 }
 
                 Spacer(Modifier.height(14.dp))
 
-                Text(
-                    text = when (state.stage) {
-                        VerificationStageUi.Done -> "Verified"
-                        VerificationStageUi.Cancelled -> "Verification stopped"
-                        VerificationStageUi.QrScannedConfirm -> "Confirm scan"
-                        else -> targetTitle
+                AnimatedContent(
+                    targetState = state,
+                    contentKey = { it.stage },
+                    transitionSpec = {
+                        if (reduced) {
+                            EnterTransition.None togetherWith ExitTransition.None
+                        } else {
+                            fadeIn(tween(180, easing = ChatMotion.EaseOutQuint))
+                                .togetherWith(fadeOut(tween(120)))
+                        }
                     },
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    textAlign = TextAlign.Center,
-                )
+                    label = "verify_stage_body",
+                ) { renderedState ->
+                    val stage = renderedState.stage
+                    val stageInteractive = stage == state.stage
+                    val renderedTitle = if (renderedState.isSelfVerification) {
+                        "Verify this phone"
+                    } else {
+                        "Verify ${renderedState.otherDisplayName}"
+                    }
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = when (stage) {
+                                VerificationStageUi.Done -> "Verified"
+                                VerificationStageUi.Cancelled -> "Verification stopped"
+                                VerificationStageUi.QrScannedConfirm -> "Confirm scan"
+                                else -> renderedTitle
+                            },
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            textAlign = TextAlign.Center,
+                        )
 
-                Spacer(Modifier.height(8.dp))
+                        Spacer(Modifier.height(8.dp))
 
-                when (state.stage) {
+                        when (stage) {
                     VerificationStageUi.Requested -> {
-                        val prompt = if (state.isSelfVerification) {
+                        val prompt = if (renderedState.isSelfVerification) {
                             "Another device signed into your account wants to verify this phone with a QR code or emojis."
                         } else {
-                            "${state.otherDisplayName} wants to verify this chat with a QR code or emojis."
+                            "${renderedState.otherDisplayName} wants to verify this chat with a QR code or emojis."
                         }
                         Text(
                             text = prompt,
@@ -199,36 +266,44 @@ internal fun VerificationDialog(
                         )
                         Spacer(Modifier.height(22.dp))
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             DialogPillButton(
                                 label = "Decline",
                                 containerColor = palette.subtleSurface,
                                 contentColor = MaterialTheme.colorScheme.onSurface,
+                                enabled = stageInteractive,
                                 onClick = onCancel,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
                             )
                             DialogPillButton(
                                 label = "Accept",
                                 containerColor = palette.accent,
                                 contentColor = Color.White,
+                                enabled = stageInteractive,
                                 onClick = onAccept,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
                             )
                         }
                     }
 
                     VerificationStageUi.Ready -> {
-                        val qr = state.qrMatrix
-                        if (qr != null || state.canScanQr) {
+                        val qr = renderedState.qrMatrix
+                        if (qr != null || renderedState.canScanQr) {
                             val qrPrompt = when {
-                                qr != null && state.isSelfVerification ->
+                                qr != null && renderedState.isSelfVerification ->
                                     "Scan this code with your other signed-in device, or scan theirs."
                                 qr != null ->
-                                    "Have ${state.otherDisplayName} scan this code, or scan theirs."
+                                    "Have ${renderedState.otherDisplayName} scan this code, or scan theirs."
                                 else ->
-                                    "Scan the QR code shown on ${state.otherDisplayName}'s screen."
+                                    "Scan the QR code shown on ${renderedState.otherDisplayName}'s screen."
                             }
                             Text(
                                 text = qrPrompt,
@@ -244,11 +319,12 @@ internal fun VerificationDialog(
                                 )
                             }
                             Spacer(Modifier.height(18.dp))
-                            if (state.canScanQr) {
+                            if (renderedState.canScanQr) {
                                 DialogPillButton(
                                     label = "Scan QR code",
                                     containerColor = palette.accent,
                                     contentColor = Color.White,
+                                    enabled = stageInteractive,
                                     onClick = ::openQrScannerWithPermission,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
@@ -258,6 +334,7 @@ internal fun VerificationDialog(
                                 label = "Compare emojis instead",
                                 containerColor = palette.subtleSurface,
                                 contentColor = MaterialTheme.colorScheme.onSurface,
+                                enabled = stageInteractive,
                                 onClick = onStartSas,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -266,6 +343,7 @@ internal fun VerificationDialog(
                                 label = "Cancel",
                                 containerColor = Color.Transparent,
                                 contentColor = palette.secondaryText,
+                                enabled = stageInteractive,
                                 onClick = onCancel,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -287,6 +365,7 @@ internal fun VerificationDialog(
                                 label = "Cancel",
                                 containerColor = palette.subtleSurface,
                                 contentColor = MaterialTheme.colorScheme.onSurface,
+                                enabled = stageInteractive,
                                 onClick = onCancel,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -294,10 +373,10 @@ internal fun VerificationDialog(
                     }
 
                     VerificationStageUi.QrScannedConfirm -> {
-                        val confirmCopy = if (state.isSelfVerification) {
+                        val confirmCopy = if (renderedState.isSelfVerification) {
                             "Your other device scanned this code. Confirm that it shows a green checkmark."
                         } else {
-                            "${state.otherDisplayName} scanned your code. Confirm that their screen shows a green checkmark."
+                            "${renderedState.otherDisplayName} scanned your code. Confirm that their screen shows a green checkmark."
                         }
                         Text(
                             text = confirmCopy,
@@ -307,22 +386,30 @@ internal fun VerificationDialog(
                         )
                         Spacer(Modifier.height(22.dp))
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             DialogPillButton(
                                 label = "No, cancel",
                                 containerColor = palette.destructiveSoft,
                                 contentColor = palette.destructive,
+                                enabled = stageInteractive,
                                 onClick = onCancel,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
                             )
                             DialogPillButton(
                                 label = "Yes, confirm",
-                                containerColor = palette.onlineGreen,
+                                containerColor = palette.positiveFill,
                                 contentColor = Color.White,
+                                enabled = stageInteractive,
                                 onClick = onConfirmQr,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
                             )
                         }
                     }
@@ -330,11 +417,11 @@ internal fun VerificationDialog(
                     VerificationStageUi.WaitingForOther,
                     VerificationStageUi.Confirmed,
                     -> {
-                        val waitingCopy = when (state.stage) {
+                        val waitingCopy = when (stage) {
                             VerificationStageUi.Confirmed ->
-                                "Waiting for ${state.otherDisplayName} to confirm…"
+                                "Waiting for ${renderedState.otherDisplayName} to confirm…"
                             else ->
-                                "Waiting for ${state.otherDisplayName} to accept…"
+                                "Waiting for ${renderedState.otherDisplayName} to accept…"
                         }
                         Text(
                             text = waitingCopy,
@@ -353,6 +440,7 @@ internal fun VerificationDialog(
                             label = "Cancel",
                             containerColor = palette.subtleSurface,
                             contentColor = MaterialTheme.colorScheme.onSurface,
+                            enabled = stageInteractive,
                             onClick = onCancel,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -360,23 +448,23 @@ internal fun VerificationDialog(
 
                     VerificationStageUi.ShowingEmojis -> {
                         Text(
-                            text = "Confirm that these emojis match on ${state.otherDisplayName}'s screen in the same order.",
+                            text = "Confirm that these emojis match on ${renderedState.otherDisplayName}'s screen in the same order.",
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.secondaryText,
                             textAlign = TextAlign.Center,
                         )
                         Spacer(Modifier.height(16.dp))
 
-                        if (state.emojis.isNotEmpty()) {
-                            EmojiComparisonGrid(emojis = state.emojis)
-                        } else if (state.decimals.isNotEmpty()) {
+                        if (renderedState.emojis.isNotEmpty()) {
+                            EmojiComparisonGrid(emojis = renderedState.emojis)
+                        } else if (renderedState.decimals.isNotEmpty()) {
                             Surface(
                                 shape = RoundedCornerShape(18.dp),
                                 color = palette.subtleSurface,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(
-                                    text = state.decimals.joinToString("   "),
+                                    text = renderedState.decimals.joinToString("   "),
                                     style = MaterialTheme.typography.headlineSmall.tabular(),
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onSurface,
@@ -388,31 +476,39 @@ internal fun VerificationDialog(
 
                         Spacer(Modifier.height(20.dp))
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             DialogPillButton(
                                 label = "Don't match",
                                 containerColor = palette.destructiveSoft,
                                 contentColor = palette.destructive,
+                                enabled = stageInteractive,
                                 onClick = onMismatch,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
                             )
                             DialogPillButton(
                                 label = "They match",
                                 containerColor = palette.positiveFill,
                                 contentColor = Color.White,
+                                enabled = stageInteractive,
                                 onClick = onConfirmMatch,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
                             )
                         }
                     }
 
                     VerificationStageUi.Done -> {
-                        val doneCopy = if (state.isSelfVerification) {
+                        val doneCopy = if (renderedState.isSelfVerification) {
                             "This phone is now verified and trusted across your account."
                         } else {
-                            "${state.otherDisplayName} is now verified on this phone."
+                            "${renderedState.otherDisplayName} is now verified on this phone."
                         }
                         Text(
                             text = doneCopy,
@@ -425,6 +521,7 @@ internal fun VerificationDialog(
                             label = "Done",
                             containerColor = palette.positiveFill,
                             contentColor = Color.White,
+                            enabled = stageInteractive,
                             onClick = onDismiss,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -432,7 +529,7 @@ internal fun VerificationDialog(
 
                     VerificationStageUi.Cancelled -> {
                         Text(
-                            text = state.cancelReason ?: "Verification cancelled",
+                            text = renderedState.cancelReason ?: "Verification cancelled",
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.secondaryText,
                             textAlign = TextAlign.Center,
@@ -442,9 +539,12 @@ internal fun VerificationDialog(
                             label = "Close",
                             containerColor = palette.subtleSurface,
                             contentColor = MaterialTheme.colorScheme.onSurface,
+                            enabled = stageInteractive,
                             onClick = onDismiss,
                             modifier = Modifier.fillMaxWidth(),
                         )
+                    }
+                }
                     }
                 }
             }
@@ -468,10 +568,11 @@ private fun MatrixQrCodeView(
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = Color.White,
-        border = BorderStroke(1.dp, palette.cardBorder),
+        border = BorderStroke(0.75.dp, palette.cardBorder),
         modifier = modifier
             .fillMaxWidth()
-            .aspectRatio(1f),
+            .aspectRatio(1f)
+            .semantics { contentDescription = "Verification QR code" },
     ) {
         Canvas(
             modifier = Modifier
@@ -553,7 +654,9 @@ private fun EmojiTile(
 ) {
     val palette = LocalChatPalette.current
     Column(
-        modifier = modifier.padding(horizontal = 2.dp),
+        modifier = modifier
+            .padding(horizontal = 2.dp)
+            .clearAndSetSemantics { contentDescription = emoji.description },
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
@@ -578,6 +681,7 @@ private fun DialogPillButton(
     label: String,
     containerColor: Color,
     contentColor: Color,
+    enabled: Boolean = true,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -588,20 +692,25 @@ private fun DialogPillButton(
             .heightIn(min = 48.dp)
             .clip(CircleShape)
             .tactileClickable(
+                enabled = enabled,
                 onClick = onClick,
+                role = Role.Button,
                 feedback = TactileFeedback.Confirm,
                 pressedScale = 0.95f,
             ),
     ) {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
         ) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
                 color = contentColor,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

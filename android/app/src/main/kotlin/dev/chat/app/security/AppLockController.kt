@@ -12,9 +12,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -23,7 +28,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.isTraversalGroup
@@ -36,6 +40,8 @@ import androidx.fragment.app.FragmentActivity
 import com.adamglin.PhosphorIcons
 import com.adamglin.phosphoricons.Fill
 import com.adamglin.phosphoricons.fill.Lock
+import dev.chat.core.design.components.MishmishBrandBadge
+import dev.chat.core.design.components.coralGlow
 import dev.chat.core.design.theme.LocalChatPalette
 
 internal object AppLockController {
@@ -103,33 +109,24 @@ internal fun AppLockOverlay(
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
-                        val event = awaitPointerEvent()
-                        event.changes.forEach { it.consume() }
+                        awaitPointerEvent()
                     }
                 }
             }
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .padding(horizontal = 32.dp),
         contentAlignment = Alignment.Center,
     ) {
         Column(
+            modifier = Modifier
+                .verticalScroll(rememberScrollState())
+                .padding(vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(72.dp)
-                    .clip(CircleShape)
-                    .background(palette.accentSoft),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = PhosphorIcons.Fill.Lock,
-                    contentDescription = null,
-                    tint = palette.accentContent,
-                    modifier = Modifier.size(32.dp),
-                )
-            }
-            Spacer(Modifier.height(20.dp))
+            MishmishBrandBadge(size = 76.dp)
+            Spacer(Modifier.height(22.dp))
             Text(
                 text = "Mishmish is locked",
                 style = MaterialTheme.typography.headlineSmall,
@@ -144,7 +141,7 @@ internal fun AppLockOverlay(
                 color = palette.secondaryText,
                 textAlign = TextAlign.Center,
             )
-            Spacer(Modifier.height(26.dp))
+            Spacer(Modifier.height(28.dp))
             Button(
                 onClick = onUnlockClick,
                 shape = CircleShape,
@@ -152,13 +149,21 @@ internal fun AppLockOverlay(
                     containerColor = palette.accent,
                     contentColor = Color.White,
                 ),
-                modifier = Modifier.heightIn(min = 50.dp),
+                modifier = Modifier
+                    .heightIn(min = 52.dp)
+                    .coralGlow(CircleShape, strength = 0.72f, radius = 12.dp),
             ) {
+                Icon(
+                    imageVector = PhosphorIcons.Fill.Lock,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
                 Text(
                     text = "Unlock",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 18.dp),
+                    modifier = Modifier.padding(end = 4.dp),
                 )
             }
         }

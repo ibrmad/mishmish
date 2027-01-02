@@ -18,8 +18,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -42,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -125,7 +128,10 @@ internal fun KeyBackupDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Text(
                     text = when (state) {
                         "Enabled" -> "Your message keys are backed up. Keep your recovery key in a password manager so you can restore history on a new phone."
@@ -140,10 +146,15 @@ internal fun KeyBackupDialog(
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = palette.subtleSurface,
-                        border = BorderStroke(1.dp, palette.cardBorder),
+                        border = BorderStroke(0.75.dp, palette.cardBorder),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .tactileClickable(onClick = { copyKey(key) }, pressedScale = 0.98f),
+                            .tactileClickable(
+                                onClick = { copyKey(key) },
+                                role = Role.Button,
+                                onClickLabel = "Copy recovery key",
+                                pressedScale = 0.98f,
+                            ),
                     ) {
                         Column(
                             modifier = Modifier.padding(12.dp),
@@ -161,7 +172,7 @@ internal fun KeyBackupDialog(
                                 )
                                 Icon(
                                     imageVector = PhosphorIcons.Regular.Copy,
-                                    contentDescription = "Copy key",
+                                    contentDescription = null,
                                     tint = palette.accentContent,
                                     modifier = Modifier.size(16.dp),
                                 )
@@ -231,7 +242,7 @@ internal fun KeyBackupDialog(
                                     },
                                     onFailure = { e ->
                                         isError = true
-                                        feedback = e.message ?: "Could not enable backup"
+                                        feedback = formatKeyBackupError(e, "Couldn't enable backup. Try again.")
                                     },
                                 )
                             }
@@ -268,7 +279,7 @@ internal fun KeyBackupDialog(
                                     },
                                     onFailure = { e ->
                                         isError = true
-                                        feedback = e.message ?: "Invalid recovery key"
+                                        feedback = formatKeyBackupError(e, "That recovery key didn't match. Check it and try again.")
                                     },
                                 )
                             }
@@ -432,15 +443,20 @@ internal fun EditProfileDialog(
             )
         },
         text = {
+            val avatarModel = remember(avatarMxc) {
+                dev.chat.core.rust.media.matrixAvatarRequest(avatarMxc, sizePx = 256)
+            }
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 dev.chat.core.design.components.TactileAvatar(
                     seedKey = userId,
                     displayName = nameDraft.ifBlank { userId },
-                    avatarModel = dev.chat.core.rust.media.matrixAvatarRequest(avatarMxc, sizePx = 256),
+                    avatarModel = avatarModel,
                     size = 76.dp,
                 )
                 Row(
@@ -503,4 +519,20 @@ internal fun EditProfileDialog(
             }
         },
     )
+}
+
+private fun formatKeyBackupError(error: Throwable, fallback: String): String {
+    val raw = error.message.orEmpty()
+    return when {
+        raw.contains("http", ignoreCase = true) ||
+            raw.contains("dns", ignoreCase = true) ||
+            raw.contains("timed out", ignoreCase = true) ||
+            raw.contains("connection", ignoreCase = true) ->
+            "Couldn't reach your server. Check your connection and try again."
+        raw.contains("invalid", ignoreCase = true) ||
+            raw.contains("decode", ignoreCase = true) ||
+            raw.contains("base58", ignoreCase = true) ->
+            "That recovery key looks invalid. Check for typos and try again."
+        else -> fallback
+    }
 }

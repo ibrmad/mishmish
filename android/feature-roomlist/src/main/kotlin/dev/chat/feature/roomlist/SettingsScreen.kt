@@ -8,6 +8,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -189,22 +190,25 @@ internal fun SettingsDestinationContent(
                 text = "Settings",
                 style = MaterialTheme.typography.headlineLarge,
                 color = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
             )
         }
 
         // Full-bleed Profile Header (no outer card box)
         item(key = "profile_header") {
+            val ownAvatarModel = remember(ownProfile?.avatarMxc) {
+                matrixAvatarRequest(ownProfile?.avatarMxc, sizePx = 240)
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 20.dp, end = 8.dp, top = 10.dp, bottom = 16.dp),
+                    .padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 TactileAvatar(
                     seedKey = identityLabel,
                     displayName = displayHandleName,
-                    avatarModel = matrixAvatarRequest(ownProfile?.avatarMxc, sizePx = 240),
+                    avatarModel = ownAvatarModel,
                     size = 62.dp,
                 )
                 Spacer(Modifier.width(14.dp))
@@ -281,11 +285,12 @@ internal fun SettingsDestinationContent(
                 color = palette.subtleSurface,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 6.dp),
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .selectableGroup()
                         .padding(3.dp),
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
@@ -323,6 +328,9 @@ internal fun SettingsDestinationContent(
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                 color = pillInk,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp),
                             )
                         }
                     }
@@ -366,6 +374,7 @@ internal fun SettingsDestinationContent(
                 iconTint = palette.secondaryText,
                 title = "Send test notification",
                 subtitle = "Preview message alerts and quick reply",
+                mirrorIconInRtl = true,
                 onClick = onSendTestNotification,
             )
             SettingsSectionDivider()
@@ -516,6 +525,7 @@ internal fun SettingsDestinationContent(
                 titleColor = palette.destructive,
                 subtitle = "Removes your session and local keys from this phone",
                 showChevron = false,
+                mirrorIconInRtl = true,
                 onClick = onRequestSignOut,
             )
         }
@@ -619,7 +629,7 @@ private fun SettingsSectionLabel(text: String) {
         style = MaterialTheme.typography.labelMedium,
         fontWeight = FontWeight.SemiBold,
         color = palette.accentContent,
-        modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 6.dp),
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 6.dp),
     )
 }
 
@@ -629,7 +639,7 @@ private fun SettingsInsetDivider() {
     HorizontalDivider(
         color = palette.divider.copy(alpha = 0.72f),
         thickness = 0.5.dp,
-        modifier = Modifier.padding(start = 56.dp, end = 20.dp),
+        modifier = Modifier.padding(start = 52.dp, end = 16.dp),
     )
 }
 
@@ -652,6 +662,7 @@ private fun SettingsRowItem(
     trailingLabel: String? = null,
     trailingColor: Color = LocalChatPalette.current.secondaryText,
     showChevron: Boolean = true,
+    mirrorIconInRtl: Boolean = false,
     onClick: (() -> Unit)?,
 ) {
     val palette = LocalChatPalette.current
@@ -666,14 +677,16 @@ private fun SettingsRowItem(
                     Modifier
                 },
             )
-            .padding(horizontal = 20.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
             tint = iconTint,
-            modifier = Modifier.size(21.dp),
+            modifier = Modifier
+                .then(if (mirrorIconInRtl) Modifier.mirrorInRtl() else Modifier)
+                .size(21.dp),
         )
         Spacer(Modifier.width(15.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -730,6 +743,11 @@ private fun SettingsToggleRowItem(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     val palette = LocalChatPalette.current
+    val animatedIconTint by animateColorAsState(
+        targetValue = iconTint,
+        animationSpec = chatMotionSpec(ChatMotion.ease(180)),
+        label = "settings_toggle_icon_tint",
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -740,13 +758,13 @@ private fun SettingsToggleRowItem(
                 role = Role.Switch,
                 onValueChange = onCheckedChange,
             )
-            .padding(horizontal = 20.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = iconTint,
+            tint = animatedIconTint,
             modifier = Modifier.size(21.dp),
         )
         Spacer(Modifier.width(15.dp))
@@ -776,9 +794,9 @@ private fun SettingsToggleRowItem(
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
                 checkedTrackColor = palette.accent,
-                uncheckedThumbColor = Color.White,
-                uncheckedTrackColor = palette.cardBorder,
-                uncheckedBorderColor = Color.Transparent,
+                uncheckedThumbColor = if (palette.isDark) Color(0xFFD6CEC6) else palette.secondaryText,
+                uncheckedTrackColor = palette.subtleSurface,
+                uncheckedBorderColor = palette.secondaryText.copy(alpha = if (palette.isDark) 0.55f else 0.45f),
             ),
         )
     }
