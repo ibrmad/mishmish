@@ -4,6 +4,9 @@ import android.content.Context
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.SystemClock
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -35,6 +38,9 @@ class VoiceRecorderController(
 
     private val _currentAmplitude = MutableStateFlow(0f)
     val currentAmplitude: StateFlow<Float> = _currentAmplitude.asStateFlow()
+
+    private val _liveWaveform = MutableStateFlow<ImmutableList<Int>>(persistentListOf())
+    val liveWaveform: StateFlow<ImmutableList<Int>> = _liveWaveform.asStateFlow()
 
     private var activeRecorder: MediaRecorder? = null
     private var activeAudioFile: File? = null
@@ -71,6 +77,7 @@ class VoiceRecorderController(
             recordingStartMs = SystemClock.elapsedRealtime()
             _recordingSeconds.value = 0
             _currentAmplitude.value = 0f
+            _liveWaveform.value = persistentListOf()
             _isLocked.value = false
             _isRecording.value = true
 
@@ -91,6 +98,7 @@ class VoiceRecorderController(
                     _currentAmplitude.value = smoothed
                     val pct = (normalized * 88f + 12f).toInt().coerceIn(12, 100)
                     recordedSamples.add(pct)
+                    _liveWaveform.value = recordedSamples.takeLast(LIVE_WAVEFORM_WINDOW).toImmutableList()
                 }
             }
             true
@@ -104,6 +112,7 @@ class VoiceRecorderController(
             activeAudioFile = null
             _recordingSeconds.value = 0
             _currentAmplitude.value = 0f
+            _liveWaveform.value = persistentListOf()
             _isLocked.value = false
             _isRecording.value = false
             false
@@ -134,6 +143,7 @@ class VoiceRecorderController(
             _isLocked.value = false
             _recordingSeconds.value = 0
             _currentAmplitude.value = 0f
+            _liveWaveform.value = persistentListOf()
             return
         }
 
@@ -153,6 +163,7 @@ class VoiceRecorderController(
         _isLocked.value = false
         _recordingSeconds.value = 0
         _currentAmplitude.value = 0f
+        _liveWaveform.value = persistentListOf()
 
         var stopSucceeded = false
         try {
@@ -191,6 +202,7 @@ class VoiceRecorderController(
     }
 
     private companion object {
+        const val LIVE_WAVEFORM_WINDOW = 32
         val DEFAULT_WAVEFORM = listOf(25, 45, 70, 55, 80, 60, 40, 65, 50, 35)
     }
 }

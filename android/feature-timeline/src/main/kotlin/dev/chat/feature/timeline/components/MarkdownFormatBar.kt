@@ -1,17 +1,14 @@
 package dev.chat.feature.timeline.components
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -26,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import dev.chat.core.design.components.TactileFeedback
 import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
+import dev.chrisbanes.haze.HazeState
 
 enum class MarkdownFormatStyle(
     val label: String,
@@ -157,64 +155,63 @@ object MarkdownFormatter {
 @Composable
 internal fun MarkdownFormatBar(
     onFormat: (MarkdownFormatStyle) -> Unit,
+    hazeState: HazeState? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalChatPalette.current
-    Column(
+    val barShape = RoundedCornerShape(20.dp)
+    Row(
         modifier = modifier
             .fillMaxWidth()
-            .background(palette.chromeSurface),
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .composerGlass(
+                hazeState = hazeState,
+                shape = barShape,
+                focused = false,
+                animateRim = false,
+            )
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        HorizontalDivider(
-            color = palette.divider.copy(alpha = 0.72f),
-            thickness = 0.5.dp,
-        )
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            MarkdownFormatStyle.entries.forEach { style ->
-                Box(
-                    modifier = Modifier
-                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                        .tactileClickable(
-                            onClick = { onFormat(style) },
-                            feedback = TactileFeedback.Tap,
-                            pressedScale = 0.94f,
-                        ),
-                    contentAlignment = Alignment.Center,
+        MarkdownFormatStyle.entries.forEach { style ->
+            Box(
+                modifier = Modifier
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .tactileClickable(
+                        onClick = { onFormat(style) },
+                        feedback = TactileFeedback.Tap,
+                        pressedScale = 0.94f,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.subtleSurface.copy(alpha = if (palette.isDark) 0.78f else 0.72f),
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = palette.subtleSurface,
-                    ) {
-                        Text(
-                            text = style.label,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = if (style == MarkdownFormatStyle.Bold) FontWeight.Bold else FontWeight.Medium,
-                            fontStyle = if (style == MarkdownFormatStyle.Italic) FontStyle.Italic else FontStyle.Normal,
-                            textDecoration = if (style == MarkdownFormatStyle.Strikethrough) {
-                                TextDecoration.LineThrough
-                            } else {
-                                TextDecoration.None
-                            },
-                            fontFamily = if (style == MarkdownFormatStyle.Code) {
-                                FontFamily.Monospace
-                            } else {
-                                MaterialTheme.typography.labelMedium.fontFamily
-                            },
-                            color = if (style == MarkdownFormatStyle.Spoiler) {
-                                palette.accentContent
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            },
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                        )
-                    }
+                    Text(
+                        text = style.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (style == MarkdownFormatStyle.Bold) FontWeight.Bold else FontWeight.Medium,
+                        fontStyle = if (style == MarkdownFormatStyle.Italic) FontStyle.Italic else FontStyle.Normal,
+                        textDecoration = if (style == MarkdownFormatStyle.Strikethrough) {
+                            TextDecoration.LineThrough
+                        } else {
+                            TextDecoration.None
+                        },
+                        fontFamily = if (style == MarkdownFormatStyle.Code) {
+                            FontFamily.Monospace
+                        } else {
+                            MaterialTheme.typography.labelMedium.fontFamily
+                        },
+                        color = if (style == MarkdownFormatStyle.Spoiler) {
+                            palette.accentContent
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    )
                 }
             }
         }

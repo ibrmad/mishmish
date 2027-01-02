@@ -11,9 +11,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -40,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleStartEffect
@@ -61,6 +66,8 @@ import dev.chat.core.rust.model.RoomSummaryUi
 import dev.chat.core.rust.model.TimelineRowUi
 import dev.chat.core.rust.repo.ChatRepository
 import dev.chat.feature.timeline.audio.VoicePlaybackState
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.hazeSource
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.flow.StateFlow
@@ -114,6 +121,15 @@ internal fun ThreadScreen(
     var forwardTargetRow by remember(threadRootEventId) { mutableStateOf<TimelineRowUi?>(null) }
     var showCreatePoll by remember(threadRootEventId) { mutableStateOf(false) }
     var pendingAutoScroll by remember(threadRootEventId) { mutableIntStateOf(0) }
+    var composerHeightPx by remember(threadRootEventId) { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val dynamicComposerBottom = if (composerHeightPx > 0) {
+        with(density) { composerHeightPx.toDp() } + 6.dp
+    } else {
+        76.dp + navBarBottom
+    }
+    val threadHazeState = remember { HazeState() }
     val listState = rememberLazyListState()
 
     LaunchedEffect(pendingAutoScroll) {
@@ -217,30 +233,43 @@ internal fun ThreadScreen(
                 )
             }
 
-            // Thread messages list (newest at bottom)
+            // Thread messages list + floating frosted-glass reply composer
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .imePadding(),
             ) {
-                if (rows.isEmpty()) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "Loading thread…",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.secondaryText,
-                        )
-                    }
-                } else {
-                    LazyColumn(
-                        state = listState,
-                        reverseLayout = true,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .hazeSource(threadHazeState),
+                ) {
+                    if (rows.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(bottom = dynamicComposerBottom),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Loading thread…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.secondaryText,
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            reverseLayout = true,
+                            contentPadding = PaddingValues(
+                                start = 12.dp,
+                                end = 12.dp,
+                                top = 14.dp,
+                                bottom = dynamicComposerBottom,
+                            ),
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
                         itemsIndexed(
                             items = rows,
                             key = { _, r -> r.stableId },
@@ -388,63 +417,73 @@ internal fun ThreadScreen(
                             }
                         }
                     }
+                    }
                 }
-            }
 
-            // Thread reply composer (lightweight text/reply/poll composer)
-            MessageComposer(
-                draft = draft,
-                onDraftChange = { draft = it },
-                replyTarget = replyTarget,
-                onClearReply = { replyTarget = null },
-                editingPreview = editTarget?.second,
-                onCancelEdit = {
-                    editTarget = null
-                    draft = stashedDraft.orEmpty()
-                    stashedDraft = null
-                },
-                suggestedStickers = emptyList(),
-                onSelectSuggestedSticker = {},
-                stickerDrawerOpen = false,
-                onToggleStickerDrawer = { showCreatePoll = true },
-                showStickerToggle = false,
-                showVoiceAction = false,
-                placeholderText = "Reply in thread",
-                isRecording = false,
-                recordingSeconds = 0,
-                onStartRecording = { false },
-                onCancelRecording = {},
-                onSendRecording = {},
-                onSendText = {
-                    val text = draft.trim()
-                    val editing = editTarget
-                    if (editing != null) {
-                        if (text.isNotEmpty()) {
-                            if (editing.third) {
-                                repository.editMessage(room.roomId, editing.first, text)
-                            } else {
-                                repository.editThreadMessage(room.roomId, threadRootEventId, editing.first, text)
-                            }
-                        }
+                ComposerBottomScrim(
+                    height = dynamicComposerBottom + 18.dp,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
+
+                // Thread reply composer (floating frosted-glass text/reply/poll capsule)
+                MessageComposer(
+                    draft = draft,
+                    onDraftChange = { draft = it },
+                    replyTarget = replyTarget,
+                    onClearReply = { replyTarget = null },
+                    editingPreview = editTarget?.second,
+                    onCancelEdit = {
                         editTarget = null
                         draft = stashedDraft.orEmpty()
                         stashedDraft = null
-                    } else if (text.isNotEmpty()) {
-                        repository.sendThreadTextOptimistic(
-                            roomId = room.roomId,
-                            threadRootId = threadRootEventId,
-                            body = text,
-                            replyTo = replyTarget,
-                        )
-                        draft = ""
-                        replyTarget = null
-                        pendingAutoScroll++
-                    }
-                },
-                onPickMedia = {},
-                onCreatePoll = { showCreatePoll = true },
-                pollOnlyAttach = true,
-            )
+                    },
+                    suggestedStickers = emptyList(),
+                    onSelectSuggestedSticker = {},
+                    stickerDrawerOpen = false,
+                    onToggleStickerDrawer = { showCreatePoll = true },
+                    hazeState = threadHazeState,
+                    showStickerToggle = false,
+                    showVoiceAction = false,
+                    showVideoNoteQuickToggle = false,
+                    placeholderText = "Reply in thread",
+                    isRecording = false,
+                    recordingSeconds = 0,
+                    onStartRecording = { false },
+                    onCancelRecording = {},
+                    onSendRecording = {},
+                    onSendText = {
+                        val text = draft.trim()
+                        val editing = editTarget
+                        if (editing != null) {
+                            if (text.isNotEmpty()) {
+                                if (editing.third) {
+                                    repository.editMessage(room.roomId, editing.first, text)
+                                } else {
+                                    repository.editThreadMessage(room.roomId, threadRootEventId, editing.first, text)
+                                }
+                            }
+                            editTarget = null
+                            draft = stashedDraft.orEmpty()
+                            stashedDraft = null
+                        } else if (text.isNotEmpty()) {
+                            repository.sendThreadTextOptimistic(
+                                roomId = room.roomId,
+                                threadRootId = threadRootEventId,
+                                body = text,
+                                replyTo = replyTarget,
+                            )
+                            draft = ""
+                            replyTarget = null
+                            pendingAutoScroll++
+                        }
+                    },
+                    onPickMedia = {},
+                    onCreatePoll = { showCreatePoll = true },
+                    pollOnlyAttach = true,
+                    onCapsuleHeightChanged = { composerHeightPx = it },
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
+            }
         }
 
         actionMenuRow?.let { selectedRow ->

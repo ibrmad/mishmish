@@ -36,6 +36,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -102,6 +104,7 @@ import dev.chat.core.rust.repo.ChatRepository
 import dev.chat.core.rust.repo.PaginateResult
 import dev.chat.feature.timeline.audio.VoicePlaybackController
 import dev.chat.feature.timeline.audio.VoiceRecorderController
+import dev.chat.feature.timeline.components.ComposerBottomScrim
 import dev.chat.feature.timeline.components.CreatePollSheet
 import dev.chat.feature.timeline.components.ExpressionPreviewItem
 import dev.chat.feature.timeline.components.ExpressionPreviewOverlay
@@ -123,6 +126,8 @@ import dev.chat.feature.timeline.components.TimelinePinnedBannerHeight
 import dev.chat.feature.timeline.components.TimelineTopBar
 import dev.chat.feature.timeline.components.VideoNoteRecorderOverlay
 import dev.chat.feature.timeline.components.previewSnippet
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.hazeSource
 import java.io.File
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableSet
@@ -182,7 +187,6 @@ fun TimelineScreen(
     val isRecording by recorderController.isRecording.collectAsStateWithLifecycle()
     val isRecordingLocked by recorderController.isLocked.collectAsStateWithLifecycle()
     val recordingSeconds by recorderController.recordingSeconds.collectAsStateWithLifecycle()
-    val recordingAmplitude by recorderController.currentAmplitude.collectAsStateWithLifecycle()
 
     var hasAudioPermission by remember {
         mutableStateOf(
@@ -702,8 +706,9 @@ fun TimelineScreen(
         }
     }
 
-    BackHandler(enabled = isSelectionMode || isSearchOpen || expressionTrayExpanded || stickerDrawerOpen) {
+    BackHandler(enabled = isRecording || isSelectionMode || isSearchOpen || expressionTrayExpanded || stickerDrawerOpen) {
         when {
+            isRecording -> recorderController.finish(send = false)
             isSelectionMode -> selectedStableIds = persistentSetOf()
             isSearchOpen -> {
                 isSearchOpen = false
@@ -829,7 +834,21 @@ fun TimelineScreen(
     val palette = LocalChatPalette.current
     val suggestedStickers = remember(draft) { repository.suggestStickersForInput(draft) }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val timelineHazeState = remember { HazeState() }
     var topBarHeightPx by remember { mutableIntStateOf(0) }
+    var composerHeightPx by remember(room.roomId) { mutableIntStateOf(0) }
+    var composerOverlayActive by remember(room.roomId) { mutableStateOf(false) }
+    val fallbackComposerBottom = when {
+        isSelectionMode -> 16.dp
+        stickerDrawerOpen -> 72.dp
+        else -> 76.dp + navBarBottom
+    }
+    val dynamicComposerBottom = when {
+        isSelectionMode -> 16.dp
+        composerHeightPx > 0 -> with(density) { composerHeightPx.toDp() } + 6.dp
+        else -> fallbackComposerBottom
+    }
     val fallbackTopPadding = statusBarTop + TimelineHeaderHeight +
         if (orderedPinnedIds.isNotEmpty() && !isSearchOpen) TimelinePinnedBannerHeight else 0.dp
     val dynamicTopPadding = if (topBarHeightPx > 0) {
@@ -866,70 +885,76 @@ fun TimelineScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .then(if (!stickerDrawerOpen) Modifier.imePadding() else Modifier)
                     .then(if (isSelectionMode) Modifier.navigationBarsPadding() else Modifier),
             ) {
-                if (rows.isEmpty()) {
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = showEmptyTimeline,
-                        enter = if (reduced) fadeIn(tween(1)) else fadeIn(tween(200, easing = ChatMotion.EaseOutQuint)),
-                        exit = if (reduced) fadeOut(tween(1)) else fadeOut(tween(120)),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(
-                                    start = 32.dp,
-                                    end = 32.dp,
-                                    top = statusBarTop + TimelineHeaderHeight + 16.dp,
-                                    bottom = 24.dp,
-                                ),
-                            contentAlignment = Alignment.Center,
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .hazeSource(timelineHazeState),
+                ) {
+                    if (rows.isEmpty()) {
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showEmptyTimeline,
+                            enter = if (reduced) fadeIn(tween(1)) else fadeIn(tween(200, easing = ChatMotion.EaseOutQuint)),
+                            exit = if (reduced) fadeOut(tween(1)) else fadeOut(tween(120)),
+                            modifier = Modifier.fillMaxSize(),
                         ) {
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalAlignment = Alignment.CenterHorizontally,
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(
+                                        start = 32.dp,
+                                        end = 32.dp,
+                                        top = statusBarTop + TimelineHeaderHeight + 16.dp,
+                                        bottom = dynamicComposerBottom + 12.dp,
+                                    ),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                TactileAvatar(
-                                    seedKey = room.roomId,
-                                    displayName = room.displayName,
-                                    avatarModel = matrixAvatarRequest(room.avatarMxc, sizePx = 220),
-                                    size = 68.dp,
-                                )
-                                Spacer(Modifier.height(16.dp))
-                                Text(
-                                    text = room.displayName,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    textAlign = TextAlign.Center,
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    text = if (room.isDirect) {
-                                        "Say hello to start your conversation."
-                                    } else {
-                                        "No messages here yet. Start the conversation below."
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = palette.secondaryText,
-                                    textAlign = TextAlign.Center,
-                                )
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
+                                    TactileAvatar(
+                                        seedKey = room.roomId,
+                                        displayName = room.displayName,
+                                        avatarModel = matrixAvatarRequest(room.avatarMxc, sizePx = 220),
+                                        size = 68.dp,
+                                    )
+                                    Spacer(Modifier.height(16.dp))
+                                    Text(
+                                        text = room.displayName,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        text = if (room.isDirect) {
+                                            "Say hello to start your conversation."
+                                        } else {
+                                            "No messages here yet. Start the conversation below."
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = palette.secondaryText,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
                             }
                         }
-                    }
-                } else {
-                    LazyColumn(
-                        state = listState,
-                        reverseLayout = true,
-                        contentPadding = PaddingValues(
-                            start = 16.dp,
-                            end = 16.dp,
-                            top = dynamicTopPadding + 12.dp,
-                            bottom = 16.dp,
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            reverseLayout = true,
+                            contentPadding = PaddingValues(
+                                start = 16.dp,
+                                end = 16.dp,
+                                top = dynamicTopPadding + 12.dp,
+                                bottom = dynamicComposerBottom,
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
                         itemsIndexed(
                             items = rows,
                             key = { _, it -> it.stableId },
@@ -1112,9 +1137,17 @@ fun TimelineScreen(
                     }
                 }
                 }
+                }
+
+                if (!isSelectionMode && !stickerDrawerOpen) {
+                    ComposerBottomScrim(
+                        height = dynamicComposerBottom + 18.dp,
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    )
+                }
 
                 TimelineJumpToLatestPill(
-                    visible = !isRecording && (isScrolledUp || unseenNewCount > 0),
+                    visible = !isRecording && !composerOverlayActive && (isScrolledUp || unseenNewCount > 0),
                     unseenNewCount = unseenNewCount,
                     onJumpToLatest = {
                         unseenNewCount = 0
@@ -1124,7 +1157,7 @@ fun TimelineScreen(
                     },
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(end = 16.dp, bottom = 14.dp),
+                        .padding(end = 14.dp, bottom = dynamicComposerBottom + 8.dp),
                 )
 
                 TimelineTopBar(
@@ -1269,156 +1302,161 @@ fun TimelineScreen(
                         }
                     }
                 }
-            }
-
-            if (!isSelectionMode) {
-                key(room.roomId) {
-                    MessageComposer(
-                        draft = draft,
-                        onDraftChange = { next ->
-                            val wasBlank = draft.isBlank()
-                            draft = next
-                            hasEditedDraftInRoom = true
-                            if (editTarget == null) {
-                                repository.updateRoomDraft(room.roomId, next)
-                            }
-                            if (wasBlank && next.isNotBlank()) {
-                                repository.setTyping(room.roomId, true)
-                            } else if (!wasBlank && next.isBlank()) {
-                                repository.setTyping(room.roomId, false)
-                            }
-                        },
-                        replyTarget = replyTarget,
-                        onClearReply = { replyTarget = null },
-                        editingPreview = editTarget?.second,
-                        onCancelEdit = {
-                            editTarget = null
-                            draft = stashedUnsentDraft.orEmpty()
-                            stashedUnsentDraft = null
-                        },
-                        mentionSuggestions = mentionSuggestions,
-                        onSelectMention = { member ->
-                            val match = activeMentionMatch
-                            if (match != null) {
-                                val updated = MentionAutocompleteLogic.applyReplacement(draft, match, member)
-                                draft = updated
+                if (!isSelectionMode) {
+                    key(room.roomId) {
+                        MessageComposer(
+                            draft = draft,
+                            onDraftChange = { next ->
+                                val wasBlank = draft.isBlank()
+                                draft = next
                                 hasEditedDraftInRoom = true
                                 if (editTarget == null) {
-                                    repository.updateRoomDraft(room.roomId, updated)
+                                    repository.updateRoomDraft(room.roomId, next)
                                 }
-                            }
-                        },
-                        suggestedStickers = suggestedStickers,
-                        onSelectSuggestedSticker = { sticker ->
-                            unreadDividerTargetId = null
-                            repository.sendStickerOptimistic(room.roomId, sticker, "Suggested")
-                            draft = ""
-                            if (editTarget == null) {
-                                repository.clearRoomDraft(room.roomId)
-                            }
-                            pendingAutoScroll++
-                        },
-                        stickerDrawerOpen = stickerDrawerOpen,
-                        onToggleStickerDrawer = {
-                            if (stickerDrawerOpen) {
-                                expressionTrayExpanded = false
-                                stickerDrawerOpen = false
-                                composerFocusRequester.requestFocus()
-                                keyboardController?.show()
-                            } else {
-                                focusManager.clearFocus(force = true)
-                                keyboardController?.hide()
-                                expressionTrayOpenNonce++
-                                stickerDrawerOpen = true
-                            }
-                        },
-                        onComposerFocused = {
-                            if (stickerDrawerOpen) {
-                                expressionTrayExpanded = false
-                                stickerDrawerOpen = false
-                            }
-                        },
-                        focusRequester = composerFocusRequester,
-                        hasAudioPermission = hasAudioPermission,
-                        isRecording = isRecording,
-                        isRecordingLocked = isRecordingLocked,
-                        recordingSeconds = recordingSeconds,
-                        recordingAmplitude = recordingAmplitude,
-                        onRequestAudioPermission = {
-                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        },
-                        onStartRecording = {
-                            val granted = ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.RECORD_AUDIO,
-                            ) == PackageManager.PERMISSION_GRANTED
-                            hasAudioPermission = granted
-                            if (granted) {
-                                recorderController.start()
-                            } else {
-                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                false
-                            }
-                        },
-                        onLockRecording = recorderController::lock,
-                        onCancelRecording = { recorderController.finish(send = false) },
-                        onSendHoldRecording = {
-                            recorderController.finish(
-                                send = true,
-                                minDurationMs = 450L,
-                                onTooShort = {
-                                    repository.emitNoticeMessage("Hold to record a voice note")
-                                },
-                            ) { file, elapsedMs, samples ->
-                                unreadDividerTargetId = null
-                                repository.sendVoiceNote(room.roomId, file, elapsedMs, samples)
-                                pendingAutoScroll++
-                            }
-                        },
-                        onSendRecording = {
-                            recorderController.finish(send = true) { file, elapsedMs, samples ->
-                                unreadDividerTargetId = null
-                                repository.sendVoiceNote(room.roomId, file, elapsedMs, samples)
-                                pendingAutoScroll++
-                            }
-                        },
-                        onSendText = {
-                            val textToSend = draft.trim()
-                            val editing = editTarget
-                            if (editing != null) {
-                                repository.editMessage(room.roomId, editing.first, draft)
+                                if (wasBlank && next.isNotBlank()) {
+                                    repository.setTyping(room.roomId, true)
+                                } else if (!wasBlank && next.isBlank()) {
+                                    repository.setTyping(room.roomId, false)
+                                }
+                            },
+                            replyTarget = replyTarget,
+                            onClearReply = { replyTarget = null },
+                            editingPreview = editTarget?.second,
+                            onCancelEdit = {
                                 editTarget = null
                                 draft = stashedUnsentDraft.orEmpty()
                                 stashedUnsentDraft = null
-                            } else if (textToSend.isNotEmpty()) {
+                            },
+                            mentionSuggestions = mentionSuggestions,
+                            onSelectMention = { member ->
+                                val match = activeMentionMatch
+                                if (match != null) {
+                                    val updated = MentionAutocompleteLogic.applyReplacement(draft, match, member)
+                                    draft = updated
+                                    hasEditedDraftInRoom = true
+                                    if (editTarget == null) {
+                                        repository.updateRoomDraft(room.roomId, updated)
+                                    }
+                                }
+                            },
+                            suggestedStickers = suggestedStickers,
+                            onSelectSuggestedSticker = { sticker ->
                                 unreadDividerTargetId = null
-                                repository.sendTextOptimistic(room.roomId, draft, replyTarget)
-                                replyTarget = null
+                                repository.sendStickerOptimistic(room.roomId, sticker, "Suggested")
+                                draft = ""
+                                if (editTarget == null) {
+                                    repository.clearRoomDraft(room.roomId)
+                                }
                                 pendingAutoScroll++
-                                draft = ""
-                                repository.clearRoomDraft(room.roomId)
-                            } else {
-                                draft = ""
-                                repository.clearRoomDraft(room.roomId)
-                            }
-                        },
-                        onPickMedia = {
-                            mediaPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
-                            )
-                        },
-                        onTakePhoto = { requestCameraAndCapture(isVideo = false) },
-                        onRecordVideo = { requestCameraAndCapture(isVideo = true) },
-                        onRecordVideoNote = { requestVideoNoteRecorder() },
-                        onPickFile = {
-                            filePickerLauncher.launch(arrayOf("*/*"))
-                        },
-                        onCreatePoll = {
-                            stickerDrawerOpen = false
-                            expressionTrayExpanded = false
-                            showCreatePoll = true
-                        },
-                    )
+                            },
+                            stickerDrawerOpen = stickerDrawerOpen,
+                            onToggleStickerDrawer = {
+                                if (stickerDrawerOpen) {
+                                    expressionTrayExpanded = false
+                                    stickerDrawerOpen = false
+                                    composerFocusRequester.requestFocus()
+                                    keyboardController?.show()
+                                } else {
+                                    focusManager.clearFocus(force = true)
+                                    keyboardController?.hide()
+                                    expressionTrayOpenNonce++
+                                    stickerDrawerOpen = true
+                                }
+                            },
+                            onComposerFocused = {
+                                if (stickerDrawerOpen) {
+                                    expressionTrayExpanded = false
+                                    stickerDrawerOpen = false
+                                }
+                            },
+                            focusRequester = composerFocusRequester,
+                            hasAudioPermission = hasAudioPermission,
+                            isRecording = isRecording,
+                            isRecordingLocked = isRecordingLocked,
+                            recordingSeconds = recordingSeconds,
+                            recordingAmplitudeFlow = recorderController.currentAmplitude,
+                            recordingWaveformFlow = recorderController.liveWaveform,
+                            hazeState = timelineHazeState,
+                            showVideoNoteQuickToggle = true,
+                            onRequestAudioPermission = {
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            },
+                            onStartRecording = {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO,
+                                ) == PackageManager.PERMISSION_GRANTED
+                                hasAudioPermission = granted
+                                if (granted) {
+                                    recorderController.start()
+                                } else {
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    false
+                                }
+                            },
+                            onLockRecording = recorderController::lock,
+                            onCancelRecording = { recorderController.finish(send = false) },
+                            onSendHoldRecording = {
+                                recorderController.finish(
+                                    send = true,
+                                    minDurationMs = 450L,
+                                    onTooShort = {
+                                        repository.emitNoticeMessage("Hold to record a voice note")
+                                    },
+                                ) { file, elapsedMs, samples ->
+                                    unreadDividerTargetId = null
+                                    repository.sendVoiceNote(room.roomId, file, elapsedMs, samples)
+                                    pendingAutoScroll++
+                                }
+                            },
+                            onSendRecording = {
+                                recorderController.finish(send = true) { file, elapsedMs, samples ->
+                                    unreadDividerTargetId = null
+                                    repository.sendVoiceNote(room.roomId, file, elapsedMs, samples)
+                                    pendingAutoScroll++
+                                }
+                            },
+                            onSendText = {
+                                val textToSend = draft.trim()
+                                val editing = editTarget
+                                if (editing != null) {
+                                    repository.editMessage(room.roomId, editing.first, draft)
+                                    editTarget = null
+                                    draft = stashedUnsentDraft.orEmpty()
+                                    stashedUnsentDraft = null
+                                } else if (textToSend.isNotEmpty()) {
+                                    unreadDividerTargetId = null
+                                    repository.sendTextOptimistic(room.roomId, draft, replyTarget)
+                                    replyTarget = null
+                                    pendingAutoScroll++
+                                    draft = ""
+                                    repository.clearRoomDraft(room.roomId)
+                                } else {
+                                    draft = ""
+                                    repository.clearRoomDraft(room.roomId)
+                                }
+                            },
+                            onPickMedia = {
+                                mediaPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                                )
+                            },
+                            onTakePhoto = { requestCameraAndCapture(isVideo = false) },
+                            onRecordVideo = { requestCameraAndCapture(isVideo = true) },
+                            onRecordVideoNote = { requestVideoNoteRecorder() },
+                            onPickFile = {
+                                filePickerLauncher.launch(arrayOf("*/*"))
+                            },
+                            onCreatePoll = {
+                                stickerDrawerOpen = false
+                                expressionTrayExpanded = false
+                                showCreatePoll = true
+                            },
+                            onCapsuleHeightChanged = { composerHeightPx = it },
+                            onFloatingOverlayActiveChanged = { composerOverlayActive = it },
+                            modifier = Modifier.align(Alignment.BottomCenter),
+                        )
+                    }
                 }
             }
 

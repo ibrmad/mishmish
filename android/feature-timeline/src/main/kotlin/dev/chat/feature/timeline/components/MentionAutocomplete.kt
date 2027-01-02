@@ -1,6 +1,5 @@
 package dev.chat.feature.timeline.components
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,6 +9,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -25,6 +25,7 @@ import dev.chat.core.design.components.tactileClickable
 import dev.chat.core.design.theme.LocalChatPalette
 import dev.chat.core.rust.media.matrixAvatarRequest
 import dev.chat.core.rust.model.RoomMemberUi
+import dev.chrisbanes.haze.HazeState
 import kotlinx.collections.immutable.ImmutableList
 
 data class MentionQueryMatch(
@@ -118,72 +119,71 @@ object MentionAutocompleteLogic {
 internal fun MentionAutocompleteBar(
     members: ImmutableList<RoomMemberUi>,
     onSelect: (RoomMemberUi) -> Unit,
+    hazeState: HazeState? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalChatPalette.current
-    Column(
+    val cardShape = RoundedCornerShape(20.dp)
+    LazyColumn(
         modifier = modifier
             .fillMaxWidth()
-            .background(palette.chromeSurface),
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .composerGlass(
+                hazeState = hazeState,
+                shape = cardShape,
+                focused = false,
+                animateRim = false,
+            )
+            .heightIn(max = 196.dp),
     ) {
-        HorizontalDivider(
-            color = palette.divider.copy(alpha = 0.72f),
-            thickness = 0.5.dp,
-        )
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 196.dp),
-        ) {
-            itemsIndexed(
-                items = members,
-                key = { _, m -> m.userId },
-                contentType = { _, _ -> "mention_candidate" },
-            ) { idx, member ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .tactileClickable(
-                            onClick = { onSelect(member) },
-                            feedback = TactileFeedback.Confirm,
-                            pressedScale = 0.99f,
-                        )
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TactileAvatar(
-                        seedKey = member.userId,
-                        displayName = member.displayName,
-                        avatarModel = matrixAvatarRequest(member.avatarMxc, sizePx = 96),
-                        size = 32.dp,
+        itemsIndexed(
+            items = members,
+            key = { _, m -> m.userId },
+            contentType = { _, _ -> "mention_candidate" },
+        ) { idx, member ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .tactileClickable(
+                        onClick = { onSelect(member) },
+                        feedback = TactileFeedback.Confirm,
+                        pressedScale = 0.99f,
                     )
-                    Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = member.displayName,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = member.userId,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.secondaryText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                if (idx < members.lastIndex) {
-                    HorizontalDivider(
-                        color = palette.divider.copy(alpha = 0.6f),
-                        thickness = 0.5.dp,
-                        modifier = Modifier.padding(start = 60.dp, end = 16.dp),
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TactileAvatar(
+                    seedKey = member.userId,
+                    displayName = member.displayName,
+                    avatarModel = matrixAvatarRequest(member.avatarMxc, sizePx = 96),
+                    size = 32.dp,
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = member.displayName,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = member.userId,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+            if (idx < members.lastIndex) {
+                HorizontalDivider(
+                    color = palette.divider.copy(alpha = 0.6f),
+                    thickness = 0.5.dp,
+                    modifier = Modifier.padding(start = 60.dp, end = 16.dp),
+                )
             }
         }
     }
